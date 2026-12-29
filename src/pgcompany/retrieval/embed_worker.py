@@ -8,7 +8,7 @@ Design invariants:
      (bump ``available_after`` & ``attempts``) and read up to ``batch_size`` (64–128) chunks.
    - Phase B (ZERO DB txn): call ``EmbeddingProvider.embed_batch()`` and validate 384-d vectors.
    - Phase C (short txn, < 5 ms): bulk-update ``search_chunks.embedding``, mark fully-embedded
-     outbox rows ``done``, and honestly advance ``world_index_watermarks.embed_seq`` so that
+     outbox rows ``done``, and honestly advance ``company_index_watermarks.embed_seq`` so that
      ``embed_seq`` NEVER overtakes any still-NULL ``commit_seq``.
 """
 
@@ -38,20 +38,20 @@ _MAX_OUTBOX_ATTEMPTS: int = 5
 
 @dataclass(frozen=True)
 class EmbedBatchReport:
-    """Summary of one ``EmbedWorker.run_once`` / ``backfill_world_embeddings`` pass."""
+    """Summary of one ``EmbedWorker.run_once`` / ``backfill_company_embeddings`` pass."""
 
     batches_processed: int
     chunks_embedded: int
     outbox_rows_completed: int
     outbox_rows_failed: int
-    worlds_updated: tuple[UUID, ...]
+    companies_updated: tuple[UUID, ...]
 
 
 @dataclass(frozen=True)
 class _ClaimedOutbox:
     created_at: datetime
     outbox_id: int
-    world_id: UUID
+    company_id: UUID
     commit_seq: int
     entity_id: str
     version: int
@@ -60,7 +60,7 @@ class _ClaimedOutbox:
 
 @dataclass(frozen=True)
 class _PendingChunk:
-    world_id: UUID
+    company_id: UUID
     chunk_id: int
     entity_id: str
     version: int
@@ -74,11 +74,11 @@ def _compose_embed_text(title_text: str, chunk_text: str) -> str:
     return chunk_text
 
 
-def _refresh_world_embed_watermarks(
+def _refresh_company_embed_watermarks(
     cur: psycopg.Cursor[Any],
-    world_ids: Sequence[UUID],
+    company_ids: Sequence[UUID],
 ) -> None:
-    """Honestly advance ``world_index_watermarks.embed_seq`` without overtaking NULL chunks.
+    """Honestly advance ``company_index_watermarks.embed_seq`` without overtaking NULL chunks.
 
     Reads ``observed_bm25`` BEFORE probing ``MIN(commit_seq) WHERE embedding IS NULL`` and
     updates ``embed_seq`` using the fixed ``observed_bm25`` upper bound. Under PostgreSQL
@@ -86,19 +86,19 @@ def _refresh_world_embed_watermarks(
     ``bm25_seq`` and inserting NULL chunks) between statements, ``target_seq <= observed_bm25``
     guarantees ``embed_seq`` NEVER falsely claims an unembedded future commit.
     """
-    for wid in sorted(set(world_ids), key=str):
+    for wid in sorted(set(company_ids), key=str):
         cur.execute(
             """
-            INSERT INTO world_index_watermarks (world_id, bm25_seq, embed_seq, updated_at)
+            INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
             SELECT %s, COALESCE(MAX(commit_seq), 0), 0, now()
               FROM search_chunks
-             WHERE world_id = %s
-            ON CONFLICT (world_id) DO NOTHING
+             WHERE company_id = %s
+            ON CONFLICT (company_id) DO NOTHING
             """,
             (wid, wid),
         )
         cur.execute(
-            "SELECT bm25_seq FROM world_index_watermarks WHERE world_id = %s",
+            "SELECT bm25_seq FROM company_index_watermarks WHERE company_id = %s",
             (wid,),
         )
         bm25_row = cur.fetchone()
@@ -116,10 +116,10 @@ def _refresh_world_embed_watermarks(
         )
         cur.execute(
             """
-            UPDATE world_index_watermarks
+            UPDATE company_index_watermarks
                SET embed_seq = GREATEST(embed_seq, %s),
                    updated_at = now()
-             WHERE world_id = %s
+             WHERE company_id = %s
             """,
             (target_seq, wid),
         )
@@ -160,32 +160,32 @@ class EmbedWorker:
         self,
         conn: psycopg.Connection[Any],
         *,
-        world_id: UUID | None,
+        company_id: UUID | None,
     ) -> tuple[list[_ClaimedOutbox], list[_PendingChunk]]:
         """Phase A (short txn): lease pending outbox rows & collect up to ``batch_size`` chunks."""
         claimed: list[_ClaimedOutbox] = []
         chunks: list[_PendingChunk] = []
 
         with conn.transaction(), conn.cursor() as cur:
-            if world_id is not None:
+            if company_id is not None:
                 cur.execute(
                     """
-                    SELECT created_at, outbox_id, world_id, commit_seq, payload_json, attempts
+                    SELECT created_at, outbox_id, company_id, commit_seq, payload_json, attempts
                       FROM outbox
                      WHERE topic = 'search_embed'
                        AND status = 'pending'
                        AND available_after <= now()
-                       AND world_id = %s
+                       AND company_id = %s
                      ORDER BY available_after ASC, outbox_id ASC
                      LIMIT %s
                        FOR UPDATE SKIP LOCKED
                     """,
-                    (world_id, self._batch_size),
+                    (company_id, self._batch_size),
                 )
             else:
                 cur.execute(
                     """
-                    SELECT created_at, outbox_id, world_id, commit_seq, payload_json, attempts
+                    SELECT created_at, outbox_id, company_id, commit_seq, payload_json, attempts
                       FROM outbox
                      WHERE topic = 'search_embed'
                        AND status = 'pending'
@@ -207,7 +207,7 @@ class EmbedWorker:
                 item = _ClaimedOutbox(
                     created_at=r[0],
                     outbox_id=int(r[1]),
-                    world_id=r[2],
+                    company_id=r[2],
                     commit_seq=int(r[3]),
                     entity_id=entity_id,
                     version=version,
@@ -235,19 +235,19 @@ class EmbedWorker:
                         """
                         SELECT chunk_id, title_text, chunk_text
                           FROM search_chunks
-                         WHERE world_id = %s
+                         WHERE company_id = %s
                            AND entity_id = %s
                            AND version = %s
                            AND embedding IS NULL
                          ORDER BY chunk_ordinal ASC
                          LIMIT %s
                         """,
-                        (item.world_id, entity_id, version, max(1, remaining)),
+                        (item.company_id, entity_id, version, max(1, remaining)),
                     )
                     for crow in cur.fetchall():
                         chunks.append(
                             _PendingChunk(
-                                world_id=item.world_id,
+                                company_id=item.company_id,
                                 chunk_id=int(crow[0]),
                                 entity_id=entity_id,
                                 version=version,
@@ -281,7 +281,7 @@ class EmbedWorker:
         self,
         conn: psycopg.Connection[Any],
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
         max_batches: int = 100,
     ) -> EmbedBatchReport:
         """Drain pending ``search_embed`` outbox work in micro-batches with zero-lock inference."""
@@ -292,10 +292,10 @@ class EmbedWorker:
         total_chunks = 0
         total_done = 0
         total_failed = 0
-        touched_worlds: set[UUID] = set()
+        touched_companies: set[UUID] = set()
 
         for _ in range(max_batches):
-            claimed, chunks = self._claim_outbox_and_chunks(conn, world_id=world_id)
+            claimed, chunks = self._claim_outbox_and_chunks(conn, company_id=company_id)
             if not claimed:
                 break
 
@@ -304,13 +304,13 @@ class EmbedWorker:
             if chunks:
                 texts = [_compose_embed_text(c.title_text, c.chunk_text) for c in chunks]
                 try:
-                    chunk_wids = {c.world_id for c in chunks}
+                    chunk_wids = {c.company_id for c in chunks}
                     embed_wid = (
-                        world_id
-                        if world_id is not None
+                        company_id
+                        if company_id is not None
                         else (next(iter(chunk_wids)) if len(chunk_wids) == 1 else None)
                     )
-                    vectors = self._provider.embed_batch(texts, world_id=embed_wid)
+                    vectors = self._provider.embed_batch(texts, company_id=embed_wid)
                     if len(vectors) != len(chunks):
                         raise EmbeddingDimensionError(
                             f"EmbeddingProvider returned {len(vectors)} vectors "
@@ -332,12 +332,12 @@ class EmbedWorker:
                            SET embedding = v.emb::halfvec
                           FROM unnest(%s::uuid[], %s::bigint[], %s::text[])
                                AS v(wid, cid, emb)
-                         WHERE sc.world_id = v.wid
+                         WHERE sc.company_id = v.wid
                            AND sc.chunk_id = v.cid
                            AND sc.embedding IS NULL
                         """,
                         (
-                            [c.world_id for c in chunks],
+                            [c.company_id for c in chunks],
                             [c.chunk_id for c in chunks],
                             literals,
                         ),
@@ -346,29 +346,29 @@ class EmbedWorker:
 
                 embedded_by_item: dict[tuple[UUID, str, int], int] = {}
                 for c in chunks:
-                    key = (c.world_id, c.entity_id, c.version)
+                    key = (c.company_id, c.entity_id, c.version)
                     embedded_by_item[key] = embedded_by_item.get(key, 0) + 1
 
                 for item in claimed:
-                    touched_worlds.add(item.world_id)
+                    touched_companies.add(item.company_id)
                     # Only mark outbox row done once ALL chunks of (entity_id, version) are filled
                     cur.execute(
                         """
                         SELECT EXISTS (
                             SELECT 1
                               FROM search_chunks
-                             WHERE world_id = %s
+                             WHERE company_id = %s
                                AND entity_id = %s
                                AND version = %s
                                AND embedding IS NULL
                         )
                         """,
-                        (item.world_id, item.entity_id, item.version),
+                        (item.company_id, item.entity_id, item.version),
                     )
                     still_missing = cur.fetchone()
                     if still_missing is not None and bool(still_missing[0]):
                         made_progress = (
-                            embedded_by_item.get((item.world_id, item.entity_id, item.version), 0)
+                            embedded_by_item.get((item.company_id, item.entity_id, item.version), 0)
                             > 0
                         )
                         # Release lease immediately for the next micro-batch; refund the lease
@@ -404,7 +404,7 @@ class EmbedWorker:
                         )
                         total_done += 1
 
-                _refresh_world_embed_watermarks(cur, list(touched_worlds))
+                _refresh_company_embed_watermarks(cur, list(touched_companies))
             batches += 1
 
         return EmbedBatchReport(
@@ -412,20 +412,20 @@ class EmbedWorker:
             chunks_embedded=total_chunks,
             outbox_rows_completed=total_done,
             outbox_rows_failed=total_failed,
-            worlds_updated=tuple(sorted(touched_worlds, key=str)),
+            companies_updated=tuple(sorted(touched_companies, key=str)),
         )
 
-    def backfill_world_embeddings(
+    def backfill_company_embeddings(
         self,
         conn: psycopg.Connection[Any],
         *,
-        world_id: UUID,
+        company_id: UUID,
         max_batches: int = 10_000,
     ) -> EmbedBatchReport:
-        """Directly micro-batch backfill any ``embedding IS NULL`` chunks for a world.
+        """Directly micro-batch backfill any ``embedding IS NULL`` chunks for a company.
 
-        Useful for bulk synthetic/imported worlds that bypass the ``outbox`` queue while still
-        upholding zero-lock inference and exact ``world_index_watermarks.embed_seq`` honesty.
+        Useful for bulk synthetic/imported companies that bypass the ``outbox`` queue while still
+        upholding zero-lock inference and exact ``company_index_watermarks.embed_seq`` honesty.
         """
         batches = 0
         total_chunks = 0
@@ -437,11 +437,11 @@ class EmbedWorker:
                     """
                     SELECT chunk_id, title_text, chunk_text
                       FROM search_chunks
-                     WHERE world_id = %s AND embedding IS NULL
+                     WHERE company_id = %s AND embedding IS NULL
                      ORDER BY commit_seq ASC, chunk_id ASC
                      LIMIT %s
                     """,
-                    (world_id, self._batch_size),
+                    (company_id, self._batch_size),
                 )
                 rows = cur.fetchall()
             if not rows:
@@ -449,7 +449,7 @@ class EmbedWorker:
 
             chunks = [
                 _PendingChunk(
-                    world_id=world_id,
+                    company_id=company_id,
                     chunk_id=int(r[0]),
                     entity_id="",
                     version=0,
@@ -459,7 +459,7 @@ class EmbedWorker:
                 for r in rows
             ]
             texts = [_compose_embed_text(c.title_text, c.chunk_text) for c in chunks]
-            vectors = self._provider.embed_batch(texts, world_id=world_id)
+            vectors = self._provider.embed_batch(texts, company_id=company_id)
             if len(vectors) != len(chunks):
                 raise EmbeddingDimensionError(
                     f"EmbeddingProvider returned {len(vectors)} vectors for {len(chunks)} chunks"
@@ -472,24 +472,24 @@ class EmbedWorker:
                     UPDATE search_chunks sc
                        SET embedding = v.emb::halfvec
                       FROM unnest(%s::bigint[], %s::text[]) AS v(cid, emb)
-                     WHERE sc.world_id = %s
+                     WHERE sc.company_id = %s
                        AND sc.chunk_id = v.cid
                        AND sc.embedding IS NULL
                     """,
-                    ([c.chunk_id for c in chunks], literals, world_id),
+                    ([c.chunk_id for c in chunks], literals, company_id),
                 )
-                _refresh_world_embed_watermarks(cur, [world_id])
+                _refresh_company_embed_watermarks(cur, [company_id])
             total_chunks += len(chunks)
             batches += 1
 
         # Even if 0 NULL chunks existed, reconcile embed_seq cleanly against bm25_seq
         with conn.transaction(), conn.cursor() as cur:
-            _refresh_world_embed_watermarks(cur, [world_id])
+            _refresh_company_embed_watermarks(cur, [company_id])
 
         return EmbedBatchReport(
             batches_processed=batches,
             chunks_embedded=total_chunks,
             outbox_rows_completed=0,
             outbox_rows_failed=0,
-            worlds_updated=(world_id,),
+            companies_updated=(company_id,),
         )

@@ -30,7 +30,7 @@ from pgcompany.retrieval import (
     PgHybridRetriever,
 )
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T1200 = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 T1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -42,18 +42,18 @@ T1605 = datetime(2026, 9, 15, 16, 5, tzinfo=UTC)
 @pytest.mark.pg_integration
 def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #1: hyphenated/alphanumeric codes HP-2601 & FY2027 match contiguously only."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
                 register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="space:proj-meridian",
                     group_kind="space",
                     display_name="Project Meridian",
@@ -61,7 +61,7 @@ def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="code-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -114,7 +114,7 @@ def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
                 ),
             )
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
 
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
@@ -147,25 +147,25 @@ def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
             )
             assert {h.entity_id for h in res_fy.hits} == {"doc:exact", "doc:fy_only"}
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_private_doc_mutation_preserves_byte_identical_hybrid_scores_and_order(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #2A: mutating a private doc causes 0 drift in unrelated principal's results."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, toks = meridian_world_factory(conn)
+        wid, toks = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             priya_tok = toks["actor:priya"]
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="priv-inv-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -206,7 +206,7 @@ def test_private_doc_mutation_preserves_byte_identical_hybrid_scores_and_order(
             )
             emb = DeterministicHashEmbeddingProvider()
             worker = EmbedWorker(emb)
-            worker.run_once(conn, world_id=wid)
+            worker.run_once(conn, company_id=wid)
 
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
@@ -231,7 +231,7 @@ def test_private_doc_mutation_preserves_byte_identical_hybrid_scores_and_order(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="priv-inv-2",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -254,7 +254,7 @@ def test_private_doc_mutation_preserves_byte_identical_hybrid_scores_and_order(
                     events=(EventSpec("updated", ("doc:secret",)),),
                 ),
             )
-            worker.run_once(conn, world_id=wid)
+            worker.run_once(conn, company_id=wid)
 
             # Querying both live frontier (seq=2) and original slice (seq=1) for Maya MUST yield
             # BYTE-IDENTICAL hits, scores, ordering, and canonical_digest!
@@ -297,18 +297,18 @@ def test_private_doc_mutation_preserves_byte_identical_hybrid_scores_and_order(
             )
             assert "doc:secret" in {h.entity_id for h in priya_res.hits}
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_acl_revocation_takes_effect_immediately_even_while_embed_outbox_lags(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #2B: ACL revocation immediately hides old public v1 before embed_worker runs."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, toks = meridian_world_factory(conn)
+        wid, toks = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             priya_tok = toks["actor:priya"]
@@ -316,7 +316,7 @@ def test_acl_revocation_takes_effect_immediately_even_while_embed_outbox_lags(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="rev-1",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -340,7 +340,7 @@ def test_acl_revocation_takes_effect_immediately_even_while_embed_outbox_lags(
                 ),
             )
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
 
             retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
             before = retriever.search(
@@ -352,7 +352,7 @@ def test_acl_revocation_takes_effect_immediately_even_while_embed_outbox_lags(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="rev-2",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -390,24 +390,24 @@ def test_acl_revocation_takes_effect_immediately_even_while_embed_outbox_lags(
             )
             assert [(h.entity_id, h.version) for h in after_priya.hits] == [("doc:policy", 2)]
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_bitemporal_historical_slice_blocks_future_and_recalls_historical_versions_and_groups(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #3: historical slice blocks 15:45 records, recalls v1, & rolls back group ACL."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
                 vault_tok = register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="channel:vault",
                     group_kind="channel",
                     display_name="Vault",
@@ -418,7 +418,7 @@ def test_bitemporal_historical_slice_blocks_future_and_recalls_historical_versio
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="hist-1",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -462,7 +462,7 @@ def test_bitemporal_historical_slice_blocks_future_and_recalls_historical_versio
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="hist-2",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -504,7 +504,7 @@ def test_bitemporal_historical_slice_blocks_future_and_recalls_historical_versio
             )
 
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
             retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
 
             # At (seq=2, as_of=14:30): MUST NOT see minutes:late (15:45); MUST recall doc:spec v1
@@ -522,25 +522,25 @@ def test_bitemporal_historical_slice_blocks_future_and_recalls_historical_versio
             by_id_1605 = {h.entity_id: h.version for h in res_1605.hits}
             assert by_id_1605 == {"doc:spec": 2, "minutes:late": 1}
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_two_tier_query_embedding_cache_pg_hit_under_2ms_and_bm25_lag_fallback(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #4: PG UNLOGGED cache hit < 2 ms; lagging embed_worker degrades to BM25."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     unique_model_id = f"pgcompany-cache-test-{uuid.uuid4().hex[:8]}"
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="lag-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -594,7 +594,7 @@ def test_two_tier_query_embedding_cache_pg_hit_under_2ms_and_bm25_lag_fallback(
             assert retriever.query_cache.stats.provider_calls == 1
 
             # 4. Run EmbedWorker -> embed_seq catches up to 1 & vec_score becomes positive
-            report = EmbedWorker(emb).run_once(conn, world_id=wid)
+            report = EmbedWorker(emb).run_once(conn, company_id=wid)
             assert report.chunks_embedded == 1
             assert report.outbox_rows_completed == 1
             fourth = retriever.search(conn, q)
@@ -610,31 +610,31 @@ def test_two_tier_query_embedding_cache_pg_hit_under_2ms_and_bm25_lag_fallback(
                 "DELETE FROM query_embedding_cache WHERE model_id = %s",
                 (unique_model_id,),
             )
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Verify SearchFilters, chunk_id ASC tie-breaking, logical delete, BranchScope & RO txn."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
                 register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="space:a",
                     group_kind="space",
                     display_name="Space A",
                 )
                 register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="space:b",
                     group_kind="space",
                     display_name="Space B",
@@ -643,7 +643,7 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="flt-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -696,7 +696,7 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="flt-2",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -721,7 +721,7 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
                 ),
             )
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
             retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
 
             # Tie-breaking: chunk_id ASC & logically deleted msg:note absent at seq=2
@@ -769,4 +769,4 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
                 )
                 assert [h.entity_id for h in ro_res.hits] == ["doc:tie_1", "doc:tie_2"]
     finally:
-        world_purger(wid)
+        company_purger(wid)

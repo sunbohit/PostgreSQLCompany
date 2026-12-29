@@ -17,7 +17,7 @@ from pgcompany.store.pool import create_sync_pool, ensure_daily_partitions
 
 EXPECTED_CORE_TABLES: frozenset[str] = frozenset(
     {
-        "worlds",
+        "companies",
         "actors",
         "org_groups",
         "group_memberships",
@@ -37,13 +37,13 @@ EXPECTED_CORE_TABLES: frozenset[str] = frozenset(
         "action_ledger",
         "capacity_reservations",
         "search_chunks",
-        "world_index_watermarks",
+        "company_index_watermarks",
         "query_embedding_cache",
         "jobs",
         "task_cases",
         "blob_objects",
         "parsed_artifact_cache",
-        "world_snapshots",
+        "company_snapshots",
         "llm_usage_buckets",
     }
 )
@@ -57,17 +57,17 @@ def _db_config() -> DatabaseConfig:
     )
 
 
-def _seed_world(cur: psycopg.Cursor[tuple[object, ...]], world_id: uuid.UUID) -> None:
+def _seed_company(cur: psycopg.Cursor[tuple[object, ...]], company_id: uuid.UUID) -> None:
     now = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
     cur.execute(
         """
-        INSERT INTO worlds (
-            world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+        INSERT INTO companies (
+            company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
             sim_clock, horizon_end, schema_version, policy_version, config_json
         ) VALUES (%s, 'Northstar Advisory', 'knowledge_collab', '0.1.0', 'running',
                   %s, %s, 'v1', 'v1', '{}'::jsonb)
         """,
-        (world_id, now, now + timedelta(days=7)),
+        (company_id, now, now + timedelta(days=7)),
     )
 
 
@@ -105,7 +105,7 @@ def test_all_28_core_tables_and_bm25_hnsw_indexes_present() -> None:
                 app_cur.execute(
                     """
                     INSERT INTO outbox (
-                        world_id, commit_seq, topic, dedup_key, payload_json, created_at
+                        company_id, commit_seq, topic, dedup_key, payload_json, created_at
                     )
                     VALUES (
                         %s, 1, 'test', 'dedup-2027-01-15', '{}'::jsonb, '2027-01-15T12:00:00Z'
@@ -117,9 +117,9 @@ def test_all_28_core_tables_and_bm25_hnsw_indexes_present() -> None:
 
 
 @pytest.mark.pg_integration
-def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None:
+def test_immutability_and_monotonicity_triggers_enforce_company_contract() -> None:
     cfg = _db_config()
-    world_id = uuid.uuid4()
+    company_id = uuid.uuid4()
     t1 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
     t2 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
     t_past = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
@@ -128,35 +128,35 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
         with conn.cursor() as cur:
-            _seed_world(cur, world_id)
+            _seed_company(cur, company_id)
 
             # 1. events immutability: UPDATE and DELETE must be hard-rejected
             cur.execute(
                 """
                 INSERT INTO events (
-                    world_id, commit_seq, event_ordinal, event_type, command_id,
+                    company_id, commit_seq, event_ordinal, event_type, command_id,
                     actor_id, observed_seq, origin_kind, payload_json, occurred_at
                 ) VALUES (
                     %s, 1, 0, 'doc_published', 'cmd-1',
                     'actor:maya', 0, 'actor', '{}'::jsonb, %s
                 )
                 """,
-                (world_id, t1),
+                (company_id, t1),
             )
             cur.execute("SAVEPOINT sp_ev_upd")
             with pytest.raises(pg_errors.RaiseException, match="immutable"):
                 cur.execute(
                     "UPDATE events SET event_type = 'tampered' "
-                    "WHERE world_id = %s AND commit_seq = 1",
-                    (world_id,),
+                    "WHERE company_id = %s AND commit_seq = 1",
+                    (company_id,),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_upd")
 
             cur.execute("SAVEPOINT sp_ev_del")
             with pytest.raises(pg_errors.RaiseException, match="immutable"):
                 cur.execute(
-                    "DELETE FROM events WHERE world_id = %s AND commit_seq = 1",
-                    (world_id,),
+                    "DELETE FROM events WHERE company_id = %s AND commit_seq = 1",
+                    (company_id,),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_del")
 
@@ -165,11 +165,11 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
             cur.execute(
                 """
                 INSERT INTO control_interventions (
-                    intervention_id, world_id, operator_or_rule, lifecycle_phase,
+                    intervention_id, company_id, operator_or_rule, lifecycle_phase,
                     observed_seq, at_sim_time, reason, change_json, expected_effect
                 ) VALUES (%s, %s, 'op:audit', 'running', 1, %s, 'test', '{}'::jsonb, 'none')
                 """,
-                (iv_id, world_id, t1),
+                (iv_id, company_id, t1),
             )
             cur.execute("SAVEPOINT sp_iv_del")
             with pytest.raises(pg_errors.RaiseException, match="immutable"):
@@ -183,14 +183,14 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, commit_seq,
+                    company_id, entity_id, version, entity_type, commit_seq,
                     occurred_at, available_at, acl_tokens, origin_kind,
                     actor_id, actor_kind, title, body_text, content_sha256, command_id
                 ) VALUES (%s, 'doc:meridian_plan', 1, 'document', 1,
                           %s, %s, ARRAY[1, 2]::int4[], 'actor',
                           'actor:maya', 'internal', 'Plan v1', '2026-09-24', %s, 'cmd-1')
                 """,
-                (world_id, t1, t1, h1),
+                (company_id, t1, t1, h1),
             )
 
             # Mutating historical body_text must fail
@@ -200,9 +200,9 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
                     """
                     UPDATE entity_versions
                        SET body_text = 'tampered', superseded_seq = 2, superseded_available_at = %s
-                     WHERE world_id = %s AND entity_id = 'doc:meridian_plan' AND version = 1
+                     WHERE company_id = %s AND entity_id = 'doc:meridian_plan' AND version = 1
                     """,
-                    (t2, world_id),
+                    (t2, company_id),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_body")
 
@@ -211,8 +211,8 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
             with pytest.raises(pg_errors.RaiseException, match="immutable"):
                 cur.execute(
                     "DELETE FROM entity_versions "
-                    "WHERE world_id = %s AND entity_id = 'doc:meridian_plan'",
-                    (world_id,),
+                    "WHERE company_id = %s AND entity_id = 'doc:meridian_plan'",
+                    (company_id,),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_ver_del")
 
@@ -222,14 +222,14 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
                 cur.execute(
                     """
                     INSERT INTO entity_versions (
-                        world_id, entity_id, version, entity_type, commit_seq,
+                        company_id, entity_id, version, entity_type, commit_seq,
                         occurred_at, available_at, acl_tokens, origin_kind,
                         actor_id, actor_kind, title, body_text, content_sha256, command_id
                     ) VALUES (%s, 'doc:meridian_plan', 2, 'document', 2,
                               %s, %s, ARRAY[1, 2]::int4[], 'actor',
                               'actor:maya', 'internal', 'Plan v2', '2026-09-28', %s, 'cmd-2')
                     """,
-                    (world_id, t2, t_past, h2),
+                    (company_id, t2, t_past, h2),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_mono")
 
@@ -237,22 +237,22 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, commit_seq,
+                    company_id, entity_id, version, entity_type, commit_seq,
                     occurred_at, available_at, acl_tokens, origin_kind,
                     actor_id, actor_kind, title, body_text, content_sha256, command_id
                 ) VALUES (%s, 'doc:meridian_plan', 2, 'document', 2,
                           %s, %s, ARRAY[1, 2]::int4[], 'actor',
                           'actor:maya', 'internal', 'Plan v2', '2026-09-28', %s, 'cmd-2')
                 """,
-                (world_id, t2, t2, h2),
+                (company_id, t2, t2, h2),
             )
             cur.execute(
                 """
                 UPDATE entity_versions
                    SET superseded_seq = 2, superseded_available_at = %s
-                 WHERE world_id = %s AND entity_id = 'doc:meridian_plan' AND version = 1
+                 WHERE company_id = %s AND entity_id = 'doc:meridian_plan' AND version = 1
                 """,
-                (t2, world_id),
+                (t2, company_id),
             )
             cur.execute("SAVEPOINT sp_ev_double_sup")
             with pytest.raises(pg_errors.RaiseException, match="only be backfilled once"):
@@ -260,9 +260,9 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
                     """
                     UPDATE entity_versions
                        SET superseded_seq = 3, superseded_available_at = %s
-                     WHERE world_id = %s AND entity_id = 'doc:meridian_plan' AND version = 1
+                     WHERE company_id = %s AND entity_id = 'doc:meridian_plan' AND version = 1
                     """,
-                    (t2 + timedelta(minutes=10), world_id),
+                    (t2 + timedelta(minutes=10), company_id),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_double_sup")
 
@@ -273,12 +273,12 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
             cur.execute(
                 """
                 INSERT INTO task_cases (
-                    suite_id, case_index, world_id, input_sha256, stage,
+                    suite_id, case_index, company_id, input_sha256, stage,
                     bundle_json, contract_json, approval_sha256
                 ) VALUES (%s, 0, %s, %s, 'verified',
                           '{"v": 1}'::jsonb, '{"q": "T1"}'::jsonb, %s)
                 """,
-                (suite_id, world_id, h1, h2),
+                (suite_id, company_id, h1, h2),
             )
             cur.execute(
                 """

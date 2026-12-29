@@ -21,7 +21,7 @@ def upgrade() -> None:
     # even when edges have since been superseded (superseded_seq IS NOT NULL).
     op.execute("""
     CREATE INDEX idx_edges_dst_bitemporal
-        ON entity_edges (world_id, dst_entity_id, edge_kind, commit_seq, available_at)
+        ON entity_edges (company_id, dst_entity_id, edge_kind, commit_seq, available_at)
     """)
 
 

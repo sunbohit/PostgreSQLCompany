@@ -40,7 +40,7 @@ T1600 = datetime(2026, 10, 1, 16, 0, tzinfo=UTC)
 @dataclass
 class _FakeEngCtx:
     actor: ActorIdentity
-    world_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    company_id: uuid.UUID = field(default_factory=uuid.uuid4)
     command_id: str = "eng-cmd-1"
     worker_epoch: int = 1
     observed_seq: int = 3
@@ -117,7 +117,7 @@ def _ctx(
     secops = GroupInfo(wid, "space:secops", "space", "SecOps", 20, {"allow_external_reports": True})
     core = GroupInfo(wid, "team:core", "team", "Core Eng", 21, {})
     return _FakeEngCtx(
-        world_id=wid,
+        company_id=wid,
         actor=actor,
         as_of=as_of,
         actor_tokens={

@@ -65,7 +65,7 @@ def test_kernel_command_validates_expected_versions_and_excludes_epoch_from_dige
     # Missing expected_versions entry must fail closed
     with pytest.raises(ValueError, match="expected_versions"):
         KernelCommand(
-            world_id=wid,
+            company_id=wid,
             command_id="cmd-1",
             worker_epoch=1,
             actor_id="actor:maya",
@@ -80,7 +80,7 @@ def test_kernel_command_validates_expected_versions_and_excludes_epoch_from_dige
         )
 
     cmd_e1 = KernelCommand(
-        world_id=wid,
+        company_id=wid,
         command_id="cmd-1",
         worker_epoch=1,
         actor_id="actor:maya",
@@ -94,7 +94,7 @@ def test_kernel_command_validates_expected_versions_and_excludes_epoch_from_dige
         events=(EventSpec("doc_published", ("doc:meridian_plan",)),),
     )
     cmd_e2 = KernelCommand(
-        world_id=wid,
+        company_id=wid,
         command_id="cmd-1",
         worker_epoch=2,
         actor_id="actor:maya",
@@ -122,7 +122,7 @@ def test_reservation_spec_rejects_non_positive_range_and_branch_scope_fields() -
             owner_event_id="evt-1",
         )
 
-    scope = BranchScope(base_world_id=uuid.uuid4(), base_snapshot_seq=10)
+    scope = BranchScope(base_company_id=uuid.uuid4(), base_snapshot_seq=10)
     assert scope.branch_id is None
 
 

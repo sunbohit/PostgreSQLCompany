@@ -100,7 +100,7 @@ class EmbeddingProvider(Protocol):
         self,
         texts: Sequence[str],
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[tuple[float, ...], ...]: ...
 
 
@@ -117,7 +117,7 @@ class RerankProvider(Protocol):
         documents: Sequence[str],
         *,
         top_k: int,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[RerankScore, ...]: ...
 
 
@@ -166,7 +166,7 @@ class SearchFilters:
 class RetrievalQuery:
     """Strict bitemporal, ACL-scoped hybrid search query (reserving optional ``BranchScope``)."""
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime
@@ -230,7 +230,7 @@ class SearchTimings:
 class RetrievalResult:
     """Honest, watermark-annotated hybrid search response."""
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime
@@ -244,7 +244,7 @@ class RetrievalResult:
     def canonical_payload(self) -> dict[str, object]:
         """Return deterministic semantic payload excluding non-deterministic wall-clock timings."""
         return {
-            "world_id": self.world_id,
+            "company_id": self.company_id,
             "principal_id": self.principal_id,
             "snapshot_seq": self.snapshot_seq,
             "as_of": self.as_of,

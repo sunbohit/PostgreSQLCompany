@@ -45,7 +45,7 @@ TokenResolver = Callable[
 
 def _default_token_resolver(
     cur: psycopg.Cursor[Any],
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -54,12 +54,12 @@ def _default_token_resolver(
     if is_live_frontier:
         return readonly.fetch_live_principal_tokens(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
         )
     return readonly.fetch_historical_principal_tokens(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -76,7 +76,7 @@ def _make_snippet(body_text: str, max_chars: int = SNIPPET_MAX_CHARS) -> str:
 def _resolve_authorized_tokens_fail_closed(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -84,17 +84,17 @@ def _resolve_authorized_tokens_fail_closed(
     token_resolver: TokenResolver,
 ) -> tuple[int, ...]:
     try:
-        return token_resolver(cur, world_id, principal_id, snapshot_seq, as_of, is_live_frontier)
+        return token_resolver(cur, company_id, principal_id, snapshot_seq, as_of, is_live_frontier)
     except Exception as exc:
         raise AuthorizationUnavailableError(
-            audit_reason=f"ACL token resolution failed for {principal_id!r} in {world_id}: {exc}"
+            audit_reason=f"ACL token resolution failed for {principal_id!r} in {company_id}: {exc}"
         ) from exc
 
 
 def _build_observed_records(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     raw_rows: Sequence[tuple[Any, ...]],
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -110,7 +110,7 @@ def _build_observed_records(
     # Collect authorized parent titles from both entity_versions and org_groups
     visible_parent_entities = readonly.fetch_authorized_entity_heads(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         entity_ids=parent_ids,
         principal_tokens=principal_tokens,
         snapshot_seq=snapshot_seq,
@@ -119,7 +119,7 @@ def _build_observed_records(
     )
     visible_parent_groups = readonly.fetch_authorized_group_titles(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         group_ids=parent_ids,
         principal_tokens=principal_tokens,
     )
@@ -127,7 +127,7 @@ def _build_observed_records(
     # Collect attachment edges and prune attachment metadata through the exact same ACL check
     att_edges = readonly.fetch_attachment_edges_at_slice(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         src_entity_ids=entity_ids,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -135,7 +135,7 @@ def _build_observed_records(
     all_att_targets = [dst for dsts in att_edges.values() for dst in dsts]
     visible_attachments = readonly.fetch_authorized_entity_heads(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         entity_ids=all_att_targets,
         principal_tokens=principal_tokens,
         snapshot_seq=snapshot_seq,
@@ -204,7 +204,7 @@ def _build_observed_records(
 def _observe_on_cursor(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -215,21 +215,21 @@ def _observe_on_cursor(
     token_resolver: TokenResolver,
 ) -> ObservationEnvelope:
     try:
-        frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
+        frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
     except Exception as exc:
         raise AuthorizationUnavailableError(
-            audit_reason=f"Failed reading world frontier state for {world_id}: {exc}"
+            audit_reason=f"Failed reading company frontier state for {company_id}: {exc}"
         ) from exc
 
     if frontier is None:
-        raise AccessDeniedError(audit_reason=f"World {world_id} not found")
+        raise AccessDeniedError(audit_reason=f"Company {company_id} not found")
 
     current_commit_seq, has_future_superseded = frontier
     is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
 
     tokens = _resolve_authorized_tokens_fail_closed(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -240,7 +240,7 @@ def _observe_on_cursor(
     # Fetch limit + 1 to report exact truncation honestly
     raw_rows = readonly.query_visible_entity_rows(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         principal_tokens=tokens,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -253,7 +253,7 @@ def _observe_on_cursor(
 
     records = _build_observed_records(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         raw_rows=page_rows,
         principal_tokens=tokens,
         snapshot_seq=snapshot_seq,
@@ -265,7 +265,7 @@ def _observe_on_cursor(
     if include_memories:
         mem_rows = readonly.fetch_visible_actor_memories(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             actor_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -284,7 +284,7 @@ def _observe_on_cursor(
         )
 
     return ObservationEnvelope(
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -298,7 +298,7 @@ def _observe_on_cursor(
 def observe(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -329,7 +329,7 @@ def observe(
         with conn.cursor() as cur:
             return _observe_on_cursor(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -344,7 +344,7 @@ def observe(
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
         return _observe_on_cursor(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -359,7 +359,7 @@ def observe(
 def _read_entity_on_cursor(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     entity_id: str,
     snapshot_seq: int,
@@ -367,21 +367,21 @@ def _read_entity_on_cursor(
     token_resolver: TokenResolver,
 ) -> ObservedRecord:
     try:
-        frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
+        frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
     except Exception as exc:
         raise AuthorizationUnavailableError(
-            audit_reason=f"Failed reading world frontier for {world_id}: {exc}"
+            audit_reason=f"Failed reading company frontier for {company_id}: {exc}"
         ) from exc
 
     if frontier is None:
-        raise AccessDeniedError(audit_reason=f"World {world_id} not found")
+        raise AccessDeniedError(audit_reason=f"Company {company_id} not found")
 
     current_commit_seq, has_future_superseded = frontier
     is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
 
     tokens = _resolve_authorized_tokens_fail_closed(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -391,7 +391,7 @@ def _read_entity_on_cursor(
 
     row = readonly.query_single_visible_entity_row(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         entity_id=entity_id,
         principal_tokens=tokens,
         snapshot_seq=snapshot_seq,
@@ -408,7 +408,7 @@ def _read_entity_on_cursor(
 
     records = _build_observed_records(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         raw_rows=(row,),
         principal_tokens=tokens,
         snapshot_seq=snapshot_seq,
@@ -421,7 +421,7 @@ def _read_entity_on_cursor(
 def read_entity_as(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     entity_id: str,
     snapshot_seq: int,
@@ -449,7 +449,7 @@ def read_entity_as(
         with conn.cursor() as cur:
             return _read_entity_on_cursor(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 entity_id=entity_id,
                 snapshot_seq=snapshot_seq,
@@ -461,7 +461,7 @@ def read_entity_as(
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
         return _read_entity_on_cursor(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             entity_id=entity_id,
             snapshot_seq=snapshot_seq,

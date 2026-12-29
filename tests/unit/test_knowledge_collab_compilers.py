@@ -44,7 +44,7 @@ class FakeCompileContext:
     """Pure in-memory implementation of ``ToolCompileContext`` for fast deterministic unit tests."""
 
     actor: ActorIdentity
-    world_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    company_id: uuid.UUID = field(default_factory=uuid.uuid4)
     command_id: str = "unit-cmd-1"
     worker_epoch: int = 1
     observed_seq: int = 5
@@ -112,7 +112,7 @@ def _base_ctx(
 ) -> FakeCompileContext:
     wid = uuid.uuid4()
     actor = ActorIdentity(
-        world_id=wid,
+        company_id=wid,
         actor_id=actor_id,
         actor_kind=actor_kind,
         display_name="Test Actor",
@@ -126,7 +126,7 @@ def _base_ctx(
     )
     mail_grp = GroupInfo(wid, "mail:team", "mail_group", "Team List", None, {})
     return FakeCompileContext(
-        world_id=wid,
+        company_id=wid,
         actor=actor,
         as_of=as_of,
         actor_tokens={"actor:maya": 2, "actor:daniel": 3, "actor:helena": 4, "actor:system": 5},

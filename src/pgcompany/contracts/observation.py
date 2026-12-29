@@ -85,7 +85,7 @@ class ObservationEnvelope:
     so private writes occurring after ``snapshot_seq`` never cause metadata side-channel diffs.
     """
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime

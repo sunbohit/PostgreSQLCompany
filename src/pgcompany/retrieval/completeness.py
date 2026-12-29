@@ -99,42 +99,44 @@ def _validate_common_args(
 def _resolve_frontier_tokens_and_watermarks(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
 ) -> tuple[bool, tuple[int, ...], int, int, int, str]:
     """Return ``(is_live, tokens, bm25_seq, embed_seq, required_entity_seq, actor_kind)``."""
     try:
-        frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
+        frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
     except Exception as exc:
         raise AuthorizationUnavailableError(
-            audit_reason=f"Completeness frontier lookup failed for {world_id}: {exc}"
+            audit_reason=f"Completeness frontier lookup failed for {company_id}: {exc}"
         ) from exc
     if frontier is None:
-        raise AccessDeniedError(audit_reason=f"World {world_id} not found")
+        raise AccessDeniedError(audit_reason=f"Company {company_id} not found")
 
     current_commit_seq, has_future_transition = frontier
     is_live = snapshot_seq >= current_commit_seq and not has_future_transition
 
     cur.execute(
-        "SELECT actor_kind FROM actors WHERE world_id = %s AND actor_id = %s",
-        (world_id, principal_id),
+        "SELECT actor_kind FROM actors WHERE company_id = %s AND actor_id = %s",
+        (company_id, principal_id),
     )
     arow = cur.fetchone()
     if arow is None:
         raise AccessDeniedError(
-            audit_reason=f"Principal {principal_id!r} not found in world {world_id}"
+            audit_reason=f"Principal {principal_id!r} not found in company {company_id}"
         )
     actor_kind = str(arow[0])
 
     try:
         tokens = (
-            readonly.fetch_live_principal_tokens(cur, world_id=world_id, principal_id=principal_id)
+            readonly.fetch_live_principal_tokens(
+                cur, company_id=company_id, principal_id=principal_id
+            )
             if is_live
             else readonly.fetch_historical_principal_tokens(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -146,8 +148,8 @@ def _resolve_frontier_tokens_and_watermarks(
         ) from exc
 
     cur.execute(
-        "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
-        (world_id,),
+        "SELECT bm25_seq, embed_seq FROM company_index_watermarks WHERE company_id = %s",
+        (company_id,),
     )
     wrow = cur.fetchone()
     bm25_seq = min(int(wrow[0]), snapshot_seq) if wrow is not None else 0
@@ -157,9 +159,9 @@ def _resolve_frontier_tokens_and_watermarks(
         """
         SELECT COALESCE(MAX(commit_seq), 0)
           FROM entity_versions
-         WHERE world_id = %s AND commit_seq <= %s
+         WHERE company_id = %s AND commit_seq <= %s
         """,
-        (world_id, snapshot_seq),
+        (company_id, snapshot_seq),
     )
     m_row = cur.fetchone()
     required_entity_seq = int(m_row[0]) if m_row is not None else 0
@@ -168,7 +170,7 @@ def _resolve_frontier_tokens_and_watermarks(
 
 def _evaluate_rows_and_build_receipt(
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -238,7 +240,7 @@ def _evaluate_rows_and_build_receipt(
     exhaustive = (not truncated) and watermarks_caught_up and (not reasons)
 
     receipt = ScopeCompletenessReceipt(
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -285,7 +287,7 @@ def _run_in_repeatable_readonly(
 def certify_org_reporting_tree_scope(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -328,7 +330,7 @@ def certify_org_reporting_tree_scope(
         _is_live, tokens, bm25_seq, embed_seq, req_seq, actor_kind = (
             _resolve_frontier_tokens_and_watermarks(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -348,7 +350,7 @@ def certify_org_reporting_tree_scope(
             (
                 root_actor_id,
                 root_actor_id,
-                world_id,
+                company_id,
                 list(kinds_tuple),
                 snapshot_seq,
                 as_of,
@@ -366,7 +368,7 @@ def certify_org_reporting_tree_scope(
             cur.execute(
                 ORG_TREE_ENTITIES_SQL,
                 (
-                    world_id,
+                    company_id,
                     list(tree_actors),
                     snapshot_seq,
                     as_of,
@@ -385,7 +387,7 @@ def certify_org_reporting_tree_scope(
             raw_rows = list(cur.fetchall())
 
         return _evaluate_rows_and_build_receipt(
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -416,7 +418,7 @@ def certify_org_reporting_tree_scope(
 def certify_group_hierarchy_scope(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -453,7 +455,7 @@ def certify_group_hierarchy_scope(
         _is_live, tokens, bm25_seq, embed_seq, req_seq, _actor_kind = (
             _resolve_frontier_tokens_and_watermarks(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -462,7 +464,7 @@ def certify_group_hierarchy_scope(
         # Principal must be authorized on every root group (fail-closed, no existence oracle)
         auth_roots = readonly.fetch_authorized_group_titles(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             group_ids=roots,
             principal_tokens=tokens,
         )
@@ -477,7 +479,7 @@ def certify_group_hierarchy_scope(
             GROUP_HIERARCHY_RECURSIVE_SQL,
             (
                 list(roots),
-                world_id,
+                company_id,
                 snapshot_seq,
                 as_of,
                 snapshot_seq,
@@ -497,7 +499,7 @@ def certify_group_hierarchy_scope(
         # Only retain descendant groups that the principal is authorized to see
         auth_desc_groups = readonly.fetch_authorized_group_titles(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             group_ids=expanded_groups,
             principal_tokens=tokens,
         )
@@ -511,7 +513,7 @@ def certify_group_hierarchy_scope(
         cur.execute(
             GROUP_HIERARCHY_ENTITIES_SQL,
             (
-                world_id,
+                company_id,
                 list(visible_groups),
                 include_member_authored,
                 list(expanded_actors),
@@ -532,7 +534,7 @@ def certify_group_hierarchy_scope(
         raw_rows = list(cur.fetchall())
 
         return _evaluate_rows_and_build_receipt(
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -563,7 +565,7 @@ def certify_group_hierarchy_scope(
 def certify_project_graph_scope(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -601,7 +603,7 @@ def certify_project_graph_scope(
         _is_live, tokens, bm25_seq, embed_seq, req_seq, _actor_kind = (
             _resolve_frontier_tokens_and_watermarks(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -615,7 +617,7 @@ def certify_project_graph_scope(
             # parent_entity_id when the principal is authorized for that parent container!
             auth_parent_ents = readonly.fetch_authorized_entity_heads(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 entity_ids=roots,
                 principal_tokens=tokens,
                 snapshot_seq=snapshot_seq,
@@ -624,7 +626,7 @@ def certify_project_graph_scope(
             )
             auth_parent_grps = readonly.fetch_authorized_group_titles(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 group_ids=roots,
                 principal_tokens=tokens,
             )
@@ -634,7 +636,7 @@ def certify_project_graph_scope(
             cur.execute(
                 PROJECT_GRAPH_VISIBLE_RECURSIVE_SQL,
                 (
-                    world_id,
+                    company_id,
                     snapshot_seq,
                     as_of,
                     snapshot_seq,
@@ -642,7 +644,7 @@ def certify_project_graph_scope(
                     list(tokens),
                     list(roots),
                     authorized_parent_roots,
-                    world_id,
+                    company_id,
                     snapshot_seq,
                     as_of,
                     snapshot_seq,
@@ -665,7 +667,7 @@ def certify_project_graph_scope(
             scanned_ids = tuple(str(r[0]) for r in raw_rows[:max_scan_records])
 
         return _evaluate_rows_and_build_receipt(
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,

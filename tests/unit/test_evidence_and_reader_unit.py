@@ -132,7 +132,7 @@ def test_evidence_bundle_freezing_json_roundtrip_and_tamper_rejection() -> None:
         content_sha256=SHA_A,
         binary_sha256=None,
         coverage=ReadCoverage(total_chars=11, spans=(CharSpan(0, 11),)),
-        excerpts=(EvidenceExcerpt(CharSpan(0, 11), "Hello World"),),
+        excerpts=(EvidenceExcerpt(CharSpan(0, 11), "Hello Corp!"),),
         version_chain=(VersionChainEntry(1, 1, T1200, T1200, "actor:maya", "Plan A", SHA_A),),
         inclusion_reason="seed",
         hop_distance=0,

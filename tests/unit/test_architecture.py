@@ -66,7 +66,7 @@ def test_real_repository_passes_under_two_seconds() -> None:
         ),
         (
             "src/pgcompany/operations/bad_new_store_module.py",
-            "from pgcompany.store import world_mutations\n",
+            "from pgcompany.store import company_mutations\n",
             "R4-OPS-VIA-KERNEL",
         ),
         (

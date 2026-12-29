@@ -13,11 +13,11 @@ from psycopg.types.json import Jsonb
 
 from pgcompany.contracts.config import DatabaseConfig
 from pgcompany.contracts.kernel import (
+    CompanyNotWritableError,
     EntityWrite,
     EventSpec,
     KernelCommand,
     StaleEpochError,
-    WorldNotWritableError,
 )
 from pgcompany.contracts.tools import (
     ERR_FORBIDDEN_CRUD_TOOL,
@@ -32,30 +32,30 @@ from pgcompany.kernel.acl import INTERNAL_TOKEN_ID
 from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.tool_compile import execute_tool
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
-def _current_seq(conn: psycopg.Connection[Any], world_id: uuid.UUID) -> int:
+def _current_seq(conn: psycopg.Connection[Any], company_id: uuid.UUID) -> int:
     with conn.cursor() as cur:
-        cur.execute("SELECT current_commit_seq FROM worlds WHERE world_id = %s", (world_id,))
+        cur.execute("SELECT current_commit_seq FROM companies WHERE company_id = %s", (company_id,))
         row = cur.fetchone()
         assert row is not None
         return int(row[0])
 
 
 def _rejected_ledger_rows(
-    conn: psycopg.Connection[Any], world_id: uuid.UUID
+    conn: psycopg.Connection[Any], company_id: uuid.UUID
 ) -> list[tuple[str, str, str, int | None]]:
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT actor_id, tool_name, command_id, commit_seq
               FROM action_ledger
-             WHERE world_id = %s
+             WHERE company_id = %s
                AND action_status = 'rejected'
              ORDER BY action_id ASC
             """,
-            (world_id,),
+            (company_id,),
         )
         return [(str(r[0]), str(r[1]), str(r[2]), r[3]) for r in cur.fetchall()]
 
@@ -63,7 +63,7 @@ def _rejected_ledger_rows(
 @pytest.mark.pg_integration
 def test_anti_spoofing_sender_clock_and_approval_authority(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Acceptance #1: forged sender/clock/origin_kind ignored; unauthorized approvals rejected."""
     reg = build_default_registry()
@@ -73,13 +73,13 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         # Seed a pending budget approval request authored by Priya, assigned to Helena
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="seed-req-budget",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -112,7 +112,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         spoof_msg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-spoof-msg",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -139,7 +139,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
                 """
                 SELECT actor_id, occurred_at, origin_kind
                   FROM entity_versions
-                 WHERE world_id = %s AND entity_id = %s
+                 WHERE company_id = %s AND entity_id = %s
                 """,
                 (wid, msg_id),
             )
@@ -151,7 +151,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         spoof_approve = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-maya-spoof-approve",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -179,7 +179,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
                 """
                 UPDATE actors
                    SET profile_json = %s
-                 WHERE world_id = %s AND actor_id = 'actor:daniel'
+                 WHERE company_id = %s AND actor_id = 'actor:daniel'
                 """,
                 (Jsonb({"capabilities": ["budget_approver"]}), wid),
             )
@@ -187,7 +187,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         wrong_approver = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-daniel-wrong-approver",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -210,7 +210,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="seed-self-req",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -237,7 +237,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         self_approve = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-daniel-self-approve",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -255,7 +255,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         ok_approve = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-helena-approve",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -277,7 +277,7 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
         dup_approve = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-helena-reapprove",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -298,22 +298,22 @@ def test_anti_spoofing_sender_clock_and_approval_authority(
 
 
 @pytest.mark.pg_integration
-def test_forbidden_crud_unknown_unauthorized_fencing_and_finished_world_reads(
+def test_forbidden_crud_unknown_unauthorized_fencing_and_finished_company_reads(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Contract 1 & 3: CRUD/unknown/unauthorized rejected + audited; fencing stays hard error."""
     reg = build_default_registry()
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
-        # Seed one readable doc so we can verify reads still succeed on finished worlds
+        # Seed one readable doc so we can verify reads still succeed on finished companies
         pub = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-init-doc",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -344,7 +344,7 @@ def test_forbidden_crud_unknown_unauthorized_fencing_and_finished_world_reads(
             rec = execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=f"cmd-rej-{cmd_idx}",
                     worker_epoch=1,
                     actor_id=actor_id,
@@ -370,7 +370,7 @@ def test_forbidden_crud_unknown_unauthorized_fencing_and_finished_world_reads(
             execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="cmd-stale-epoch",
                     worker_epoch=99,
                     actor_id="actor:maya",
@@ -383,16 +383,16 @@ def test_forbidden_crud_unknown_unauthorized_fencing_and_finished_world_reads(
             )
         assert len(_rejected_ledger_rows(conn, wid)) == 5
 
-        # Transition world to 'finished': writes raise WorldNotWritableError, reads STILL work!
+        # Transition company to 'finished': writes raise CompanyNotWritableError, reads STILL work!
         with conn.transaction(), conn.cursor() as cur:
             cur.execute(
-                "UPDATE worlds SET lifecycle_state = 'finished' WHERE world_id = %s", (wid,)
+                "UPDATE companies SET lifecycle_state = 'finished' WHERE company_id = %s", (wid,)
             )
-        with pytest.raises(WorldNotWritableError):
+        with pytest.raises(CompanyNotWritableError):
             execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="cmd-write-finished",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -407,7 +407,7 @@ def test_forbidden_crud_unknown_unauthorized_fencing_and_finished_world_reads(
         read_ok = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-read-finished",
                 worker_epoch=1,
                 actor_id="actor:maya",

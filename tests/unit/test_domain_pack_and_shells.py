@@ -253,7 +253,7 @@ def test_group_membership_and_scheduled_event_writes_validate_and_affect_digest(
         ScheduledEventWrite(ts, -1, "meeting_completed", "tok-1")
 
     base = KernelCommand(
-        world_id=wid,
+        company_id=wid,
         command_id="c1",
         worker_epoch=1,
         actor_id="actor:helena",
@@ -265,7 +265,7 @@ def test_group_membership_and_scheduled_event_writes_validate_and_affect_digest(
         events=(EventSpec("group_membership_changed"),),
     )
     with_gmw = KernelCommand(
-        world_id=wid,
+        company_id=wid,
         command_id="c1",
         worker_epoch=1,
         actor_id="actor:helena",
@@ -280,7 +280,7 @@ def test_group_membership_and_scheduled_event_writes_validate_and_affect_digest(
         events=(EventSpec("group_membership_changed"),),
     )
     with_sev = KernelCommand(
-        world_id=wid,
+        company_id=wid,
         command_id="c1",
         worker_epoch=1,
         actor_id="actor:helena",

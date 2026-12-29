@@ -77,17 +77,17 @@ def test_inline_binary_limit_enforces_64kb_redline() -> None:
 
 
 def test_live_llm_mode_requires_explicit_positive_budget_caps() -> None:
-    with pytest.raises(ConfigValidationError, match="max_usd_per_world"):
+    with pytest.raises(ConfigValidationError, match="max_usd_per_company"):
         parse_config_dict({"config_version": 2, "budget": {"mode": "live_llm"}})
 
-    with pytest.raises(ConfigValidationError, match="max_tokens_per_world"):
+    with pytest.raises(ConfigValidationError, match="max_tokens_per_company"):
         parse_config_dict(
             {
                 "config_version": 2,
                 "budget": {
                     "mode": "live_llm",
-                    "max_usd_per_world": 10.0,
-                    "max_tokens_per_world": 0,
+                    "max_usd_per_company": 10.0,
+                    "max_tokens_per_company": 0,
                 },
             }
         )
@@ -97,13 +97,13 @@ def test_live_llm_mode_requires_explicit_positive_budget_caps() -> None:
             "config_version": 2,
             "budget": {
                 "mode": "live_llm",
-                "max_usd_per_world": 10.0,
-                "max_tokens_per_world": 200_000,
+                "max_usd_per_company": 10.0,
+                "max_tokens_per_company": 200_000,
             },
         }
     )
-    assert valid.budget.max_usd_per_world == 10.0
-    assert valid.budget.max_tokens_per_world == 200_000
+    assert valid.budget.max_usd_per_company == 10.0
+    assert valid.budget.max_tokens_per_company == 200_000
 
 
 @pytest.mark.parametrize("bad_dir", ["plans/cas", "docs/blobs", "reports/spool"])
@@ -119,7 +119,7 @@ def test_migration_dry_run_preserves_values_without_modifying_file(tmp_path: Pat
         "  dsn: postgresql://custom_app:secret@127.0.0.1:6432/custom_db\n"
         "storage:\n"
         "  binary_dir: .local-data/custom_cas\n"
-        "world_defaults:\n"
+        "company_defaults:\n"
         "  revocation_policy: human_like\n"
     )
     cfg_file = tmp_path / "legacy.yaml"
@@ -134,7 +134,7 @@ def test_migration_dry_run_preserves_values_without_modifying_file(tmp_path: Pat
         "postgresql://custom_app:secret@127.0.0.1:6432/custom_db"
     )
     assert res.validated_config.storage.cas_root == ".local-data/custom_cas"
-    assert res.validated_config.world_defaults.memory_revocation_mode == "human_like"
+    assert res.validated_config.company_defaults.memory_revocation_mode == "human_like"
 
 
 def test_migration_apply_and_cli_exit_codes(tmp_path: Path) -> None:

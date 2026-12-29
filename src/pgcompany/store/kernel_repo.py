@@ -1,8 +1,8 @@
-"""PostgreSQL transactional write repository for the World Kernel (TC-06).
+"""PostgreSQL transactional write repository for the Company Kernel (TC-06).
 
 This module is deliberately excluded from ``_STORE_READONLY_MODULES`` in
 ``scripts/check_architecture.py`` so ``agents/``, ``evaluation/``, and ``operations/``
-cannot bypass ``kernel.commit_command`` to mutate world state directly.
+cannot bypass ``kernel.commit_command`` to mutate company state directly.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from pgcompany.contracts.kernel import (
     ActorKind,
     CommandConflictError,
     CommandReceipt,
+    CompanyNotWritableError,
     EdgeWrite,
     EventSpec,
     KernelCommand,
@@ -32,43 +33,42 @@ from pgcompany.contracts.kernel import (
     ScheduledEventWrite,
     StaleEpochError,
     VersionConflictError,
-    WorldNotWritableError,
 )
 
 
-def lock_world_and_verify_epoch(
+def lock_company_and_verify_epoch(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     worker_epoch: int,
     allowed_states: Sequence[str],
 ) -> tuple[int, int]:
-    """Lock the single ``worlds`` row, verify lifecycle & fencing epoch.
+    """Lock the single ``companies`` row, verify lifecycle & fencing epoch.
 
     Returns ``(current_epoch, current_commit_seq)``.
     """
     cur.execute(
         """
         SELECT current_epoch, current_commit_seq, lifecycle_state
-          FROM worlds
-         WHERE world_id = %s
+          FROM companies
+         WHERE company_id = %s
            FOR UPDATE
         """,
-        (world_id,),
+        (company_id,),
     )
     row = cur.fetchone()
     if row is None:
-        raise WorldNotWritableError(f"World {world_id} does not exist")
+        raise CompanyNotWritableError(f"Company {company_id} does not exist")
 
     current_epoch = int(row[0])
     current_commit_seq = int(row[1])
     lifecycle_state = str(row[2])
 
     if current_epoch != worker_epoch:
-        raise StaleEpochError(world_id, worker_epoch, current_epoch)
+        raise StaleEpochError(company_id, worker_epoch, current_epoch)
     if lifecycle_state not in allowed_states:
-        raise WorldNotWritableError(
-            f"World {world_id} is in lifecycle_state={lifecycle_state!r} "
+        raise CompanyNotWritableError(
+            f"Company {company_id} is in lifecycle_state={lifecycle_state!r} "
             f"(allowed: {tuple(allowed_states)})"
         )
     return current_epoch, current_commit_seq
@@ -77,7 +77,7 @@ def lock_world_and_verify_epoch(
 def fetch_existing_receipt(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     command_id: str,
     payload_sha256: str,
 ) -> CommandReceipt | None:
@@ -86,9 +86,9 @@ def fetch_existing_receipt(
         """
         SELECT payload_sha256, status, commit_seq, error_code, result_json
           FROM command_receipts
-         WHERE world_id = %s AND command_id = %s
+         WHERE company_id = %s AND command_id = %s
         """,
-        (world_id, command_id),
+        (company_id, command_id),
     )
     row = cur.fetchone()
     if row is None:
@@ -105,7 +105,7 @@ def fetch_existing_receipt(
     raw_ordinals = result_json.get("event_ordinals", [])
     raw_versions = result_json.get("written_versions", {})
     return CommandReceipt(
-        world_id=world_id,
+        company_id=company_id,
         command_id=command_id,
         payload_sha256=stored_digest,
         status=row[1],
@@ -121,7 +121,7 @@ def fetch_existing_receipt(
 def lock_and_verify_expected_versions(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     expected_versions: dict[str, int],
 ) -> dict[str, int]:
     """Lock target live entity versions in strict lexicographical order and verify versions."""
@@ -133,13 +133,13 @@ def lock_and_verify_expected_versions(
         """
         SELECT entity_id, version
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND entity_id = ANY(%s)
            AND superseded_seq IS NULL
          ORDER BY entity_id ASC
            FOR UPDATE
         """,
-        (world_id, ordered_ids),
+        (company_id, ordered_ids),
     )
     actual_versions: dict[str, int] = {str(r[0]): int(r[1]) for r in cur.fetchall()}
 
@@ -154,24 +154,24 @@ def lock_and_verify_expected_versions(
 def advance_commit_seq(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     worker_epoch: int,
 ) -> int:
-    """Atomically increment ``worlds.current_commit_seq`` guarded by ``current_epoch``."""
+    """Atomically increment ``companies.current_commit_seq`` guarded by ``current_epoch``."""
     cur.execute(
         """
-        UPDATE worlds
+        UPDATE companies
            SET current_commit_seq = current_commit_seq + 1,
                updated_at = now()
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND current_epoch = %s
         RETURNING current_commit_seq
         """,
-        (world_id, worker_epoch),
+        (company_id, worker_epoch),
     )
     row = cur.fetchone()
     if row is None:
-        raise StaleEpochError(world_id, worker_epoch, -1)
+        raise StaleEpochError(company_id, worker_epoch, -1)
     return int(row[0])
 
 
@@ -215,30 +215,30 @@ def apply_entity_writes(
                 UPDATE entity_versions
                    SET superseded_seq = %s,
                        superseded_available_at = %s
-                 WHERE world_id = %s
+                 WHERE company_id = %s
                    AND entity_id = %s
                    AND version = %s
                 """,
-                (commit_seq, ew.available_at, command.world_id, ew.entity_id, prev_ver),
+                (commit_seq, ew.available_at, command.company_id, ew.entity_id, prev_ver),
             )
             cur.execute(
                 """
                 UPDATE search_chunks
                    SET superseded_seq = %s,
                        superseded_available_at = %s
-                 WHERE world_id = %s
+                 WHERE company_id = %s
                    AND entity_id = %s
                    AND version = %s
                    AND superseded_seq IS NULL
                 """,
-                (commit_seq, ew.available_at, command.world_id, ew.entity_id, prev_ver),
+                (commit_seq, ew.available_at, command.company_id, ew.entity_id, prev_ver),
             )
 
         try:
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, parent_entity_id,
+                    company_id, entity_id, version, entity_type, parent_entity_id,
                     commit_seq, occurred_at, available_at, effective_time,
                     acl_tokens, origin_kind, actor_id, actor_kind,
                     title, body_text, metadata_json, binary_sha256,
@@ -252,7 +252,7 @@ def apply_entity_writes(
                 )
                 """,
                 (
-                    command.world_id,
+                    command.company_id,
                     ew.entity_id,
                     new_ver,
                     ew.entity_type,
@@ -288,7 +288,7 @@ def apply_entity_writes(
                 cur.execute(
                     """
                     INSERT INTO search_chunks (
-                        world_id, entity_id, version, chunk_ordinal, entity_type,
+                        company_id, entity_id, version, chunk_ordinal, entity_type,
                         parent_entity_id, parent_title, owner_actor_id,
                         commit_seq, available_at, acl_tokens,
                         char_start, char_end, title_text, chunk_text
@@ -300,7 +300,7 @@ def apply_entity_writes(
                     )
                     """,
                     (
-                        command.world_id,
+                        command.company_id,
                         ew.entity_id,
                         new_ver,
                         ordinal,
@@ -332,13 +332,13 @@ def apply_entity_writes(
     if ordered_writes:
         cur.execute(
             """
-            INSERT INTO world_index_watermarks (world_id, bm25_seq, embed_seq, updated_at)
+            INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
             VALUES (%s, %s, 0, now())
-            ON CONFLICT (world_id)
-            DO UPDATE SET bm25_seq = GREATEST(world_index_watermarks.bm25_seq, EXCLUDED.bm25_seq),
+            ON CONFLICT (company_id)
+            DO UPDATE SET bm25_seq = GREATEST(company_index_watermarks.bm25_seq, EXCLUDED.bm25_seq),
                           updated_at = now()
             """,
-            (command.world_id, commit_seq),
+            (command.company_id, commit_seq),
         )
 
     return written_versions, auto_outbox
@@ -347,7 +347,7 @@ def apply_entity_writes(
 def apply_edge_writes(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     commit_seq: int,
     edges: Sequence[EdgeWrite],
 ) -> None:
@@ -358,7 +358,7 @@ def apply_edge_writes(
                 UPDATE entity_edges
                    SET superseded_seq = %s,
                        superseded_available_at = %s
-                 WHERE world_id = %s
+                 WHERE company_id = %s
                    AND src_entity_id = %s
                    AND edge_kind = %s
                    AND superseded_seq IS NULL
@@ -366,7 +366,7 @@ def apply_edge_writes(
                 (
                     commit_seq,
                     edge.available_at,
-                    world_id,
+                    company_id,
                     edge.src_entity_id,
                     edge.edge_kind,
                 ),
@@ -377,7 +377,7 @@ def apply_edge_writes(
                 UPDATE entity_edges
                    SET superseded_seq = %s,
                        superseded_available_at = %s
-                 WHERE world_id = %s
+                 WHERE company_id = %s
                    AND src_entity_id = %s
                    AND edge_kind = %s
                    AND dst_entity_id = %s
@@ -386,7 +386,7 @@ def apply_edge_writes(
                 (
                     commit_seq,
                     edge.available_at,
-                    world_id,
+                    company_id,
                     edge.src_entity_id,
                     edge.edge_kind,
                     edge.dst_entity_id,
@@ -395,12 +395,12 @@ def apply_edge_writes(
         cur.execute(
             """
             INSERT INTO entity_edges (
-                world_id, src_entity_id, edge_kind, dst_entity_id,
+                company_id, src_entity_id, edge_kind, dst_entity_id,
                 commit_seq, available_at, is_active, metadata_json
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
-                world_id,
+                company_id,
                 edge.src_entity_id,
                 edge.edge_kind,
                 edge.dst_entity_id,
@@ -415,7 +415,7 @@ def apply_edge_writes(
 def apply_obligation_writes(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     commit_seq: int,
     obligations: Sequence[ObligationWrite],
 ) -> None:
@@ -424,11 +424,11 @@ def apply_obligation_writes(
         cur.execute(
             """
             INSERT INTO obligations (
-                world_id, obligation_id, owner_id, requester_id, source_entity_id,
+                company_id, obligation_id, owner_id, requester_id, source_entity_id,
                 obligation_kind, state, due_at, required_artifact,
                 witness_commit_seq, cadence_json, updated_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-            ON CONFLICT (world_id, obligation_id)
+            ON CONFLICT (company_id, obligation_id)
             DO UPDATE SET
                 owner_id = EXCLUDED.owner_id,
                 requester_id = EXCLUDED.requester_id,
@@ -444,7 +444,7 @@ def apply_obligation_writes(
                 updated_at = now()
             """,
             (
-                world_id,
+                company_id,
                 ob.obligation_id,
                 ob.owner_id,
                 ob.requester_id,
@@ -462,7 +462,7 @@ def apply_obligation_writes(
 def insert_reservation_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     spec: ReservationSpec,
     commit_seq: int = 0,
 ) -> None:
@@ -471,13 +471,13 @@ def insert_reservation_row(
         cur.execute(
             """
             INSERT INTO resource_reservations (
-                reservation_id, world_id, resource_id, occupied_range,
+                reservation_id, company_id, resource_id, occupied_range,
                 activity_kind, owner_event_id, is_active, created_commit_seq
             ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s)
             """,
             (
                 spec.reservation_id,
-                world_id,
+                company_id,
                 spec.resource_id,
                 occupied,
                 spec.activity_kind,
@@ -495,7 +495,7 @@ def insert_reservation_row(
 def deactivate_reservation_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     reservation_id: UUID,
     commit_seq: int | None = None,
 ) -> bool:
@@ -504,11 +504,11 @@ def deactivate_reservation_row(
         UPDATE resource_reservations
            SET is_active = FALSE,
                cancelled_commit_seq = COALESCE(%s, cancelled_commit_seq)
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND reservation_id = %s
            AND is_active = TRUE
         """,
-        (commit_seq, world_id, reservation_id),
+        (commit_seq, company_id, reservation_id),
     )
     return cur.rowcount > 0
 
@@ -525,13 +525,13 @@ def insert_events(
         cur.execute(
             """
             INSERT INTO events (
-                world_id, commit_seq, event_ordinal, event_type, command_id,
+                company_id, commit_seq, event_ordinal, event_type, command_id,
                 actor_id, observed_seq, origin_kind, entity_refs,
                 payload_json, occurred_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
-                command.world_id,
+                command.company_id,
                 commit_seq,
                 ordinal,
                 spec.event_type,
@@ -558,13 +558,13 @@ def insert_action_ledger_row(
     cur.execute(
         """
         INSERT INTO action_ledger (
-            world_id, actor_id, actor_kind, tool_name, action_status,
+            company_id, actor_id, actor_kind, tool_name, action_status,
             is_measurable_act, command_id, commit_seq, at_sim_time,
             sim_cost_minutes, args_digest
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
-            command.world_id,
+            command.company_id,
             command.actor_id,
             command.actor_kind,
             command.tool_name,
@@ -582,7 +582,7 @@ def insert_action_ledger_row(
 def insert_rejected_action_ledger_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     actor_id: str,
     actor_kind: ActorKind,
     tool_name: str,
@@ -591,17 +591,17 @@ def insert_rejected_action_ledger_row(
     args_digest: str,
     is_measurable_act: bool = True,
 ) -> None:
-    """Record a rejected tool invocation with ``commit_seq = NULL`` (no world seq increment)."""
+    """Record a rejected tool invocation with ``commit_seq = NULL`` (no company seq increment)."""
     cur.execute(
         """
         INSERT INTO action_ledger (
-            world_id, actor_id, actor_kind, tool_name, action_status,
+            company_id, actor_id, actor_kind, tool_name, action_status,
             is_measurable_act, command_id, commit_seq, at_sim_time,
             sim_cost_minutes, args_digest
         ) VALUES (%s, %s, %s, %s, 'rejected', %s, %s, NULL, %s, 0.0, %s)
         """,
         (
-            world_id,
+            company_id,
             actor_id,
             actor_kind,
             tool_name,
@@ -616,14 +616,14 @@ def insert_rejected_action_ledger_row(
 def insert_scheduled_events(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     commit_seq: int,
     scheduled_events: Sequence[ScheduledEventWrite],
 ) -> None:
     """Enqueue future discrete-event completions atomically with the scheduling commit.
 
     Note for TC-14 scheduler: commit-linked completions reserve ``commit_seq * 1_000 + ordinal``;
-    non-commit arrivals/activations in TC-14 will coordinate via a unified per-world sequence
+    non-commit arrivals/activations in TC-14 will coordinate via a unified per-company sequence
     source to guarantee zero ``reserved_seq`` collisions.
     """
     for ordinal, sev in enumerate(scheduled_events):
@@ -631,13 +631,13 @@ def insert_scheduled_events(
         cur.execute(
             """
             INSERT INTO sim_event_queue (
-                world_id, scheduled_time, phase, reserved_seq,
+                company_id, scheduled_time, phase, reserved_seq,
                 event_kind, actor_id, dedup_token, payload_json, status,
                 created_commit_seq
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
             """,
             (
-                world_id,
+                company_id,
                 sev.scheduled_time,
                 sev.phase,
                 reserved_seq,
@@ -653,7 +653,7 @@ def insert_scheduled_events(
 def complete_scheduled_events(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     dedup_tokens: Sequence[str],
     commit_seq: int | None = None,
 ) -> None:
@@ -669,18 +669,18 @@ def complete_scheduled_events(
         UPDATE sim_event_queue
            SET status = 'done',
                completed_commit_seq = COALESCE(%s, completed_commit_seq)
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND dedup_token = ANY(%s)
            AND status IN ('pending', 'in_flight')
         """,
-        (commit_seq, world_id, list(dedup_tokens)),
+        (commit_seq, company_id, list(dedup_tokens)),
     )
 
 
 def insert_outbox_rows(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     commit_seq: int,
     messages: Sequence[OutboxWrite],
 ) -> None:
@@ -688,20 +688,20 @@ def insert_outbox_rows(
         if msg.available_after is None:
             cur.execute(
                 """
-                INSERT INTO outbox (world_id, commit_seq, topic, dedup_key, payload_json)
+                INSERT INTO outbox (company_id, commit_seq, topic, dedup_key, payload_json)
                 VALUES (%s, %s, %s, %s, %s)
                 """,
-                (world_id, commit_seq, msg.topic, msg.dedup_key, Jsonb(msg.payload)),
+                (company_id, commit_seq, msg.topic, msg.dedup_key, Jsonb(msg.payload)),
             )
         else:
             cur.execute(
                 """
                 INSERT INTO outbox (
-                    world_id, commit_seq, topic, dedup_key, payload_json, available_after
+                    company_id, commit_seq, topic, dedup_key, payload_json, available_after
                 ) VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    world_id,
+                    company_id,
                     commit_seq,
                     msg.topic,
                     msg.dedup_key,
@@ -719,12 +719,12 @@ def insert_command_receipt(
     cur.execute(
         """
         INSERT INTO command_receipts (
-            world_id, command_id, payload_sha256, status,
+            company_id, command_id, payload_sha256, status,
             commit_seq, error_code, result_json
         ) VALUES (%s, %s, %s, %s, %s, %s, %s)
         """,
         (
-            receipt.world_id,
+            receipt.company_id,
             receipt.command_id,
             receipt.payload_sha256,
             receipt.status,

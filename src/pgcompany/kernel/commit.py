@@ -1,7 +1,7 @@
-"""Five-in-one ACID World Kernel commit pipeline (TC-06).
+"""Five-in-one ACID Company Kernel commit pipeline (TC-06).
 
 Executes inside a single short PostgreSQL transaction (< 5 ms target):
-1. Locks the target ``worlds`` row, enforces ``current_epoch == worker_epoch`` fencing,
+1. Locks the target ``companies`` row, enforces ``current_epoch == worker_epoch`` fencing,
    and verifies writable ``lifecycle_state``.
 2. Enforces ``command_id`` idempotency via ``command_receipts`` (same digest -> replay
    without bumping ``commit_seq`` or writing duplicate outbox; changed digest -> conflict).
@@ -52,10 +52,10 @@ def commit_command(
     payload_digest = command.payload_sha256()
 
     with conn.transaction(), conn.cursor() as cur:
-        # 1. Lock world row + verify storage-level fencing epoch & lifecycle
-        kernel_repo.lock_world_and_verify_epoch(
+        # 1. Lock company row + verify storage-level fencing epoch & lifecycle
+        kernel_repo.lock_company_and_verify_epoch(
             cur,
-            world_id=command.world_id,
+            company_id=command.company_id,
             worker_epoch=command.worker_epoch,
             allowed_states=allowed_lifecycle_states,
         )
@@ -63,7 +63,7 @@ def commit_command(
         # 2. Idempotency check BEFORE advancing commit_seq (zero sequence gaps on retry)
         existing = kernel_repo.fetch_existing_receipt(
             cur,
-            world_id=command.world_id,
+            company_id=command.company_id,
             command_id=command.command_id,
             payload_sha256=payload_digest,
         )
@@ -73,14 +73,14 @@ def commit_command(
         # 3. Multi-entity optimistic lock check in deterministic lexicographical order
         kernel_repo.lock_and_verify_expected_versions(
             cur,
-            world_id=command.world_id,
+            company_id=command.company_id,
             expected_versions=command.expected_versions,
         )
 
-        # 4. Advance per-world monotonic commit_seq guarded by current_epoch
+        # 4. Advance per-company monotonic commit_seq guarded by current_epoch
         commit_seq = kernel_repo.advance_commit_seq(
             cur,
-            world_id=command.world_id,
+            company_id=command.company_id,
             worker_epoch=command.worker_epoch,
         )
 
@@ -99,7 +99,7 @@ def commit_command(
         for gmw in ordered_gmws:
             record_group_membership(
                 cur,
-                world_id=command.world_id,
+                company_id=command.company_id,
                 group_id=gmw.group_id,
                 member_id=gmw.member_id,
                 member_kind=gmw.member_kind,
@@ -116,7 +116,7 @@ def commit_command(
                 if command.expected_versions[ew.entity_id] > 0:
                     invalidate_revoked_entity_memories(
                         cur,
-                        world_id=command.world_id,
+                        company_id=command.company_id,
                         entity_id=ew.entity_id,
                         new_acl_tokens=ew.acl_tokens,
                         is_deleted=ew.is_deleted,
@@ -126,14 +126,14 @@ def commit_command(
         if command.cancel_reservation_ids:
             cancel_reservations(
                 cur,
-                world_id=command.world_id,
+                company_id=command.company_id,
                 reservation_ids=command.cancel_reservation_ids,
                 commit_seq=commit_seq,
             )
         if command.reservations:
             reserve_resources(
                 cur,
-                world_id=command.world_id,
+                company_id=command.company_id,
                 reservations=command.reservations,
                 commit_seq=commit_seq,
             )
@@ -149,7 +149,7 @@ def commit_command(
             **(extra_result or {}),
         }
         receipt = CommandReceipt(
-            world_id=command.world_id,
+            company_id=command.company_id,
             command_id=command.command_id,
             payload_sha256=payload_digest,
             status=command.status,
@@ -163,27 +163,27 @@ def commit_command(
         with conn.pipeline():
             kernel_repo.apply_edge_writes(
                 cur,
-                world_id=command.world_id,
+                company_id=command.company_id,
                 commit_seq=commit_seq,
                 edges=command.edge_writes,
             )
             kernel_repo.apply_obligation_writes(
                 cur,
-                world_id=command.world_id,
+                company_id=command.company_id,
                 commit_seq=commit_seq,
                 obligations=command.obligation_writes,
             )
             if command.scheduled_events:
                 kernel_repo.insert_scheduled_events(
                     cur,
-                    world_id=command.world_id,
+                    company_id=command.company_id,
                     commit_seq=commit_seq,
                     scheduled_events=command.scheduled_events,
                 )
             if command.complete_scheduled_dedup_tokens:
                 kernel_repo.complete_scheduled_events(
                     cur,
-                    world_id=command.world_id,
+                    company_id=command.company_id,
                     dedup_tokens=command.complete_scheduled_dedup_tokens,
                     commit_seq=commit_seq,
                 )
@@ -201,7 +201,7 @@ def commit_command(
             )
             kernel_repo.insert_outbox_rows(
                 cur,
-                world_id=command.world_id,
+                company_id=command.company_id,
                 commit_seq=commit_seq,
                 messages=all_outbox,
             )

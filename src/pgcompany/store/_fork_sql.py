@@ -1,4 +1,4 @@
-"""Server-side SQL statements for zero-copy counterfactual world fork (TC-17)."""
+"""Server-side SQL statements for zero-copy counterfactual company fork (TC-17)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ RECOMPUTE_PRINCIPAL_ACL_SETS_SQL = """
 WITH RECURSIVE live_groups(actor_id, group_id, path) AS (
     SELECT gm.member_id, gm.group_id, ARRAY[gm.group_id]::text[]
       FROM group_memberships gm
-     WHERE gm.world_id = %s
+     WHERE gm.company_id = %s
        AND gm.member_kind = 'actor'
        AND gm.superseded_seq IS NULL
        AND gm.is_active = TRUE
@@ -14,7 +14,7 @@ WITH RECURSIVE live_groups(actor_id, group_id, path) AS (
     SELECT lg.actor_id, p.group_id, lg.path || p.group_id
       FROM live_groups lg
       JOIN group_memberships p
-        ON p.world_id = %s
+        ON p.company_id = %s
        AND p.member_id = lg.group_id
        AND p.member_kind = 'group'
        AND p.superseded_seq IS NULL
@@ -25,18 +25,18 @@ actor_base_tokens AS (
     SELECT a.actor_id, d.token_id
       FROM actors a
       JOIN acl_token_dict d
-        ON d.world_id = a.world_id
+        ON d.company_id = a.company_id
        AND (
            d.token_key = a.actor_id
            OR (a.actor_kind = 'internal' AND d.token_key = '@internal')
        )
-     WHERE a.world_id = %s
+     WHERE a.company_id = %s
 ),
 actor_container_tokens AS (
     SELECT lg.actor_id, og.acl_token_id AS token_id
       FROM live_groups lg
       JOIN org_groups og
-        ON og.world_id = %s
+        ON og.company_id = %s
        AND og.group_id = lg.group_id
      WHERE og.acl_token_id IS NOT NULL
        AND og.group_kind <> 'mail_group'
@@ -47,7 +47,7 @@ combined AS (
     SELECT actor_id, token_id FROM actor_container_tokens
 )
 INSERT INTO principal_token_sets (
-    world_id, principal_id, token_ids, policy_seq, updated_at
+    company_id, principal_id, token_ids, policy_seq, updated_at
 )
 SELECT %s,
        a.actor_id,
@@ -59,7 +59,7 @@ SELECT %s,
        now()
   FROM actors a
   LEFT JOIN combined c ON c.actor_id = a.actor_id
- WHERE a.world_id = %s
+ WHERE a.company_id = %s
  GROUP BY a.actor_id
 """
 
@@ -83,7 +83,7 @@ SELECT rr.reservation_id,
            ELSE NULL
        END AS effective_cancelled_commit_seq
   FROM resource_reservations rr
- WHERE rr.world_id = %s
+ WHERE rr.company_id = %s
    AND rr.created_commit_seq <= %s
  ORDER BY rr.reservation_id ASC
 """
@@ -92,7 +92,7 @@ SELECT_ENTITIES_WITH_RESERVATION_IDS_SQL = """
 SELECT entity_id, version, entity_type, parent_entity_id,
        title, body_text, metadata_json, binary_sha256, is_deleted
   FROM entity_versions
- WHERE world_id = %s
+ WHERE company_id = %s
    AND commit_seq <= %s
    AND (metadata_json ? 'reservation_ids')
    AND jsonb_typeof(metadata_json->'reservation_ids') = 'array'
@@ -108,7 +108,7 @@ SELECT %s, entity_id, version, entity_type, parent_entity_id,
        title, body_text, metadata_json,
        binary_sha256, content_sha256, command_id, is_deleted
   FROM entity_versions
- WHERE world_id = %s AND commit_seq <= %s
+ WHERE company_id = %s AND commit_seq <= %s
 """
 
 COPY_ENTITY_VERSIONS_WITH_REMAPPED_META_SQL = """
@@ -131,12 +131,12 @@ SELECT %s, ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
   FROM entity_versions ev
   LEFT JOIN overrides ov
     ON ov.eid = ev.entity_id AND ov.ver = ev.version
- WHERE ev.world_id = %s AND ev.commit_seq <= %s
+ WHERE ev.company_id = %s AND ev.commit_seq <= %s
 """
 
 COPY_SIM_EVENT_QUEUE_SQL = """
 INSERT INTO sim_event_queue (
-    world_id, scheduled_time, phase, reserved_seq, event_kind,
+    company_id, scheduled_time, phase, reserved_seq, event_kind,
     actor_id, dedup_token, payload_json, status,
     created_commit_seq, completed_commit_seq
 )
@@ -160,13 +160,13 @@ SELECT %s, scheduled_time, phase, reserved_seq, event_kind,
            ELSE NULL
        END
   FROM sim_event_queue
- WHERE world_id = %s
+ WHERE company_id = %s
    AND created_commit_seq <= %s
 """
 
 COPY_SEARCH_CHUNKS_SQL = """
 INSERT INTO search_chunks (
-    world_id, entity_id, version, chunk_ordinal, entity_type,
+    company_id, entity_id, version, chunk_ordinal, entity_type,
     parent_entity_id, parent_title, owner_actor_id, commit_seq,
     available_at, superseded_seq, superseded_available_at,
     acl_tokens, char_start, char_end, title_text, chunk_text, embedding
@@ -178,12 +178,12 @@ SELECT %s, entity_id, version, chunk_ordinal, entity_type,
        CASE WHEN superseded_seq <= %s THEN superseded_available_at ELSE NULL END,
        acl_tokens, char_start, char_end, title_text, chunk_text, embedding
   FROM search_chunks
- WHERE world_id = %s AND commit_seq <= %s
+ WHERE company_id = %s AND commit_seq <= %s
 """
 
 COPY_OBLIGATIONS_SQL = """
 INSERT INTO obligations (
-    world_id, obligation_id, owner_id, requester_id, source_entity_id,
+    company_id, obligation_id, owner_id, requester_id, source_entity_id,
     obligation_kind, state, due_at, required_artifact,
     witness_commit_seq, cadence_json, updated_at
 )
@@ -200,16 +200,16 @@ SELECT %s, ob.obligation_id, ob.owner_id, ob.requester_id, ob.source_entity_id,
        CASE WHEN ob.witness_commit_seq <= %s THEN ob.witness_commit_seq ELSE NULL END,
        ob.cadence_json, now()
   FROM obligations ob
- WHERE ob.world_id = %s
+ WHERE ob.company_id = %s
    AND (
        NOT EXISTS (
            SELECT 1 FROM entity_versions ev
-            WHERE ev.world_id = ob.world_id
+            WHERE ev.company_id = ob.company_id
               AND ev.entity_id = ob.source_entity_id
        )
        OR EXISTS (
            SELECT 1 FROM entity_versions ev
-            WHERE ev.world_id = ob.world_id
+            WHERE ev.company_id = ob.company_id
               AND ev.entity_id = ob.source_entity_id
               AND ev.commit_seq <= %s
        )

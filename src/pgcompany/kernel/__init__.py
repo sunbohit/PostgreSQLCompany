@@ -1,4 +1,4 @@
-"""Deterministic world kernel: fencing, locking, reservations, ACL, tool compile [core]."""
+"""Deterministic company kernel: fencing, locking, reservations, ACL, tool compile [core]."""
 
 from pgcompany.kernel.acl import (
     INTERNAL_TOKEN_ID,

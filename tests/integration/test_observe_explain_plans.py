@@ -16,14 +16,14 @@ from pgcompany.store import readonly
 @pytest.mark.pg_integration
 def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Verify FRONTIER_CHECK_SQL, LIVE_OBSERVE_SQL, and BITEMPORAL_OBSERVE_SQL on 5,000 rows.
 
     Uses 2,500 multi-version entities (v1 superseded + v2 live = 5,000 rows) plus 200
-    group_memberships rows, then purges the entire synthetic world in ``finally``.
+    group_memberships rows, then purges the entire synthetic company in ``finally``.
     """
-    world_id = uuid.uuid4()
+    company_id = uuid.uuid4()
     t0 = datetime(2026, 9, 15, 10, 0, tzinfo=UTC)
 
     assert "DISTINCT ON" not in readonly.LIVE_OBSERVE_SQL.upper()
@@ -36,8 +36,8 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
         ):
             cur.execute(
                 """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, current_commit_seq, sim_clock, horizon_end,
                     schema_version, policy_version, config_json
                 ) VALUES (
@@ -45,14 +45,14 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
                     1, 5000, %s, %s, 'v1', 'v1', '{}'::jsonb
                 )
                 """,
-                (world_id, t0 + timedelta(hours=5), t0 + timedelta(days=7)),
+                (company_id, t0 + timedelta(hours=5), t0 + timedelta(days=7)),
             )
 
             # Seed 2,500 v1 rows (superseded at gs+2500) + 2,500 v2 live rows = 5,000 rows
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, commit_seq,
+                    company_id, entity_id, version, entity_type, commit_seq,
                     occurred_at, available_at, superseded_seq, superseded_available_at,
                     acl_tokens, origin_kind, actor_id, actor_kind,
                     title, body_text, content_sha256, command_id
@@ -77,12 +77,12 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
                     'cmd-v1-' || gs
                   FROM generate_series(1, 2500) AS gs
                 """,
-                (world_id, t0, t0, t0),
+                (company_id, t0, t0, t0),
             )
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, commit_seq,
+                    company_id, entity_id, version, entity_type, commit_seq,
                     occurred_at, available_at, acl_tokens, origin_kind,
                     actor_id, actor_kind, title, body_text, content_sha256, command_id
                 )
@@ -104,13 +104,13 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
                     'cmd-v2-' || gs
                   FROM generate_series(1, 2500) AS gs
                 """,
-                (world_id, t0, t0),
+                (company_id, t0, t0),
             )
             # Seed 200 group_memberships rows so frontier check exercises real group indexes
             cur.execute(
                 """
                 INSERT INTO group_memberships (
-                    world_id, group_id, member_id, member_kind,
+                    company_id, group_id, member_id, member_kind,
                     commit_seq, available_at, superseded_seq, superseded_available_at, is_active
                 )
                 SELECT
@@ -128,7 +128,7 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
                     TRUE
                   FROM generate_series(1, 200) AS gs
                 """,
-                (world_id, t0, t0),
+                (company_id, t0, t0),
             )
 
             cur.execute("VACUUM ANALYZE entity_versions, group_memberships")
@@ -146,7 +146,7 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
                      'idx_ev_superseded_avail',
                      'idx_gm_avail',
                      'idx_gm_superseded_avail',
-                     'entity_versions_world_id_commit_seq_entity_id_key'
+                     'entity_versions_company_id_commit_seq_entity_id_key'
                  )
                 """
             )
@@ -157,7 +157,7 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
             # 1. Production FRONTIER_CHECK_SQL: O(log N) via frontier indexes, ZERO Seq Scan!
             cur.execute(
                 "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) " + readonly.FRONTIER_CHECK_SQL,
-                (world_id, as_of_live, world_id, as_of_live, world_id, as_of_live),
+                (company_id, as_of_live, company_id, as_of_live, company_id, as_of_live),
             )
             frontier_plan = "\n".join(r[0] for r in cur.fetchall())
             frontier_parents = {
@@ -177,7 +177,7 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
             # 2. Production LIVE_OBSERVE_SQL: hits idx_ev_live_acl_gin, ZERO Seq Scan!
             cur.execute(
                 "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) " + readonly.LIVE_OBSERVE_SQL,
-                (world_id, as_of_live, [7], 50),
+                (company_id, as_of_live, [7], 50),
             )
             live_plan = "\n".join(r[0] for r in cur.fetchall())
             live_parents = {
@@ -191,7 +191,7 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
             # 3. Production BITEMPORAL_OBSERVE_SQL: uses commit_seq/bitemporal index, ZERO Seq Scan!
             cur.execute(
                 "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) " + readonly.BITEMPORAL_OBSERVE_SQL,
-                (world_id, 250, as_of_live, 250, as_of_live, [7], 50),
+                (company_id, 250, as_of_live, 250, as_of_live, [7], 50),
             )
             hist_plan = "\n".join(r[0] for r in cur.fetchall())
             hist_parents = {
@@ -199,8 +199,8 @@ def test_explain_analyze_all_production_observe_paths_zero_seq_scan(
             }
             assert hist_parents & {
                 "idx_ev_bitemporal",
-                "entity_versions_world_id_commit_seq_entity_id_key",
+                "entity_versions_company_id_commit_seq_entity_id_key",
             }, f"Expected bitemporal/commit_seq index in historical plan:\n{hist_plan}"
             assert "Seq Scan" not in hist_plan, f"Unexpected Seq Scan in hist plan:\n{hist_plan}"
     finally:
-        world_purger(world_id)
+        company_purger(company_id)

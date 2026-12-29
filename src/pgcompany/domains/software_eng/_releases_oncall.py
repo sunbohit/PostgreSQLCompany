@@ -123,7 +123,7 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         deploy_end_iso = end_at.isoformat()
         reservations = (
             ReservationSpec(
-                reservation_id=uuid.uuid5(ctx.world_id, f"{ctx.command_id}:env:{environment}"),
+                reservation_id=uuid.uuid5(ctx.company_id, f"{ctx.command_id}:env:{environment}"),
                 resource_id=f"env:{environment}",
                 start_at=start_at,
                 end_at=end_at,
@@ -155,7 +155,7 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         },
     )
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -264,7 +264,7 @@ def compile_schedule_oncall_shift(
     resource_ids = (assignee_id, f"oncall:{rotation_id}")
     reservations = tuple(
         ReservationSpec(
-            reservation_id=uuid.uuid5(ctx.world_id, f"{ctx.command_id}:res:{rid}"),
+            reservation_id=uuid.uuid5(ctx.company_id, f"{ctx.command_id}:res:{rid}"),
             resource_id=rid,
             start_at=start_at,
             end_at=end_at,
@@ -294,7 +294,7 @@ def compile_schedule_oncall_shift(
     )
     duration_min = (end_at - start_at).total_seconds() / 60.0
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -395,7 +395,7 @@ def compile_cancel_oncall_shift(
         metadata=new_meta,
     )
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,

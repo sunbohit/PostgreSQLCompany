@@ -30,12 +30,12 @@ from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
-def _current_seq(conn: psycopg.Connection[Any], world_id: uuid.UUID) -> int:
+def _current_seq(conn: psycopg.Connection[Any], company_id: uuid.UUID) -> int:
     with conn.cursor() as cur:
-        cur.execute("SELECT current_commit_seq FROM worlds WHERE world_id = %s", (world_id,))
+        cur.execute("SELECT current_commit_seq FROM companies WHERE company_id = %s", (company_id,))
         row = cur.fetchone()
         assert row is not None
         return int(row[0])
@@ -44,7 +44,7 @@ def _current_seq(conn: psycopg.Connection[Any], world_id: uuid.UUID) -> int:
 @pytest.mark.pg_integration
 def test_ambiguous_recipient_and_not_found_across_all_tools(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Acceptance #2: two same-name contacts MUST return AMBIGUOUS_RECIPIENT (never pick first)."""
     reg = build_default_registry()
@@ -53,24 +53,24 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
     t1530 = datetime(2026, 9, 15, 15, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         # Add two active actors sharing the exact display_name "Alex Rivera" + a channel
         with conn.transaction(), conn.cursor() as cur:
             for aid in ("actor:alex_1", "actor:alex_2"):
                 cur.execute(
                     """
-                    INSERT INTO actors (world_id, actor_id, actor_kind, display_name, role_title)
+                    INSERT INTO actors (company_id, actor_id, actor_kind, display_name, role_title)
                     VALUES (%s, %s, 'internal', 'Alex Rivera', 'Consultant')
                     """,
                     (wid, aid),
                 )
                 register_actor_acl(
-                    cur, world_id=wid, actor_id=aid, actor_kind="internal", policy_seq=0
+                    cur, company_id=wid, actor_id=aid, actor_kind="internal", policy_seq=0
                 )
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="channel:meridian-ops",
                 group_kind="channel",
                 display_name="Meridian Ops",
@@ -80,7 +80,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         pub = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-seed-doc",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -98,7 +98,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         r_msg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-msg",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -116,7 +116,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         r_mtg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-mtg",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -139,7 +139,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         r_acl = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-acl",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -161,7 +161,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         r_grp = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-grp",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -183,7 +183,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         r_nf = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-nf",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -202,7 +202,7 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
         ok = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="amb-ok",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -224,20 +224,20 @@ def test_ambiguous_recipient_and_not_found_across_all_tools(
 @pytest.mark.pg_integration
 def test_attachment_validation_forbids_missing_and_unauthorized_without_oracle(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Acceptance #3: missing or unauthorized attachments fail neutrally with zero fabrication."""
     reg = build_default_registry()
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         # Seed a public doc and Priya's private $145,000 budget cap doc
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="att-seed",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -269,7 +269,7 @@ def test_attachment_validation_forbids_missing_and_unauthorized_without_oracle(
         r_missing = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="att-missing",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -288,7 +288,7 @@ def test_attachment_validation_forbids_missing_and_unauthorized_without_oracle(
         r_unauth = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="att-unauth",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -316,18 +316,18 @@ def test_attachment_validation_forbids_missing_and_unauthorized_without_oracle(
         # Confirm zero fabricated entities or edges
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT count(*) FROM entity_versions WHERE world_id = %s AND entity_id = %s",
+                "SELECT count(*) FROM entity_versions WHERE company_id = %s AND entity_id = %s",
                 (wid, "doc:client_receipt_v3.pdf"),
             )
             assert cur.fetchone() == (0,)
-            cur.execute("SELECT count(*) FROM entity_edges WHERE world_id = %s", (wid,))
+            cur.execute("SELECT count(*) FROM entity_edges WHERE company_id = %s", (wid,))
             assert cur.fetchone() == (0,)
 
         # Authorized attachment succeeds and creates attaches edge
         r_ok = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="att-ok",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -346,7 +346,7 @@ def test_attachment_validation_forbids_missing_and_unauthorized_without_oracle(
         assert r_ok.status == "committed"
         env = observe(
             conn,
-            world_id=wid,
+            company_id=wid,
             principal_id="actor:daniel",
             snapshot_seq=r_ok.commit_seq or 0,
             as_of=t1400,
@@ -359,7 +359,7 @@ def test_attachment_validation_forbids_missing_and_unauthorized_without_oracle(
 @pytest.mark.pg_integration
 def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Acceptance #4 & Contract 3: EMPTY_EDIT_REFUSED, pure ACL allowed, PATH_CASE_CONFLICT."""
     reg = build_default_registry()
@@ -368,13 +368,13 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         # Create initial plan doc with mixed-case path /Meridian/Plan.md
         c1 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-v1",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -399,7 +399,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     confidence, observed_seq, observed_at, source_entity_refs
                 ) VALUES (
                     %s, %s, 'actor:maya', 'episodic', 'Saw budget draft $145,000',
@@ -413,7 +413,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_empty = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-empty-edit",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -437,7 +437,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_acl = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-acl-revoke",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -459,7 +459,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
 
         # Confirm strict_revoke atomically invalidated Maya's memory & hid doc from Maya
         maya_env = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1400
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1400
         )
         assert maya_env.records == ()
         assert maya_env.memories == ()
@@ -468,7 +468,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_noop_acl = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-acl-noop",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -490,7 +490,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_path = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-path-conflict",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -514,7 +514,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_self = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-self-update",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -537,7 +537,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_ro = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-lucas-ro",
                 worker_epoch=1,
                 actor_id="actor:lucas",
@@ -555,7 +555,7 @@ def test_empty_edit_refused_vs_pure_acl_update_and_path_case_conflict(
         r_ver = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="doc-stale-ver",
                 worker_epoch=1,
                 actor_id="actor:priya",

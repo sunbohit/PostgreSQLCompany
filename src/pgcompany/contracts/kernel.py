@@ -1,4 +1,4 @@
-"""Domain-agnostic World Kernel command, receipt, and error contracts (TC-06)."""
+"""Domain-agnostic Company Kernel command, receipt, and error contracts (TC-06)."""
 
 from __future__ import annotations
 
@@ -17,24 +17,24 @@ ObligationState = Literal["open", "waiting", "done", "missed", "cancelled"]
 
 
 class KernelError(Exception):
-    """Base error for deterministic World Kernel commit rejections."""
+    """Base error for deterministic Company Kernel commit rejections."""
 
 
 class StaleEpochError(KernelError):
-    """Raised when ``worker_epoch != worlds.current_epoch`` (storage-level fencing rejection)."""
+    """Raised when ``worker_epoch != companies.current_epoch`` (storage-level fencing rejection)."""
 
-    def __init__(self, world_id: UUID, worker_epoch: int, current_epoch: int) -> None:
-        self.world_id = world_id
+    def __init__(self, company_id: UUID, worker_epoch: int, current_epoch: int) -> None:
+        self.company_id = company_id
         self.worker_epoch = worker_epoch
         self.current_epoch = current_epoch
         super().__init__(
-            f"Stale fencing epoch for world {world_id}: worker={worker_epoch} != "
+            f"Stale fencing epoch for company {company_id}: worker={worker_epoch} != "
             f"current={current_epoch}"
         )
 
 
-class WorldNotWritableError(KernelError):
-    """Raised when the target world does not exist or is not in a writable lifecycle state."""
+class CompanyNotWritableError(KernelError):
+    """Raised when the target company does not exist or is not in a writable lifecycle state."""
 
 
 class CommandConflictError(KernelError):
@@ -236,7 +236,7 @@ class ScheduledEventWrite:
 class KernelCommand:
     """Canonical domain-agnostic command submitted to ``kernel.commit_command``."""
 
-    world_id: UUID
+    company_id: UUID
     command_id: str
     worker_epoch: int
     actor_id: str
@@ -288,7 +288,7 @@ class KernelCommand:
         """Canonical business-payload digest for idempotency (excludes transient worker_epoch)."""
         return canonical_sha256(
             {
-                "world_id": self.world_id,
+                "company_id": self.company_id,
                 "actor_id": self.actor_id,
                 "actor_kind": self.actor_kind,
                 "origin_kind": self.origin_kind,
@@ -315,7 +315,7 @@ class KernelCommand:
 
 @dataclass(frozen=True)
 class CommandReceipt:
-    world_id: UUID
+    company_id: UUID
     command_id: str
     payload_sha256: str
     status: ReceiptStatus

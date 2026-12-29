@@ -111,7 +111,7 @@ def compile_schedule_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
     dedup_token = f"meeting_complete:{meeting_id}"
     reservations = tuple(
         ReservationSpec(
-            reservation_id=uuid.uuid5(ctx.world_id, f"{ctx.command_id}:res:{res_id}"),
+            reservation_id=uuid.uuid5(ctx.company_id, f"{ctx.command_id}:res:{res_id}"),
             resource_id=res_id,
             start_at=start_at,
             end_at=end_at,
@@ -141,7 +141,7 @@ def compile_schedule_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
     )
     duration_min = (end_at - start_at).total_seconds() / 60.0
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -272,7 +272,7 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         metadata={"meeting_id": meeting_id},
     )
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -371,7 +371,7 @@ def compile_approve_request(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
         binary_sha256=head.binary_sha256,
     )
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -454,7 +454,7 @@ def compile_manage_group_membership(
         role_in_group=role_in_group,
     )
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,

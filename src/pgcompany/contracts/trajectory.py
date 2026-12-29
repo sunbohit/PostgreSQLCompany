@@ -6,7 +6,7 @@ Enforces:
   pipelines derive exact token-level ``loss_mask`` without guesswork.
 - Hard structural separation between ``StepOutcome.infra_error`` (DB/fencing/infra fault)
   and business tool rejections (``receipt.status == "rejected"``).
-- Unconditional ``HoldoutContaminationError`` barrier preventing any ``eval_holdout`` world
+- Unconditional ``HoldoutContaminationError`` barrier preventing any ``eval_holdout`` company
   from ever entering training exports.
 """
 
@@ -42,12 +42,12 @@ _VALID_WAIT_REASONS: frozenset[str] = frozenset(
 class HoldoutContaminationError(Exception):
     """Raised unconditionally when attempting to export an ``eval_holdout`` trajectory to train."""
 
-    def __init__(self, trajectory_id: str, world_id: UUID) -> None:
+    def __init__(self, trajectory_id: str, company_id: UUID) -> None:
         self.trajectory_id = trajectory_id
-        self.world_id = world_id
+        self.company_id = company_id
         super().__init__(
             f"Holdout contamination blocked: trajectory {trajectory_id!r} "
-            f"(world_id={world_id}) belongs to split_tag='eval_holdout' and cannot be exported "
+            f"(company_id={company_id}) belongs to split_tag='eval_holdout' and cannot be exported "
             "for training."
         )
 
@@ -277,7 +277,7 @@ class TrajectoryRecord:
     """Canonical multi-turn trajectory contract shared by simulation, eval, and Path A export."""
 
     trajectory_id: str
-    world_id: UUID
+    company_id: UUID
     domain_pack: str
     split_tag: SplitTag
     data_provenance: DataProvenance
@@ -297,8 +297,8 @@ class TrajectoryRecord:
             raise ValueError("TrajectoryRecord.task_id must be non-empty")
         if not self.prefix_sha256.strip():
             raise ValueError("TrajectoryRecord.prefix_sha256 must be non-empty")
-        if self.world_id != self.anchor.world_id:
-            raise ValueError("TrajectoryRecord.world_id must match anchor.world_id")
+        if self.company_id != self.anchor.company_id:
+            raise ValueError("TrajectoryRecord.company_id must match anchor.company_id")
         if self.split_tag != self.anchor.split_tag:
             raise ValueError(
                 f"TrajectoryRecord.split_tag={self.split_tag!r} must match "
@@ -321,7 +321,7 @@ def assert_training_export_allowed(
 ) -> None:
     """Hard anti-contamination guard blocking ``eval_holdout`` from any training export."""
     if record.split_tag == "eval_holdout" or record.anchor.split_tag == "eval_holdout":
-        raise HoldoutContaminationError(record.trajectory_id, record.world_id)
+        raise HoldoutContaminationError(record.trajectory_id, record.company_id)
     if record.split_tag == "val" and not allow_val:
         raise ValueError(
             f"Trajectory {record.trajectory_id!r} has split_tag='val'; pass allow_val=True "
@@ -379,7 +379,7 @@ def export_trajectory_for_training(
 
     return {
         "trajectory_id": record.trajectory_id,
-        "world_id": str(record.world_id),
+        "company_id": str(record.company_id),
         "domain_pack": record.domain_pack,
         "split_tag": record.split_tag,
         "data_provenance": record.data_provenance,

@@ -24,13 +24,13 @@ from pgcompany.kernel.acl import (
 from pgcompany.kernel.commit import commit_command
 from pgcompany.simulation.observe import observe, read_entity_as
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
 @pytest.mark.pg_integration
 def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """OQ-01: authoritative reads denied in both modes; memory cleared only in strict_revoke."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -40,12 +40,12 @@ def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
         for mode in ("strict_revoke", "human_like"):
-            wid, tok = meridian_world_factory(conn)
+            wid, tok = meridian_company_factory(conn)
 
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=f"cap-v1-{mode}",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -72,7 +72,7 @@ def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
                 cur.execute(
                     """
                     INSERT INTO actor_memories (
-                        memory_id, world_id, actor_id, memory_kind, content_text,
+                        memory_id, company_id, actor_id, memory_kind, content_text,
                         confidence, observed_seq, observed_at, source_entity_refs
                     ) VALUES (
                         %s, %s, 'actor:maya', 'episodic', 'Draft cap $145,000',
@@ -85,7 +85,7 @@ def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=f"cap-v2-{mode}",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -111,13 +111,13 @@ def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
             )
 
             env = observe(
-                conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
             )
             assert env.records == ()
             with pytest.raises(AccessDeniedError) as exc:
                 read_entity_as(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:maya",
                     entity_id="doc:meridian_cap",
                     snapshot_seq=2,
@@ -129,7 +129,7 @@ def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
             if mode == "strict_revoke":
                 assert env.memories == ()
                 hist = observe(
-                    conn, world_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1330
+                    conn, company_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1330
                 )
                 assert len(hist.memories) == 1
             else:
@@ -139,7 +139,7 @@ def test_oq01_strict_revoke_vs_human_like_on_entity_acl_shrinkage(
 @pytest.mark.pg_integration
 def test_container_removal_and_subgroup_detachment_memory_invalidation(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Container & subgroup removal invalidates lost-access memories without false positives."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -147,19 +147,19 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         with conn.transaction(), conn.cursor() as cur:
             space_tok = register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:restricted_ops",
                 group_kind="space",
                 display_name="Restricted Ops",
             )
             sub_tok = register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="team:analysts",
                 group_kind="team",
                 display_name="Analysts",
@@ -168,7 +168,7 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
             # Nested membership: maya -> team:analysts -> space:restricted_ops
             record_group_membership(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="team:analysts",
                 member_id="actor:maya",
                 member_kind="actor",
@@ -177,7 +177,7 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
             )
             record_group_membership(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:restricted_ops",
                 member_id="team:analysts",
                 member_kind="group",
@@ -189,7 +189,7 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="seed-container-mem",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -223,7 +223,7 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     observed_seq, observed_at, source_entity_refs
                 ) VALUES
                     (%s, %s, 'actor:maya', 'episodic', 'Ops secret note', 1, %s,
@@ -236,10 +236,10 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
 
         # seq=2: Detach nested subgroup team:analysts from space:restricted_ops (strict_revoke)
         with conn.transaction(), conn.cursor() as cur:
-            cur.execute("UPDATE worlds SET current_commit_seq = 2 WHERE world_id = %s", (wid,))
+            cur.execute("UPDATE companies SET current_commit_seq = 2 WHERE company_id = %s", (wid,))
             record_group_membership(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:restricted_ops",
                 member_id="team:analysts",
                 member_kind="group",
@@ -249,7 +249,7 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
                 memory_revocation_mode="strict_revoke",
             )
 
-        env = observe(conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430)
+        env = observe(conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430)
         # Only doc:shared_both remains readable; ONLY mem_lost_id was invalidated (no false kill!)
         assert [r.entity_id for r in env.records] == ["doc:shared_both"]
         assert [m.memory_id for m in env.memories] == [mem_keep_id]
@@ -258,7 +258,7 @@ def test_container_removal_and_subgroup_detachment_memory_invalidation(
 @pytest.mark.pg_integration
 def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Mail group freezes send-time recipients; dynamic channel expands bitemporally on history."""
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
@@ -267,13 +267,13 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
     t1505 = datetime(2026, 9, 15, 15, 5, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         with conn.transaction(), conn.cursor() as cur:
             assert (
                 register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="mail:meridian_team",
                     group_kind="mail_group",
                     display_name="Meridian List",
@@ -281,11 +281,15 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
                 is None
             )
             register_group_acl(
-                cur, world_id=wid, group_id="mail:sub_a", group_kind="mail_group", display_name="A"
+                cur,
+                company_id=wid,
+                group_id="mail:sub_a",
+                group_kind="mail_group",
+                display_name="A",
             )
             chan_tok = register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="channel:meridian_ops",
                 group_kind="channel",
                 display_name="Meridian Ops Channel",
@@ -302,7 +306,7 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
             ):
                 record_group_membership(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id=grp,
                     member_id=mem,
                     member_kind=kind,  # type: ignore[arg-type]
@@ -312,7 +316,7 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
 
             frozen = freeze_mail_group_recipient_tokens(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_ids=("mail:meridian_team",),
                 extra_actor_ids=("actor:daniel",),
                 snapshot_seq=0,
@@ -323,7 +327,7 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="send-1400",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -351,11 +355,11 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
 
         # seq=2 (15:00): Lucas joins both groups
         with conn.transaction(), conn.cursor() as cur:
-            cur.execute("UPDATE worlds SET current_commit_seq = 2 WHERE world_id = %s", (wid,))
+            cur.execute("UPDATE companies SET current_commit_seq = 2 WHERE company_id = %s", (wid,))
             for grp in ("mail:meridian_team", "channel:meridian_ops"):
                 record_group_membership(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id=grp,
                     member_id="actor:lucas",
                     member_kind="actor",
@@ -365,14 +369,14 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
 
         # Live (15:05): Lucas sees dynamic channel msg, NOT old mail_group email
         lucas_live = observe(
-            conn, world_id=wid, principal_id="actor:lucas", snapshot_seq=2, as_of=t1505
+            conn, company_id=wid, principal_id="actor:lucas", snapshot_seq=2, as_of=t1505
         )
         assert [r.entity_id for r in lucas_live.records] == ["msg:1400"]
         assert lucas_live.records[0].parent_title == "Meridian Ops Channel"
 
         # Historical (seq=1, 14:30): Lucas sees NEITHER (no leak from live principal_token_sets)
         lucas_hist = observe(
-            conn, world_id=wid, principal_id="actor:lucas", snapshot_seq=1, as_of=t1430
+            conn, company_id=wid, principal_id="actor:lucas", snapshot_seq=1, as_of=t1430
         )
         assert lucas_hist.records == ()
 
@@ -380,19 +384,19 @@ def test_mail_group_snapshot_cyclic_nesting_and_historical_channel_expansion(
 @pytest.mark.pg_integration
 def test_external_principal_isolation(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """External client actor:ext_claire never receives @internal token or sees internal docs."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="ext-seed",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -425,13 +429,13 @@ def test_external_principal_isolation(
         )
 
         claire_env = observe(
-            conn, world_id=wid, principal_id="actor:ext_claire", snapshot_seq=1, as_of=t1430
+            conn, company_id=wid, principal_id="actor:ext_claire", snapshot_seq=1, as_of=t1430
         )
         assert [r.entity_id for r in claire_env.records] == ["email:ext_confirm"]
         with pytest.raises(AccessDeniedError):
             read_entity_as(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:ext_claire",
                 entity_id="doc:internal_plan",
                 snapshot_seq=1,
@@ -442,7 +446,7 @@ def test_external_principal_isolation(
 @pytest.mark.pg_integration
 def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """All 4 algebraic properties (invariance, monotonicity, same-name, reference closure)."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -450,19 +454,19 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         with conn.transaction(), conn.cursor() as cur:
             priv_space_tok = register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:secret_finance",
                 group_kind="space",
                 display_name="Confidential Cap $145,000",
             )
             team_space_tok = register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:proj_meridian",
                 group_kind="space",
                 display_name="Project Meridian Workspace",
@@ -470,7 +474,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
             assert priv_space_tok is not None and team_space_tok is not None
             record_group_membership(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:proj_meridian",
                 member_id="actor:maya",
                 member_kind="actor",
@@ -482,7 +486,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="seed-props",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -563,7 +567,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
         )
 
         maya_before = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1430
         )
         by_id = {r.entity_id: r for r in maya_before.records}
         assert set(by_id) == {"doc:plan_public", "email:mixed_att", "email:reply_to_private"}
@@ -581,7 +585,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
             assert (
                 read_entity_as(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:maya",
                     entity_id=rec.entity_id,
                     snapshot_seq=1,
@@ -593,7 +597,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
                 assert (
                     read_entity_as(
                         conn,
-                        world_id=wid,
+                        company_id=wid,
                         principal_id="actor:maya",
                         entity_id=att.entity_id,
                         snapshot_seq=1,
@@ -608,7 +612,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="perturb-priv",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -640,17 +644,17 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
             ),
         )
         maya_same_seq = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1430
         )
         assert canonical_json_bytes(maya_same_seq) == before_bytes
         assert maya_same_seq.canonical_digest() == before_digest
 
         # Property 2 (Revocation Monotonicity): remove Maya from space:proj_meridian
         with conn.transaction(), conn.cursor() as cur:
-            cur.execute("UPDATE worlds SET current_commit_seq = 3 WHERE world_id = %s", (wid,))
+            cur.execute("UPDATE companies SET current_commit_seq = 3 WHERE company_id = %s", (wid,))
             record_group_membership(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:proj_meridian",
                 member_id="actor:maya",
                 member_kind="actor",
@@ -659,7 +663,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
                 is_active=False,
             )
         maya_demoted = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=3, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=3, as_of=t1430
         )
         assert {r.entity_id for r in maya_demoted.records} < set(by_id)
 
@@ -667,7 +671,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
         with conn.transaction(), conn.cursor() as cur:
             record_visibility_receipt(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="email:mixed_att",
                 version=1,
@@ -677,7 +681,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
             )
             record_visibility_receipt(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="email:mixed_att",
                 version=1,
@@ -688,7 +692,7 @@ def test_four_acl_algebraic_properties_envelope_pruning_and_visibility_receipts(
             with pytest.raises(ValueError, match="Unsupported visibility receipt_kind"):
                 record_visibility_receipt(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:maya",
                     entity_id="email:mixed_att",
                     version=1,

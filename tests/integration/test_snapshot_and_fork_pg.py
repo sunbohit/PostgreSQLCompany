@@ -24,15 +24,15 @@ from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe
 from pgcompany.store.cas import LocalCASStore
 from pgcompany.store.snapshot_fork import (
+    CompanyNotFoundError,
     MissingBlobReferenceError,
     SnapshotForkError,
-    WorldNotFoundError,
     create_logical_snapshot,
-    fork_world,
-    list_world_snapshots,
+    fork_company,
+    list_company_snapshots,
 )
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T1200 = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 T1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -59,7 +59,7 @@ def _cleanup_blobs(db_cfg: DatabaseConfig, digests: list[str]) -> None:
 @pytest.mark.pg_integration
 def test_10k_entities_and_50mb_cas_logical_snapshot_under_50ms_and_zero_copy_fork(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
     tmp_path: Path,
 ) -> None:
     """Acceptance #2: 10,000 entities + 50 MiB CAS -> snapshot < 50 ms & fork copies 0 bytes."""
@@ -95,8 +95,8 @@ def test_10k_entities_and_50mb_cas_logical_snapshot_under_50ms_and_zero_copy_for
         ):
             cur.execute(
                 """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, current_commit_seq, sim_clock, horizon_end,
                     schema_version, policy_version, config_json
                 ) VALUES (
@@ -109,7 +109,7 @@ def test_10k_entities_and_50mb_cas_logical_snapshot_under_50ms_and_zero_copy_for
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, commit_seq,
+                    company_id, entity_id, version, entity_type, commit_seq,
                     occurred_at, available_at, acl_tokens, origin_kind,
                     actor_id, actor_kind, title, body_text, binary_sha256,
                     content_sha256, command_id
@@ -138,7 +138,7 @@ def test_10k_entities_and_50mb_cas_logical_snapshot_under_50ms_and_zero_copy_for
             cur.execute(
                 """
                 INSERT INTO search_chunks (
-                    world_id, entity_id, version, chunk_ordinal, entity_type,
+                    company_id, entity_id, version, chunk_ordinal, entity_type,
                     owner_actor_id, commit_seq, available_at, acl_tokens,
                     char_start, char_end, title_text, chunk_text
                 )
@@ -162,25 +162,25 @@ def test_10k_entities_and_50mb_cas_logical_snapshot_under_50ms_and_zero_copy_for
             )
             cur.execute(
                 """
-                INSERT INTO world_index_watermarks (world_id, bm25_seq, embed_seq, updated_at)
+                INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
                 VALUES (%s, 10000, 0, now())
                 """,
                 (parent_wid,),
             )
 
-        # 3. Logical Snapshot on 10,000-entity + 50 MiB CAS world MUST be < 50 ms!
+        # 3. Logical Snapshot on 10,000-entity + 50 MiB CAS company MUST be < 50 ms!
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=15, autocommit=False) as conn:
             t_snap_0 = time.perf_counter()
-            snap = create_logical_snapshot(conn, world_id=parent_wid, snapshot_kind="manual")
+            snap = create_logical_snapshot(conn, company_id=parent_wid, snapshot_kind="manual")
             snap_ms = (time.perf_counter() - t_snap_0) * 1000.0
             assert snap.snapshot_seq == 10_000
             assert snap_ms < 50.0, f"Logical snapshot took {snap_ms:.2f} ms (expected < 50 ms)"
 
             # 4. Zero-copy counterfactual Fork from logical snapshot!
-            fork_res = fork_world(conn, snapshot_id=snap.snapshot_id)
-            child_wid = fork_res.child_world_id
+            fork_res = fork_company(conn, snapshot_id=snap.snapshot_id)
+            child_wid = fork_res.child_company_id
 
-            assert fork_res.parent_world_id == parent_wid
+            assert fork_res.parent_company_id == parent_wid
             assert fork_res.fork_snapshot_seq == 10_000
             assert fork_res.copied_entity_versions == 10_000
             assert fork_res.copied_search_chunks == 10_000
@@ -200,20 +200,20 @@ def test_10k_entities_and_50mb_cas_logical_snapshot_under_50ms_and_zero_copy_for
                 )
                 assert [int(r[0]) for r in cur.fetchall()] == [2, 2, 2, 2, 2]
 
-            snaps = list_world_snapshots(conn, world_id=parent_wid)
+            snaps = list_company_snapshots(conn, company_id=parent_wid)
             assert [s.snapshot_kind for s in snaps] == ["manual", "pre_fork"]
     finally:
         if child_wid is not None:
-            world_purger(child_wid)
-        world_purger(parent_wid)
+            company_purger(child_wid)
+        company_purger(parent_wid)
         _cleanup_blobs(db_cfg, created_shas)
 
 
 @pytest.mark.pg_integration
 def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent_immutability(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #3: child contains ONLY <= fork_seq; child mutations never affect parent."""
     reg = build_default_registry()
@@ -221,11 +221,11 @@ def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent
 
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-            parent_wid, _ = meridian_world_factory(conn)
+            parent_wid, _ = meridian_company_factory(conn)
             with conn.transaction(), conn.cursor() as cur:
                 register_group_acl(
                     cur,
-                    world_id=parent_wid,
+                    company_id=parent_wid,
                     group_id="channel:eng-secret",
                     group_kind="channel",
                     display_name="Eng Secret",
@@ -340,34 +340,34 @@ def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent
             with conn.transaction():
                 parent_obs_before = observe(
                     conn,
-                    world_id=parent_wid,
+                    company_id=parent_wid,
                     principal_id="actor:maya",
                     snapshot_seq=6,
                     as_of=T1600,
                 )
                 parent_hist_before = observe(
                     conn,
-                    world_id=parent_wid,
+                    company_id=parent_wid,
                     principal_id="actor:maya",
                     snapshot_seq=3,
                     as_of=T1300,
                 )
 
-            # Mark parent 'finished' to prove finished worlds fork cleanly into runnable children
+            # Mark parent 'finished' to prove finished companies fork cleanly into runnable children
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE worlds SET lifecycle_state = 'finished' WHERE world_id = %s",
+                    "UPDATE companies SET lifecycle_state = 'finished' WHERE company_id = %s",
                     (parent_wid,),
                 )
 
             # Fork parent at historical seq=3
-            fork_res = fork_world(conn, parent_world_id=parent_wid, fork_snapshot_seq=3)
-            child_wid = fork_res.child_world_id
+            fork_res = fork_company(conn, parent_company_id=parent_wid, fork_snapshot_seq=3)
+            child_wid = fork_res.child_company_id
 
             # 1. Child has ONLY <= seq=3 facts: no doc:post_fork_only, doc:plan is v1,
             #    and Maya is NOT in channel:eng-secret (principal_token_sets rolled back!)
             child_maya_obs = observe(
-                conn, world_id=child_wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1600
+                conn, company_id=child_wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1600
             )
             assert [(r.entity_id, r.version, r.body_text) for r in child_maya_obs.records] == [
                 ("doc:plan", 1, "Parent v1")
@@ -379,7 +379,7 @@ def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent
                     """
                     SELECT state, witness_commit_seq
                       FROM obligations
-                     WHERE world_id = %s AND obligation_id = 'ob:plan_v2'
+                     WHERE company_id = %s AND obligation_id = 'ob:plan_v2'
                     """,
                     (child_wid,),
                 )
@@ -408,10 +408,10 @@ def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent
             assert child_edit.status == "committed" and child_edit.commit_seq == 4
 
             parent_obs_after = observe(
-                conn, world_id=parent_wid, principal_id="actor:maya", snapshot_seq=6, as_of=T1600
+                conn, company_id=parent_wid, principal_id="actor:maya", snapshot_seq=6, as_of=T1600
             )
             parent_hist_after = observe(
-                conn, world_id=parent_wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1300
+                conn, company_id=parent_wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1300
             )
             assert canonical_json_bytes(parent_obs_after) == canonical_json_bytes(parent_obs_before)
             assert canonical_json_bytes(parent_hist_after) == canonical_json_bytes(
@@ -419,14 +419,14 @@ def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent
             )
     finally:
         if child_wid is not None:
-            world_purger(child_wid)
+            company_purger(child_wid)
 
 
 @pytest.mark.pg_integration
 def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
     tmp_path: Path,
 ) -> None:
     """Verify concurrent forks increment blob ref_count cleanly and invalid inputs fail closed."""
@@ -436,7 +436,7 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
 
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-            parent_wid, _ = meridian_world_factory(conn)
+            parent_wid, _ = meridian_company_factory(conn)
             with conn.transaction():
                 blob = cas.put_bytes(conn, b"B" * 80_000, mime_type="application/pdf")
                 shas.append(blob.binary_sha256)
@@ -444,7 +444,7 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=parent_wid,
+                    company_id=parent_wid,
                     command_id="seed-blob-doc",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -469,18 +469,18 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
                 ),
             )
 
-            # Error guards: missing world, future seq, missing snapshot
-            with pytest.raises(WorldNotFoundError):
-                create_logical_snapshot(conn, world_id=uuid.uuid4())
+            # Error guards: missing company, future seq, missing snapshot
+            with pytest.raises(CompanyNotFoundError):
+                create_logical_snapshot(conn, company_id=uuid.uuid4())
             with pytest.raises(ValueError, match="future seq"):
-                create_logical_snapshot(conn, world_id=parent_wid, snapshot_seq=99)
-            with pytest.raises(WorldNotFoundError):
-                fork_world(conn, snapshot_id=uuid.uuid4())
+                create_logical_snapshot(conn, company_id=parent_wid, snapshot_seq=99)
+            with pytest.raises(CompanyNotFoundError):
+                fork_company(conn, snapshot_id=uuid.uuid4())
             # Active READ COMMITTED outer txn fails closed rather than silently tearing snapshot
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 with pytest.raises(SnapshotForkError, match="REPEATABLE READ"):
-                    fork_world(conn, parent_world_id=parent_wid, fork_snapshot_seq=1)
+                    fork_company(conn, parent_company_id=parent_wid, fork_snapshot_seq=1)
 
         # Concurrent 2-thread forks referencing the exact same blob -> zero deadlocks, ref_count=3
         barrier = threading.Barrier(2)
@@ -491,14 +491,14 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
             try:
                 with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as tc:
                     barrier.wait()
-                    res = fork_world(
+                    res = fork_company(
                         tc,
-                        parent_world_id=parent_wid,
+                        parent_company_id=parent_wid,
                         fork_snapshot_seq=1,
                         record_pre_fork_snapshot=False,
                     )
                     with lock:
-                        fork_ids.append(res.child_world_id)
+                        fork_ids.append(res.child_company_id)
             except BaseException as exc:  # pragma: no cover
                 with lock:
                     errors.append(exc)
@@ -525,7 +525,7 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=parent_wid,
+                    company_id=parent_wid,
                     command_id="seed-dangling",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -550,29 +550,29 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
                 ),
             )
             with pytest.raises(MissingBlobReferenceError):
-                fork_world(
+                fork_company(
                     conn,
-                    parent_world_id=parent_wid,
+                    parent_company_id=parent_wid,
                     fork_snapshot_seq=2,
-                    child_world_id=dangling_wid,
+                    child_company_id=dangling_wid,
                     record_pre_fork_snapshot=False,
                 )
             with conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM worlds WHERE world_id = %s", (dangling_wid,))
+                cur.execute("SELECT count(*) FROM companies WHERE company_id = %s", (dangling_wid,))
                 assert cur.fetchone() == (0,)
     finally:
         for fid in fork_ids:
-            world_purger(fid)
+            company_purger(fid)
         _cleanup_blobs(db_cfg, shas)
 
 
 @pytest.mark.pg_integration
 def test_fork_before_oncall_cancellation_restores_active_reservation_and_remaps_ids(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Forking before a post-fork cancel keeps child reservation active & cancellable in child."""
-    from tests.integration.test_software_eng_pack_pg import _seed_software_eng_world
+    from tests.integration.test_software_eng_pack_pg import _seed_software_eng_company
 
     reg = build_default_registry()
     t0800 = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
@@ -580,7 +580,7 @@ def test_fork_before_oncall_cancellation_restores_active_reservation_and_remaps_
     t1600 = datetime(2026, 10, 1, 16, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        parent_wid = _seed_software_eng_world(conn)
+        parent_wid = _seed_software_eng_company(conn)
     child_wid: uuid.UUID | None = None
 
     try:
@@ -626,8 +626,8 @@ def test_fork_before_oncall_cancellation_restores_active_reservation_and_remaps_
             assert c1.status == "committed" and c1.commit_seq == 2
 
             # Fork parent at seq=1 (BEFORE cancellation!)
-            res = fork_world(conn, parent_world_id=parent_wid, fork_snapshot_seq=1)
-            child_wid = res.child_world_id
+            res = fork_company(conn, parent_company_id=parent_wid, fork_snapshot_seq=1)
+            child_wid = res.child_company_id
 
             # In child at seq=1, [09:00, 16:00) is STILL active -> overlapping booking rejected!
             ov = execute_tool(
@@ -690,5 +690,5 @@ def test_fork_before_oncall_cancellation_restores_active_reservation_and_remaps_
             assert rebook.status == "scheduled" and rebook.commit_seq == 3
     finally:
         if child_wid is not None:
-            world_purger(child_wid)
-        world_purger(parent_wid)
+            company_purger(child_wid)
+        company_purger(parent_wid)

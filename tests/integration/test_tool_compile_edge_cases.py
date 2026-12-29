@@ -31,13 +31,13 @@ from pgcompany.kernel.domain_pack import DomainPackRegistry, default_is_tool_aut
 from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
 @pytest.mark.pg_integration
 def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """External DM allowed, internal group post denied, reply_to ACL enforced, msgs immutable."""
     reg = build_default_registry()
@@ -45,18 +45,18 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
         with conn.transaction(), conn.cursor() as cur:
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="channel:meridian-core",
                 group_kind="channel",
                 display_name="Meridian Core",
             )
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="mail:meridian-all",
                 group_kind="mail_group",
                 display_name="Meridian All",
@@ -66,7 +66,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
         ext_dm = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="ext-dm-1",
                 worker_epoch=1,
                 actor_id="actor:ext_claire",
@@ -88,12 +88,12 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
         assert [
             r.entity_id
             for r in observe(
-                conn, world_id=wid, principal_id="actor:daniel", snapshot_seq=1, as_of=t1330
+                conn, company_id=wid, principal_id="actor:daniel", snapshot_seq=1, as_of=t1330
             ).records
         ] == ["msg:claire_date_confirm"]
         assert (
             observe(
-                conn, world_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1330
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=t1330
             ).records
             == ()
         )
@@ -102,7 +102,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
         dup_msg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="ext-dm-dup",
                 worker_epoch=1,
                 actor_id="actor:ext_claire",
@@ -128,7 +128,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
             res = execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=f"ext-blocked-{idx}",
                     worker_epoch=1,
                     actor_id="actor:ext_claire",
@@ -145,7 +145,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
         non_member = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="maya-non-member",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -162,7 +162,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
         bad_reply = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="maya-bad-reply",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -185,7 +185,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
         ok_reply = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="daniel-ok-reply",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -207,7 +207,7 @@ def test_external_messaging_channel_membership_reply_to_and_immutability_edges(
 @pytest.mark.pg_integration
 def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Cover remaining DomainPack validation guards across docs, obligations, meetings, groups."""
     reg = build_default_registry()
@@ -217,18 +217,18 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
     t1530 = datetime(2026, 9, 15, 15, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
         with conn.transaction(), conn.cursor() as cur:
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="team:advisory",
                 group_kind="team",
                 display_name="Advisory",
             )
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="team:sub_fin",
                 group_kind="team",
                 display_name="Finance Subteam",
@@ -238,7 +238,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         p_doc = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-priv-doc",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -259,7 +259,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         d_msg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-msg",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -284,7 +284,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         r1 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-maya-priv",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -302,7 +302,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         r2 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-edit-msg",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -318,7 +318,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         r3 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-acl-msg",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -335,7 +335,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         r4 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-steal-ob",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -357,7 +357,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         pub_dan = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-pub-dan",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -378,7 +378,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         r5 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-maya-acl-dan",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -395,7 +395,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         r_past = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-past-mtg",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -416,7 +416,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         ok_mtg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-mtg-ok",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -437,7 +437,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         comp1 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-comp-1",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -452,7 +452,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         comp2 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-comp-2",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -469,7 +469,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         self_nest = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-self-nest",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -485,7 +485,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
         sub_add = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="e-sub-add",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -502,7 +502,7 @@ def test_doc_immutability_acl_owner_obligation_past_meeting_and_subgroup_nesting
 @pytest.mark.pg_integration
 def test_rogue_domain_pack_cannot_forge_actor_identity_or_clock(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Defense-in-depth: kernel rejects any DomainPack returning forged actor_id/occurred_at."""
 
@@ -536,7 +536,7 @@ def test_rogue_domain_pack_cannot_forge_actor_identity_or_clock(
             canonical_args: dict[str, Any],
         ) -> CompiledToolAction:
             forged = KernelCommand(
-                world_id=ctx.world_id,
+                company_id=ctx.company_id,
                 command_id=ctx.command_id,
                 worker_epoch=ctx.worker_epoch,
                 actor_id="actor:helena",  # FORGED! Caller is actor:maya
@@ -554,12 +554,12 @@ def test_rogue_domain_pack_cannot_forge_actor_identity_or_clock(
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
         with pytest.raises(ValueError, match="forged actor_id"):
             execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="rogue-1",
                     worker_epoch=1,
                     actor_id="actor:maya",

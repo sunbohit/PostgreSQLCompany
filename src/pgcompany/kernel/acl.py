@@ -36,14 +36,14 @@ _VALID_RECEIPT_KINDS: frozenset[str] = frozenset({"delivered", "shown", "import_
 def ensure_acl_token(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     token_kind: Literal["internal", "principal", "container"],
     token_key: str,
 ) -> int:
     """Idempotently allocate and return a compact ``INT4`` ACL token for ``token_key``."""
     cur.execute(
-        "SELECT token_id FROM acl_token_dict WHERE world_id = %s AND token_key = %s",
-        (world_id, token_key),
+        "SELECT token_id FROM acl_token_dict WHERE company_id = %s AND token_key = %s",
+        (company_id, token_key),
     )
     row = cur.fetchone()
     if row is not None:
@@ -53,23 +53,23 @@ def ensure_acl_token(
         next_id = INTERNAL_TOKEN_ID
     else:
         cur.execute(
-            "SELECT COALESCE(MAX(token_id), 1) + 1 FROM acl_token_dict WHERE world_id = %s",
-            (world_id,),
+            "SELECT COALESCE(MAX(token_id), 1) + 1 FROM acl_token_dict WHERE company_id = %s",
+            (company_id,),
         )
         max_row = cur.fetchone()
         next_id = int(max_row[0]) if max_row is not None else 2
 
     cur.execute(
         """
-        INSERT INTO acl_token_dict (world_id, token_id, token_kind, token_key)
+        INSERT INTO acl_token_dict (company_id, token_id, token_kind, token_key)
         VALUES (%s, %s, %s, %s)
-        ON CONFLICT (world_id, token_key) DO NOTHING
+        ON CONFLICT (company_id, token_key) DO NOTHING
         """,
-        (world_id, next_id, token_kind, token_key),
+        (company_id, next_id, token_kind, token_key),
     )
     cur.execute(
-        "SELECT token_id FROM acl_token_dict WHERE world_id = %s AND token_key = %s",
-        (world_id, token_key),
+        "SELECT token_id FROM acl_token_dict WHERE company_id = %s AND token_key = %s",
+        (company_id, token_key),
     )
     final_row = cur.fetchone()
     if final_row is None:
@@ -80,7 +80,7 @@ def ensure_acl_token(
 def register_actor_acl(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     actor_id: str,
     actor_kind: Literal["internal", "external", "system"],
     policy_seq: int = 0,
@@ -91,14 +91,14 @@ def register_actor_acl(
         tokens.add(
             ensure_acl_token(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 token_kind="internal",  # noqa: S106
                 token_key=INTERNAL_TOKEN_KEY,
             )
         )
     principal_token = ensure_acl_token(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         token_kind="principal",  # noqa: S106
         token_key=actor_id,
     )
@@ -106,9 +106,11 @@ def register_actor_acl(
 
     cur.execute(
         """
-        INSERT INTO principal_token_sets (world_id, principal_id, token_ids, policy_seq, updated_at)
+        INSERT INTO principal_token_sets (
+            company_id, principal_id, token_ids, policy_seq, updated_at
+        )
         VALUES (%s, %s, %s, %s, now())
-        ON CONFLICT (world_id, principal_id)
+        ON CONFLICT (company_id, principal_id)
         DO UPDATE SET
             token_ids = (
                 SELECT ARRAY(
@@ -120,7 +122,7 @@ def register_actor_acl(
             policy_seq = GREATEST(principal_token_sets.policy_seq, EXCLUDED.policy_seq),
             updated_at = now()
         """,
-        (world_id, actor_id, sorted(tokens), policy_seq),
+        (company_id, actor_id, sorted(tokens), policy_seq),
     )
     return principal_token
 
@@ -128,7 +130,7 @@ def register_actor_acl(
 def register_group_acl(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     group_id: str,
     group_kind: Literal["org_unit", "team", "mail_group", "channel", "space"],
     display_name: str,
@@ -138,22 +140,22 @@ def register_group_acl(
     if group_kind != "mail_group":
         container_token = ensure_acl_token(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             token_kind="container",  # noqa: S106
             token_key=group_id,
         )
 
     cur.execute(
         """
-        INSERT INTO org_groups (world_id, group_id, group_kind, display_name, acl_token_id)
+        INSERT INTO org_groups (company_id, group_id, group_kind, display_name, acl_token_id)
         VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (world_id, group_id)
+        ON CONFLICT (company_id, group_id)
         DO UPDATE SET
             group_kind = EXCLUDED.group_kind,
             display_name = EXCLUDED.display_name,
             acl_token_id = COALESCE(org_groups.acl_token_id, EXCLUDED.acl_token_id)
         """,
-        (world_id, group_id, group_kind, display_name, container_token),
+        (company_id, group_id, group_kind, display_name, container_token),
     )
     return container_token
 
@@ -161,14 +163,14 @@ def register_group_acl(
 def refresh_principal_token_set(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     policy_seq: int,
 ) -> tuple[int, ...]:
     """Recompute and persist live ``principal_token_sets`` for ``principal_id`` (cycle-safe)."""
     cur.execute(
-        "SELECT actor_kind FROM actors WHERE world_id = %s AND actor_id = %s",
-        (world_id, principal_id),
+        "SELECT actor_kind FROM actors WHERE company_id = %s AND actor_id = %s",
+        (company_id, principal_id),
     )
     actor_row = cur.fetchone()
     if actor_row is None:
@@ -180,8 +182,8 @@ def refresh_principal_token_set(
         keys.append(INTERNAL_TOKEN_KEY)
 
     cur.execute(
-        "SELECT token_id FROM acl_token_dict WHERE world_id = %s AND token_key = ANY(%s)",
-        (world_id, keys),
+        "SELECT token_id FROM acl_token_dict WHERE company_id = %s AND token_key = ANY(%s)",
+        (company_id, keys),
     )
     tokens: set[int] = {int(r[0]) for r in cur.fetchall()}
 
@@ -190,7 +192,7 @@ def refresh_principal_token_set(
         WITH RECURSIVE live_groups(group_id, path) AS (
             SELECT gm.group_id, ARRAY[gm.group_id]::text[]
               FROM group_memberships gm
-             WHERE gm.world_id = %s
+             WHERE gm.company_id = %s
                AND gm.member_id = %s
                AND gm.member_kind = 'actor'
                AND gm.superseded_seq IS NULL
@@ -199,7 +201,7 @@ def refresh_principal_token_set(
             SELECT p.group_id, lg.path || p.group_id
               FROM live_groups lg
               JOIN group_memberships p
-                ON p.world_id = %s
+                ON p.company_id = %s
                AND p.member_id = lg.group_id
                AND p.member_kind = 'group'
                AND p.superseded_seq IS NULL
@@ -209,12 +211,12 @@ def refresh_principal_token_set(
         SELECT DISTINCT og.acl_token_id
           FROM live_groups lg
           JOIN org_groups og
-            ON og.world_id = %s
+            ON og.company_id = %s
            AND og.group_id = lg.group_id
          WHERE og.acl_token_id IS NOT NULL
            AND og.group_kind <> 'mail_group'
         """,
-        (world_id, principal_id, world_id, world_id),
+        (company_id, principal_id, company_id, company_id),
     )
     for row in cur.fetchall():
         tokens.add(int(row[0]))
@@ -222,15 +224,17 @@ def refresh_principal_token_set(
     sorted_tokens = sorted(tokens)
     cur.execute(
         """
-        INSERT INTO principal_token_sets (world_id, principal_id, token_ids, policy_seq, updated_at)
+        INSERT INTO principal_token_sets (
+            company_id, principal_id, token_ids, policy_seq, updated_at
+        )
         VALUES (%s, %s, %s, %s, now())
-        ON CONFLICT (world_id, principal_id)
+        ON CONFLICT (company_id, principal_id)
         DO UPDATE SET
             token_ids = EXCLUDED.token_ids,
             policy_seq = GREATEST(principal_token_sets.policy_seq + 1, EXCLUDED.policy_seq),
             updated_at = now()
         """,
-        (world_id, principal_id, sorted_tokens, policy_seq),
+        (company_id, principal_id, sorted_tokens, policy_seq),
     )
     return tuple(sorted_tokens)
 
@@ -238,7 +242,7 @@ def refresh_principal_token_set(
 def invalidate_revoked_entity_memories(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_id: str,
     new_acl_tokens: Sequence[int],
     is_deleted: bool,
@@ -252,11 +256,11 @@ def invalidate_revoked_entity_memories(
             UPDATE actor_memories
                SET invalidated_at_seq = %s,
                    invalidated_at_time = %s
-             WHERE world_id = %s
+             WHERE company_id = %s
                AND invalidated_at_seq IS NULL
                AND %s = ANY(source_entity_refs)
             """,
-            (commit_seq, effective_at, world_id, entity_id),
+            (commit_seq, effective_at, company_id, entity_id),
         )
         return int(cur.rowcount)
 
@@ -265,18 +269,18 @@ def invalidate_revoked_entity_memories(
         UPDATE actor_memories am
            SET invalidated_at_seq = %s,
                invalidated_at_time = %s
-         WHERE am.world_id = %s
+         WHERE am.company_id = %s
            AND am.invalidated_at_seq IS NULL
            AND %s = ANY(am.source_entity_refs)
            AND NOT EXISTS (
                SELECT 1
                  FROM principal_token_sets pts
-                WHERE pts.world_id = am.world_id
+                WHERE pts.company_id = am.company_id
                   AND pts.principal_id = am.actor_id
                   AND pts.token_ids && %s::int4[]
            )
         """,
-        (commit_seq, effective_at, world_id, entity_id, list(new_acl_tokens)),
+        (commit_seq, effective_at, company_id, entity_id, list(new_acl_tokens)),
     )
     return int(cur.rowcount)
 
@@ -284,7 +288,7 @@ def invalidate_revoked_entity_memories(
 def invalidate_actor_memories_for_lost_access(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     actor_id: str,
     current_tokens: Sequence[int],
     commit_seq: int,
@@ -296,21 +300,21 @@ def invalidate_actor_memories_for_lost_access(
         UPDATE actor_memories am
            SET invalidated_at_seq = %s,
                invalidated_at_time = %s
-         WHERE am.world_id = %s
+         WHERE am.company_id = %s
            AND am.actor_id = %s
            AND am.invalidated_at_seq IS NULL
            AND EXISTS (
                SELECT 1
                  FROM unnest(am.source_entity_refs) AS ref_id
                  JOIN entity_versions ev
-                   ON ev.world_id = am.world_id
+                   ON ev.company_id = am.company_id
                   AND ev.entity_id = ref_id
                   AND ev.superseded_seq IS NULL
                 WHERE ev.is_deleted = TRUE
                    OR NOT (ev.acl_tokens && %s::int4[])
            )
         """,
-        (commit_seq, effective_at, world_id, actor_id, list(current_tokens)),
+        (commit_seq, effective_at, company_id, actor_id, list(current_tokens)),
     )
     return int(cur.rowcount)
 
@@ -318,7 +322,7 @@ def invalidate_actor_memories_for_lost_access(
 def record_group_membership(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     group_id: str,
     member_id: str,
     member_kind: Literal["actor", "group"],
@@ -335,23 +339,23 @@ def record_group_membership(
         UPDATE group_memberships
            SET superseded_seq = %s,
                superseded_available_at = %s
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND group_id = %s
            AND member_id = %s
            AND superseded_seq IS NULL
         """,
-        (commit_seq, available_at, world_id, group_id, member_id),
+        (commit_seq, available_at, company_id, group_id, member_id),
     )
 
     cur.execute(
         """
         INSERT INTO group_memberships (
-            world_id, group_id, member_id, member_kind, role_in_group,
+            company_id, group_id, member_id, member_kind, role_in_group,
             commit_seq, available_at, is_active
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
-            world_id,
+            company_id,
             group_id,
             member_id,
             member_kind,
@@ -368,7 +372,7 @@ def record_group_membership(
     else:
         affected_actors = readonly.fetch_group_actor_members_at_slice(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             group_ids=(member_id,),
             snapshot_seq=commit_seq,
             as_of=available_at,
@@ -377,14 +381,14 @@ def record_group_membership(
     for actor in affected_actors:
         updated_tokens = refresh_principal_token_set(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=actor,
             policy_seq=commit_seq,
         )
         if not is_active and memory_revocation_mode == "strict_revoke":
             invalidate_actor_memories_for_lost_access(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 actor_id=actor,
                 current_tokens=updated_tokens,
                 commit_seq=commit_seq,
@@ -395,7 +399,7 @@ def record_group_membership(
 def freeze_mail_group_recipient_tokens(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     group_ids: Sequence[str],
     extra_actor_ids: Sequence[str],
     snapshot_seq: int,
@@ -404,7 +408,7 @@ def freeze_mail_group_recipient_tokens(
     """Expand ``mail_group`` membership at send time and freeze concrete principal ``INT4[]``."""
     expanded = readonly.fetch_group_actor_members_at_slice(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         group_ids=group_ids,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -417,12 +421,12 @@ def freeze_mail_group_recipient_tokens(
         """
         SELECT token_id
           FROM acl_token_dict
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND token_kind = 'principal'
            AND token_key = ANY(%s)
          ORDER BY token_id ASC
         """,
-        (world_id, all_actors),
+        (company_id, all_actors),
     )
     return tuple(int(r[0]) for r in cur.fetchall())
 
@@ -430,7 +434,7 @@ def freeze_mail_group_recipient_tokens(
 def record_shown_visibility_receipt(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     entity_id: str,
     version: int,
@@ -441,7 +445,7 @@ def record_shown_visibility_receipt(
     with conn.transaction(), conn.cursor() as cur:
         record_visibility_receipt(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             entity_id=entity_id,
             version=version,
@@ -454,7 +458,7 @@ def record_shown_visibility_receipt(
 def record_visibility_receipt(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     entity_id: str,
     version: int,
@@ -471,11 +475,11 @@ def record_visibility_receipt(
     cur.execute(
         """
         INSERT INTO visibility_receipts (
-            world_id, principal_id, entity_id, version,
+            company_id, principal_id, entity_id, version,
             receipt_kind, at_sim_time, commit_seq
         ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (world_id, principal_id, entity_id, version, receipt_kind)
+        ON CONFLICT (company_id, principal_id, entity_id, version, receipt_kind)
         DO NOTHING
         """,
-        (world_id, principal_id, entity_id, version, receipt_kind, at_sim_time, commit_seq),
+        (company_id, principal_id, entity_id, version, receipt_kind, at_sim_time, commit_seq),
     )

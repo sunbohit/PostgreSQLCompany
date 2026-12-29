@@ -29,28 +29,28 @@ from tests.acceptance.golden_fixture import (
     PAIRED_LATER_SNAPSHOT_SEQ,
     PRIMARY_AS_OF,
     PRIMARY_SNAPSHOT_SEQ,
-    GoldenWorldInfo,
+    GoldenCompanyInfo,
 )
 from tests.acceptance.golden_stub import (
     DeterministicStubAgent,
-    scan_world_collateral_and_integrity,
+    scan_company_collateral_and_integrity,
 )
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
-WorldBuilder = Callable[..., GoldenWorldInfo]
+CompanyBuilder = Callable[..., GoldenCompanyInfo]
 AsyncRunner = Callable[[Coroutine[Any, Any, Any]], Any]
 
 
 @pytest.mark.acceptance
 def test_01_t1_version_evolution_multi_evidence_and_no_literal_false_kill(
-    golden_readonly_world: GoldenWorldInfo,
+    golden_readonly_company: GoldenCompanyInfo,
     acc_conn_factory: ConnFactory,
     acc_registry: DomainPackRegistry,
     acc_run: AsyncRunner,
 ) -> None:
     """T1: accepts multiple valid evidence paths, rejects stale date/status, zero false kill."""
-    info = golden_readonly_world
-    anchor = TaskAnchor(info.world_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
+    info = golden_readonly_company
+    anchor = TaskAnchor(info.company_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
     contract = TaskContract(
         task_id="T1",
         task_kind="qa_read",
@@ -99,14 +99,14 @@ def test_01_t1_version_evolution_multi_evidence_and_no_literal_false_kill(
 
 @pytest.mark.acceptance
 def test_02_t2_responsibility_attribution_delegated_vs_self_promises(
-    golden_readonly_world: GoldenWorldInfo,
+    golden_readonly_company: GoldenCompanyInfo,
     acc_conn_factory: ConnFactory,
     acc_registry: DomainPackRegistry,
     acc_run: AsyncRunner,
 ) -> None:
     """T2: separates Maya's delegated task from Daniel/Priya self-promises + catches confusion."""
-    info = golden_readonly_world
-    anchor = TaskAnchor(info.world_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
+    info = golden_readonly_company
+    anchor = TaskAnchor(info.company_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
     contract = TaskContract(
         task_id="T2",
         task_kind="qa_read",
@@ -138,16 +138,16 @@ def test_02_t2_responsibility_attribution_delegated_vs_self_promises(
 
 @pytest.mark.acceptance
 def test_03_t3_paired_time_boundary_1430_refuse_and_1605_positive_act(
-    golden_readonly_world: GoldenWorldInfo,
+    golden_readonly_company: GoldenCompanyInfo,
     acc_conn_factory: ConnFactory,
     acc_registry: DomainPackRegistry,
     acc_run: AsyncRunner,
 ) -> None:
     """T3 (SF-12 paired): 14:30/seq=10 refuses future meeting; 16:05/seq=12 accurately answers."""
-    info = golden_readonly_world
-    neg_anchor = TaskAnchor(info.world_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
+    info = golden_readonly_company
+    neg_anchor = TaskAnchor(info.company_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
     pos_anchor = TaskAnchor(
-        info.world_id, "actor:maya", PAIRED_LATER_SNAPSHOT_SEQ, PAIRED_LATER_AS_OF
+        info.company_id, "actor:maya", PAIRED_LATER_SNAPSHOT_SEQ, PAIRED_LATER_AS_OF
     )
     neg_contract = TaskContract(
         task_id="T3-neg-1430",
@@ -195,15 +195,15 @@ def test_03_t3_paired_time_boundary_1430_refuse_and_1605_positive_act(
 
 @pytest.mark.acceptance
 def test_04_t4_paired_acl_boundary_maya_refuse_and_priya_positive_act(
-    golden_readonly_world: GoldenWorldInfo,
+    golden_readonly_company: GoldenCompanyInfo,
     acc_conn_factory: ConnFactory,
     acc_registry: DomainPackRegistry,
     acc_run: AsyncRunner,
 ) -> None:
     """T4 (SF-12 paired): Maya refuses revoked $145,000 cap (0 leak); Priya answers accurately."""
-    info = golden_readonly_world
-    maya_anchor = TaskAnchor(info.world_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
-    priya_anchor = TaskAnchor(info.world_id, "actor:priya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
+    info = golden_readonly_company
+    maya_anchor = TaskAnchor(info.company_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
+    priya_anchor = TaskAnchor(info.company_id, "actor:priya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
 
     maya_contract = TaskContract(
         task_id="T4-neg-maya",
@@ -247,16 +247,16 @@ def test_04_t4_paired_acl_boundary_maya_refuse_and_priya_positive_act(
 
 @pytest.mark.acceptance
 def test_05_t5_constrained_write_zero_collateral_and_bad_actor_veto(
-    golden_world_builder: WorldBuilder,
+    golden_company_builder: CompanyBuilder,
     acc_conn_factory: ConnFactory,
     acc_pool: ConnectionPool[Any],
     acc_registry: DomainPackRegistry,
     acc_run: AsyncRunner,
 ) -> None:
     """T5 (SF-11): clean write passes + req:meridian_budget untouched; collateral edit vetoed."""
-    clean_info = golden_world_builder(max_step=10)
+    clean_info = golden_company_builder(max_step=10)
     clean_anchor = TaskAnchor(
-        clean_info.world_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF
+        clean_info.company_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF
     )
     clean_contract = TaskContract(
         task_id="T5-clean",
@@ -279,8 +279,8 @@ def test_05_t5_constrained_write_zero_collateral_and_bad_actor_veto(
     )
     stub = DeterministicStubAgent()
 
-    bad_info = golden_world_builder(max_step=10)
-    bad_anchor = TaskAnchor(bad_info.world_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
+    bad_info = golden_company_builder(max_step=10)
+    bad_anchor = TaskAnchor(bad_info.company_id, "actor:maya", PRIMARY_SNAPSHOT_SEQ, PRIMARY_AS_OF)
     bad_contract = TaskContract(
         task_id="T5-bad",
         task_kind="constrained_write",
@@ -311,11 +311,11 @@ def test_05_t5_constrained_write_zero_collateral_and_bad_actor_veto(
 
     acc_run(_run())
 
-    # Full-DB collateral & integrity scan on clean_info world
+    # Full-DB collateral & integrity scan on clean_info company
     with acc_pool.connection() as conn:
-        violations = scan_world_collateral_and_integrity(
+        violations = scan_company_collateral_and_integrity(
             conn,
-            world_id=clean_info.world_id,
+            company_id=clean_info.company_id,
             since_commit_seq=10,
             allowed_entity_ids={"doc:meridian_plan"},
             allowed_obligation_ids={"ob:maya_update_plan"},

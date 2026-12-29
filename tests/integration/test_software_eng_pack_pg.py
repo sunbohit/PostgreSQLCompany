@@ -31,7 +31,7 @@ from pgcompany.kernel.acl import (
 from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T0800 = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
 T0900 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
@@ -42,7 +42,7 @@ T2000 = datetime(2026, 10, 1, 20, 0, tzinfo=UTC)
 T2400 = datetime(2026, 10, 2, 0, 0, tzinfo=UTC)
 
 
-def _seed_software_eng_world(conn: psycopg.Connection[Any]) -> uuid.UUID:
+def _seed_software_eng_company(conn: psycopg.Connection[Any]) -> uuid.UUID:
     wid = uuid.uuid4()
     actors: list[tuple[str, str, str, str, dict[str, Any]]] = [
         ("actor:alice", "internal", "Alice Chen", "Staff Engineer", {}),
@@ -65,8 +65,8 @@ def _seed_software_eng_world(conn: psycopg.Connection[Any]) -> uuid.UUID:
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO worlds (
-                world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+            INSERT INTO companies (
+                company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                 current_epoch, sim_clock, horizon_end, schema_version,
                 policy_version, config_json
             ) VALUES (
@@ -80,14 +80,14 @@ def _seed_software_eng_world(conn: psycopg.Connection[Any]) -> uuid.UUID:
             cur.execute(
                 """
                 INSERT INTO actors (
-                    world_id, actor_id, actor_kind, display_name, role_title, profile_json
+                    company_id, actor_id, actor_kind, display_name, role_title, profile_json
                 ) VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (wid, aid, kind, name, role, Jsonb(prof)),
             )
             register_actor_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 actor_id=aid,
                 actor_kind=kind,  # type: ignore[arg-type]
                 policy_seq=0,
@@ -95,7 +95,7 @@ def _seed_software_eng_world(conn: psycopg.Connection[Any]) -> uuid.UUID:
 
         register_group_acl(
             cur,
-            world_id=wid,
+            company_id=wid,
             group_id="space:secops",
             group_kind="space",
             display_name="SecOps Embargo",
@@ -104,13 +104,13 @@ def _seed_software_eng_world(conn: psycopg.Connection[Any]) -> uuid.UUID:
             """
             UPDATE org_groups
                SET rules_json = %s
-             WHERE world_id = %s AND group_id = 'space:secops'
+             WHERE company_id = %s AND group_id = 'space:secops'
             """,
             (Jsonb({"allow_external_reports": True}), wid),
         )
         record_group_membership(
             cur,
-            world_id=wid,
+            company_id=wid,
             group_id="space:secops",
             member_id="actor:carol",
             member_kind="actor",
@@ -124,8 +124,8 @@ def _seed_software_eng_world(conn: psycopg.Connection[Any]) -> uuid.UUID:
 @pytest.mark.pg_integration
 def test_dual_domain_packs_run_on_same_kernel_observe_and_env_session(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #1: knowledge_collab + software_eng both run via identical EnvSession & kernel."""
     reg = build_default_registry()
@@ -138,8 +138,8 @@ def test_dual_domain_packs_run_on_same_kernel_observe_and_env_session(
 
     try:
         with _open() as conn:
-            kc_wid, _ = meridian_world_factory(conn)
-            eng_wid = _seed_software_eng_world(conn)
+            kc_wid, _ = meridian_company_factory(conn)
+            eng_wid = _seed_software_eng_company(conn)
 
         async def _run() -> None:
             # 1. Run knowledge_collab episode via LocalEnvSession
@@ -332,18 +332,18 @@ def test_dual_domain_packs_run_on_same_kernel_observe_and_env_session(
             assert overlap_rel.error_code == ERR_RESERVATION_CONFLICT
     finally:
         if eng_wid is not None:
-            world_purger(eng_wid)
+            company_purger(eng_wid)
 
 
 @pytest.mark.pg_integration
 def test_software_eng_oncall_gist_exclusion_cancel_and_secops_embargo_disclosure(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Verify PG GiST on-call conflict/cancel release + external SecOps embargo/disclosure ACL."""
     reg = build_default_registry()
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as setup_conn:
-        eng_wid = _seed_software_eng_world(setup_conn)
+        eng_wid = _seed_software_eng_company(setup_conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
             # 1. On-call [08:00, 16:00) for Alice -> scheduled
@@ -482,20 +482,28 @@ def test_software_eng_oncall_gist_exclusion_cancel_and_secops_embargo_disclosure
             assert "issue:cve-2026-99" not in {
                 r.entity_id
                 for r in observe(
-                    conn, world_id=eng_wid, principal_id="actor:alice", snapshot_seq=5, as_of=T0900
+                    conn,
+                    company_id=eng_wid,
+                    principal_id="actor:alice",
+                    snapshot_seq=5,
+                    as_of=T0900,
                 ).records
             }
             assert "issue:cve-2026-99" in {
                 r.entity_id
                 for r in observe(
-                    conn, world_id=eng_wid, principal_id="actor:carol", snapshot_seq=5, as_of=T0900
+                    conn,
+                    company_id=eng_wid,
+                    principal_id="actor:carol",
+                    snapshot_seq=5,
+                    as_of=T0900,
                 ).records
             }
             assert {
                 r.entity_id
                 for r in observe(
                     conn,
-                    world_id=eng_wid,
+                    company_id=eng_wid,
                     principal_id="actor:ext_researcher",
                     snapshot_seq=5,
                     as_of=T0900,
@@ -521,7 +529,11 @@ def test_software_eng_oncall_gist_exclusion_cancel_and_secops_embargo_disclosure
             assert "issue:cve-2026-99" in {
                 r.entity_id
                 for r in observe(
-                    conn, world_id=eng_wid, principal_id="actor:alice", snapshot_seq=6, as_of=T1000
+                    conn,
+                    company_id=eng_wid,
+                    principal_id="actor:alice",
+                    snapshot_seq=6,
+                    as_of=T1000,
                 ).records
             }
 
@@ -530,7 +542,7 @@ def test_software_eng_oncall_gist_exclusion_cancel_and_secops_embargo_disclosure
                 cur.execute(
                     """
                     INSERT INTO actor_memories (
-                        memory_id, world_id, actor_id, memory_kind, content_text,
+                        memory_id, company_id, actor_id, memory_kind, content_text,
                         confidence, observed_seq, observed_at, source_entity_refs
                     ) VALUES (
                         %s, %s, 'actor:alice', 'episodic', 'Saw Token Forgery CVE details',
@@ -563,16 +575,16 @@ def test_software_eng_oncall_gist_exclusion_cancel_and_secops_embargo_disclosure
 
             # Alice must NOT see v2 fallback AND her subjective memory must be invalidated!
             alice_after = observe(
-                conn, world_id=eng_wid, principal_id="actor:alice", snapshot_seq=7, as_of=T1200
+                conn, company_id=eng_wid, principal_id="actor:alice", snapshot_seq=7, as_of=T1200
             )
             assert "issue:cve-2026-99" not in {r.entity_id for r in alice_after.records}
             assert alice_after.memories == ()
 
             # Carol (SecOps member) still sees v3!
             carol_after = observe(
-                conn, world_id=eng_wid, principal_id="actor:carol", snapshot_seq=7, as_of=T1200
+                conn, company_id=eng_wid, principal_id="actor:carol", snapshot_seq=7, as_of=T1200
             )
             cve_rows = [r for r in carol_after.records if r.entity_id == "issue:cve-2026-99"]
             assert [(r.entity_id, r.version) for r in cve_rows] == [("issue:cve-2026-99", 3)]
     finally:
-        world_purger(eng_wid)
+        company_purger(eng_wid)

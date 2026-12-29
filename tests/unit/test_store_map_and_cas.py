@@ -53,15 +53,15 @@ def test_local_cas_deduplicates_100kb_payload_and_verifies_hash(tmp_path: Path) 
 def test_store_map_snapshot_whitelist_excludes_logs_artifacts_and_local() -> None:
     candidates = [
         "blobs/ab/cd/abcdef",
-        "snapshots/world-1/seq-10.json",
-        "logs/world-1/worker-a/boot-1/0001.jsonl.zst",
+        "snapshots/company-1/seq-10.json",
+        "logs/company-1/worker-a/boot-1/0001.jsonl.zst",
         "exports/job-123/bundle.zip",
         "_local/spool/open.jsonl",
     ]
     kept = filter_snapshot_paths(candidates)
     assert kept == [
         "blobs/ab/cd/abcdef",
-        "snapshots/world-1/seq-10.json",
+        "snapshots/company-1/seq-10.json",
     ]
     assert all(entry.download_on_boot is False for entry in STORE_MAP)
 

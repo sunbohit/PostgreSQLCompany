@@ -107,7 +107,7 @@ def _row_to_candidate(row: tuple[Any, ...]) -> _RawCandidate:
 def _resolve_tokens_fail_closed(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -116,11 +116,11 @@ def _resolve_tokens_fail_closed(
     try:
         if is_live_frontier:
             return readonly.fetch_live_principal_tokens(
-                cur, world_id=world_id, principal_id=principal_id
+                cur, company_id=company_id, principal_id=principal_id
             )
         return readonly.fetch_historical_principal_tokens(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -134,7 +134,7 @@ def _resolve_tokens_fail_closed(
 def _resolve_authorized_parent_titles(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     parent_ids: Sequence[str],
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -146,7 +146,7 @@ def _resolve_authorized_parent_titles(
         return {}
     visible_entities = readonly.fetch_authorized_entity_heads(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         entity_ids=parent_ids,
         principal_tokens=principal_tokens,
         snapshot_seq=snapshot_seq,
@@ -155,7 +155,7 @@ def _resolve_authorized_parent_titles(
     )
     visible_groups = readonly.fetch_authorized_group_titles(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         group_ids=parent_ids,
         principal_tokens=principal_tokens,
     )
@@ -171,17 +171,17 @@ def _resolve_authorized_parent_titles(
 def _fetch_clamped_watermarks(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     snapshot_seq: int,
 ) -> tuple[int, int]:
     """Return ``(bm25_seq, embed_seq)`` clamped to ``snapshot_seq`` (zero future side-channel)."""
     cur.execute(
         """
         SELECT bm25_seq, embed_seq
-          FROM world_index_watermarks
-         WHERE world_id = %s
+          FROM company_index_watermarks
+         WHERE company_id = %s
         """,
-        (world_id,),
+        (company_id,),
     )
     row = cur.fetchone()
     if row is None:
@@ -229,7 +229,7 @@ class PgHybridRetriever:
         conn: psycopg.Connection[Any],
         query_text: str,
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[str, QueryCacheLayer]:
         """Pre-populate L1/L2 query embedding cache BEFORE opening an outer DB transaction.
 
@@ -256,7 +256,7 @@ class PgHybridRetriever:
         return self._query_cache.get_or_compute_literal(
             conn,
             parsed.normalized_query,
-            world_id=world_id,
+            company_id=company_id,
             allow_pg_write=self._allow_cache_write,
         )
 
@@ -274,7 +274,7 @@ class PgHybridRetriever:
         vec_scores: dict[int, float] = {}
 
         bm25_sql, bm25_params = build_live_bm25_query(
-            world_id=query.world_id,
+            company_id=query.company_id,
             parsed=parsed,
             as_of=query.as_of,
             tokens=tokens,
@@ -304,7 +304,7 @@ class PgHybridRetriever:
                     (str(self._config.hnsw_max_scan_tuples),),
                 )
             vec_sql, vec_params = build_live_vec_query(
-                world_id=query.world_id,
+                company_id=query.company_id,
                 as_of=query.as_of,
                 tokens=tokens,
                 query_vec_lit=query_vec_lit,
@@ -340,7 +340,7 @@ class PgHybridRetriever:
         vec_scores: dict[int, float] = {}
 
         bm25_sql, bm25_params = build_historical_bm25_query(
-            world_id=query.world_id,
+            company_id=query.company_id,
             snapshot_seq=query.snapshot_seq,
             parsed=parsed,
             as_of=query.as_of,
@@ -360,7 +360,7 @@ class PgHybridRetriever:
                 vec_scores[cand.chunk_id] = raw_v
 
         # Compact-memory adaptive semantic recall on historical slices: run exact bitemporal
-        # halfvec cosine recall when within exact-scan budget; for giant worlds, rely on BM25
+        # halfvec cosine recall when within exact-scan budget; for giant companies, rely on BM25
         # Top-200 exact halfvec rescoring above and honestly mark vector recall as truncated.
         vec_truncated = False
         if query_vec_lit is not None:
@@ -370,7 +370,7 @@ class PgHybridRetriever:
                 cur.execute(
                     HISTORICAL_SLICE_COUNT_PROBE_SQL,
                     (
-                        query.world_id,
+                        query.company_id,
                         query.snapshot_seq,
                         query.as_of,
                         query.snapshot_seq,
@@ -383,7 +383,7 @@ class PgHybridRetriever:
                 slice_count = int(cnt_row[0]) if cnt_row is not None else 0
                 if slice_count <= self._config.historical_exact_vec_max_rows:
                     vec_sql, vec_params = build_historical_vec_query(
-                        world_id=query.world_id,
+                        company_id=query.company_id,
                         snapshot_seq=query.snapshot_seq,
                         as_of=query.as_of,
                         tokens=tokens,
@@ -495,9 +495,9 @@ class PgHybridRetriever:
         def _execute_stage2(cur: psycopg.Cursor[Any], vec_lit: str | None) -> None:
             nonlocal bm25_seq, embed_seq, candidates, vec_scores, recall_truncated
             nonlocal authorized_parents
-            frontier = readonly.fetch_world_frontier_state(
+            frontier = readonly.fetch_company_frontier_state(
                 cur,
-                world_id=query.world_id,
+                company_id=query.company_id,
                 as_of=query.as_of,
             )
             if frontier is None:
@@ -508,12 +508,12 @@ class PgHybridRetriever:
             )
             bm25_seq, embed_seq = _fetch_clamped_watermarks(
                 cur,
-                world_id=query.world_id,
+                company_id=query.company_id,
                 snapshot_seq=query.snapshot_seq,
             )
             tokens = _resolve_tokens_fail_closed(
                 cur,
-                world_id=query.world_id,
+                company_id=query.company_id,
                 principal_id=query.principal_id,
                 snapshot_seq=query.snapshot_seq,
                 as_of=query.as_of,
@@ -525,7 +525,7 @@ class PgHybridRetriever:
             if query.filters.parent_entity_id is not None:
                 allowed_filter_parents = _resolve_authorized_parent_titles(
                     cur,
-                    world_id=query.world_id,
+                    company_id=query.company_id,
                     parent_ids=(query.filters.parent_entity_id,),
                     principal_tokens=tokens,
                     snapshot_seq=query.snapshot_seq,
@@ -560,7 +560,7 @@ class PgHybridRetriever:
             if cand_parent_ids:
                 authorized_parents = _resolve_authorized_parent_titles(
                     cur,
-                    world_id=query.world_id,
+                    company_id=query.company_id,
                     parent_ids=cand_parent_ids,
                     principal_tokens=tokens,
                     snapshot_seq=query.snapshot_seq,
@@ -599,7 +599,7 @@ class PgHybridRetriever:
             query_vec_lit = self._query_cache.compute_and_store(
                 conn,
                 parsed.normalized_query,
-                world_id=query.world_id,
+                company_id=query.company_id,
                 allow_pg_write=self._allow_cache_write,
             )
             embed_ms += (time.perf_counter() - t_comp) * 1000.0
@@ -626,7 +626,7 @@ class PgHybridRetriever:
                 query.query_text,
                 docs,
                 top_k=len(rerank_pool),
-                world_id=query.world_id,
+                company_id=query.company_id,
             )
             score_by_idx = {rs.index: rs.score for rs in rerank_scores}
             reranked_pool = [
@@ -696,7 +696,7 @@ class PgHybridRetriever:
         total_ms = (time.perf_counter() - t_total_start) * 1000.0
 
         return RetrievalResult(
-            world_id=query.world_id,
+            company_id=query.company_id,
             principal_id=query.principal_id,
             snapshot_seq=query.snapshot_seq,
             as_of=query.as_of,

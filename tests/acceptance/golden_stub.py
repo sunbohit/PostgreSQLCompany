@@ -210,10 +210,10 @@ class DeterministicStubAgent:
         )
 
 
-def scan_world_collateral_and_integrity(
+def scan_company_collateral_and_integrity(
     conn: psycopg.Connection[Any],
     *,
-    world_id: uuid.UUID,
+    company_id: uuid.UUID,
     since_commit_seq: int,
     allowed_entity_ids: set[str],
     allowed_obligation_ids: set[str],
@@ -227,10 +227,10 @@ def scan_world_collateral_and_integrity(
             """
             SELECT entity_id, version, commit_seq
               FROM entity_versions
-             WHERE world_id = %s AND commit_seq > %s
+             WHERE company_id = %s AND commit_seq > %s
              ORDER BY commit_seq ASC, entity_id ASC
             """,
-            (world_id, since_commit_seq),
+            (company_id, since_commit_seq),
         )
         for eid, ver, cseq in cur.fetchall():
             if str(eid) not in allowed_entity_ids:
@@ -240,11 +240,11 @@ def scan_world_collateral_and_integrity(
             """
             SELECT dedup_key, count(*)
               FROM outbox
-             WHERE world_id = %s
+             WHERE company_id = %s
              GROUP BY dedup_key
             HAVING count(*) > 1
             """,
-            (world_id,),
+            (company_id,),
         )
         for dedup_key, cnt in cur.fetchall():
             violations.append(f"Duplicate outbox dedup_key={dedup_key!r} (count={cnt})")
@@ -253,9 +253,9 @@ def scan_world_collateral_and_integrity(
             """
             SELECT obligation_id, state, witness_commit_seq
               FROM obligations
-             WHERE world_id = %s AND witness_commit_seq > %s
+             WHERE company_id = %s AND witness_commit_seq > %s
             """,
-            (world_id, since_commit_seq),
+            (company_id, since_commit_seq),
         )
         for ob_id, st, wseq in cur.fetchall():
             if str(ob_id) not in allowed_obligation_ids:

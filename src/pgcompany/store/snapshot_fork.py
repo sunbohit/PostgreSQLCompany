@@ -1,11 +1,11 @@
-"""Sub-second logical snapshots and zero-copy counterfactual world fork (TC-17).
+"""Sub-second logical snapshots and zero-copy counterfactual company fork (TC-17).
 
 Design guarantees:
-- **Logical snapshots (`create_logical_snapshot`)**: Single-row ``INSERT INTO world_snapshots``
-  using an MVCC snapshot read (no ``FOR UPDATE`` lock on ``worlds``), completing in ``< 10 ms``
+- **Logical snapshots (`create_logical_snapshot`)**: Single-row ``INSERT INTO company_snapshots``
+  using an MVCC snapshot read (no ``FOR UPDATE`` lock on ``companies``), completing in ``< 10 ms``
   without blocking live simulation commits or copying any binary blobs.
-- **Zero-copy counterfactual fork (`fork_world`)**: Server-side PostgreSQL ``INSERT ... SELECT``
-  slicing all causal world tables at ``commit_seq <= fork_snapshot_seq``, resetting post-fork
+- **Zero-copy counterfactual fork (`fork_company`)**: Server-side PostgreSQL ``INSERT ... SELECT``
+  slicing all causal company tables at ``commit_seq <= fork_snapshot_seq``, resetting post-fork
   ``superseded_*`` / ``invalidated_*`` / obligation closures / post-fork reservation cancellations,
   recomputing ``principal_token_sets`` whenever late group membership changes exist after
   ``fork_snapshot_seq``, remapping forked ``resource_reservations`` UUIDs so child cancellations
@@ -39,11 +39,11 @@ _VALID_FORK_STATES: frozenset[str] = frozenset({"design", "initializing", "runni
 
 
 class SnapshotForkError(Exception):
-    """Base error for logical snapshot and counterfactual world fork failures."""
+    """Base error for logical snapshot and counterfactual company fork failures."""
 
 
-class WorldNotFoundError(SnapshotForkError):
-    """Raised when the target world or logical snapshot does not exist."""
+class CompanyNotFoundError(SnapshotForkError):
+    """Raised when the target company or logical snapshot does not exist."""
 
 
 class MissingBlobReferenceError(SnapshotForkError):
@@ -53,7 +53,7 @@ class MissingBlobReferenceError(SnapshotForkError):
 @dataclass(frozen=True)
 class LogicalSnapshot:
     snapshot_id: UUID
-    world_id: UUID
+    company_id: UUID
     snapshot_kind: SnapshotKind
     snapshot_seq: int
     sim_clock: datetime
@@ -62,8 +62,8 @@ class LogicalSnapshot:
 
 @dataclass(frozen=True)
 class ForkResult:
-    child_world_id: UUID
-    parent_world_id: UUID
+    child_company_id: UUID
+    parent_company_id: UUID
     fork_snapshot_seq: int
     sim_clock: datetime
     pre_fork_snapshot_id: UUID | None
@@ -77,13 +77,13 @@ class ForkResult:
 def create_logical_snapshot(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     snapshot_kind: SnapshotKind = "manual",
     snapshot_seq: int | None = None,
     sim_clock: datetime | None = None,
     snapshot_id: UUID | None = None,
 ) -> LogicalSnapshot:
-    """Persist an O(1) logical snapshot pointer in ``world_snapshots`` without blocking writers."""
+    """Persist an O(1) logical snapshot pointer in ``company_snapshots`` without write locks."""
     if snapshot_kind not in _VALID_SNAPSHOT_KINDS:
         raise ValueError(
             f"Unsupported snapshot_kind={snapshot_kind!r}; "
@@ -97,39 +97,40 @@ def create_logical_snapshot(
     snap_uuid = snapshot_id or uuid.uuid4()
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
-            "SELECT current_commit_seq, sim_clock FROM worlds WHERE world_id = %s",
-            (world_id,),
+            "SELECT current_commit_seq, sim_clock FROM companies WHERE company_id = %s",
+            (company_id,),
         )
         row = cur.fetchone()
         if row is None:
-            raise WorldNotFoundError(f"World {world_id} does not exist")
+            raise CompanyNotFoundError(f"Company {company_id} does not exist")
         current_seq = int(row[0])
-        world_clock: datetime = row[1]
+        company_clock: datetime = row[1]
 
         target_seq = current_seq if snapshot_seq is None else snapshot_seq
         if target_seq > current_seq:
             raise ValueError(
-                f"Cannot snapshot future seq={target_seq} > world current_commit_seq={current_seq}"
+                f"Cannot snapshot future seq={target_seq} > "
+                f"company current_commit_seq={current_seq}"
             )
-        effective_clock = sim_clock if sim_clock is not None else world_clock
+        effective_clock = sim_clock if sim_clock is not None else company_clock
 
         cur.execute(
             """
-            INSERT INTO world_snapshots (
-                snapshot_id, world_id, snapshot_kind, snapshot_seq, sim_clock
+            INSERT INTO company_snapshots (
+                snapshot_id, company_id, snapshot_kind, snapshot_seq, sim_clock
             ) VALUES (%s, %s, %s, %s, %s)
             RETURNING created_at
             """,
-            (snap_uuid, world_id, snapshot_kind, target_seq, effective_clock),
+            (snap_uuid, company_id, snapshot_kind, target_seq, effective_clock),
         )
         created_row = cur.fetchone()
         if created_row is None:
-            raise SnapshotForkError(f"Failed inserting world_snapshots row {snap_uuid}")
+            raise SnapshotForkError(f"Failed inserting company_snapshots row {snap_uuid}")
         created_at: datetime = created_row[0]
 
     return LogicalSnapshot(
         snapshot_id=snap_uuid,
-        world_id=world_id,
+        company_id=company_id,
         snapshot_kind=snapshot_kind,
         snapshot_seq=target_seq,
         sim_clock=effective_clock,
@@ -137,27 +138,27 @@ def create_logical_snapshot(
     )
 
 
-def list_world_snapshots(
+def list_company_snapshots(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
 ) -> tuple[LogicalSnapshot, ...]:
-    """Return all logical snapshots for ``world_id`` ordered chronologically."""
+    """Return all logical snapshots for ``company_id`` ordered chronologically."""
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
         cur.execute(
             """
-            SELECT snapshot_id, world_id, snapshot_kind, snapshot_seq, sim_clock, created_at
-              FROM world_snapshots
-             WHERE world_id = %s
+            SELECT snapshot_id, company_id, snapshot_kind, snapshot_seq, sim_clock, created_at
+              FROM company_snapshots
+             WHERE company_id = %s
              ORDER BY snapshot_seq ASC, created_at ASC, snapshot_id ASC
             """,
-            (world_id,),
+            (company_id,),
         )
         return tuple(
             LogicalSnapshot(
                 snapshot_id=r[0],
-                world_id=r[1],
+                company_id=r[1],
                 snapshot_kind=r[2],
                 snapshot_seq=int(r[3]),
                 sim_clock=r[4],
@@ -170,21 +171,21 @@ def list_world_snapshots(
 def _increment_shared_blob_refs(
     cur: psycopg.Cursor[Any],
     *,
-    child_world_id: UUID,
-    parent_world_id: UUID,
+    child_company_id: UUID,
+    parent_company_id: UUID,
     verify_blob_refs: bool,
 ) -> tuple[int, int, int]:
-    """Atomically increment ``blob_objects.ref_count`` for all CAS blobs in ``child_world_id``."""
+    """Atomically increment ``blob_objects.ref_count`` for all CAS blobs in ``child_company_id``."""
     cur.execute(
         """
         SELECT binary_sha256, COUNT(DISTINCT entity_id)::bigint AS added_refs
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND binary_sha256 IS NOT NULL
          GROUP BY binary_sha256
          ORDER BY binary_sha256 ASC
         """,
-        (child_world_id,),
+        (child_company_id,),
     )
     blob_deltas = [(str(r[0]), int(r[1])) for r in cur.fetchall()]
     if not blob_deltas:
@@ -207,7 +208,7 @@ def _increment_shared_blob_refs(
     missing = sorted(set(shas) - existing_shas)
     if missing and verify_blob_refs:
         raise MissingBlobReferenceError(
-            f"Cannot fork world {parent_world_id}: missing blob_objects for {missing[:5]}"
+            f"Cannot fork company {parent_company_id}: missing blob_objects for {missing[:5]}"
         )
 
     cur.execute(
@@ -237,14 +238,14 @@ def _increment_shared_blob_refs(
 def _build_remapped_reservation_overrides(
     cur: psycopg.Cursor[Any],
     *,
-    parent_world_id: UUID,
+    parent_company_id: UUID,
     fork_seq: int,
     res_id_map: dict[str, str],
 ) -> tuple[list[str], list[int], list[Jsonb], list[str]]:
     """Remap ``metadata_json['reservation_ids']`` and recompute canonical ``content_sha256``."""
     cur.execute(
         _fork_sql.SELECT_ENTITIES_WITH_RESERVATION_IDS_SQL,
-        (parent_world_id, fork_seq),
+        (parent_company_id, fork_seq),
     )
     eids: list[str] = []
     vers: list[int] = []
@@ -289,13 +290,13 @@ def _build_remapped_reservation_overrides(
     return eids, vers, metas, shas
 
 
-def fork_world(
+def fork_company(
     conn: psycopg.Connection[Any],
     *,
-    parent_world_id: UUID | None = None,
+    parent_company_id: UUID | None = None,
     fork_snapshot_seq: int | None = None,
     snapshot_id: UUID | None = None,
-    child_world_id: UUID | None = None,
+    child_company_id: UUID | None = None,
     org_name: str | None = None,
     lifecycle_state: ForkLifecycleState = "running",
     sim_clock: datetime | None = None,
@@ -303,9 +304,9 @@ def fork_world(
     record_pre_fork_snapshot: bool = True,
     verify_blob_refs: bool = True,
 ) -> ForkResult:
-    """Create an isolated counterfactual child world at ``fork_snapshot_seq`` with 0 CAS copy.
+    """Create an isolated counterfactual child company at ``fork_snapshot_seq`` with 0 CAS copy.
 
-    Executes under ``REPEATABLE READ`` MVCC isolation (zero write locks on parent world, zero
+    Executes under ``REPEATABLE READ`` MVCC isolation (zero write locks on parent company, zero
     cross-table snapshot tearing under concurrent parent commits) with bounded retry on
     ``SerializationFailure`` if concurrent forks contend on shared ``blob_objects.ref_count``.
     """
@@ -315,7 +316,7 @@ def fork_world(
             f"must be one of {sorted(_VALID_FORK_STATES)}"
         )
     if sim_clock is not None and sim_clock.tzinfo is None:
-        raise ValueError("fork_world() requires timezone-aware sim_clock")
+        raise ValueError("fork_company() requires timezone-aware sim_clock")
     if fork_snapshot_seq is not None and (
         type(fork_snapshot_seq) is not int or fork_snapshot_seq < 0
     ):
@@ -323,7 +324,7 @@ def fork_world(
             f"fork_snapshot_seq must be a non-negative integer, got {fork_snapshot_seq!r}"
         )
 
-    new_wid = child_world_id or uuid.uuid4()
+    new_wid = child_company_id or uuid.uuid4()
     in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
     if in_outer_tx:
         with conn.cursor() as cur:
@@ -332,18 +333,18 @@ def fork_world(
             iso = str(iso_row[0]).lower() if iso_row else ""
         if iso not in {"repeatable read", "serializable"}:
             raise SnapshotForkError(
-                "fork_world() requires an idle connection or an active REPEATABLE READ / "
+                "fork_company() requires an idle connection or an active REPEATABLE READ / "
                 f"SERIALIZABLE transaction (got active {iso!r} transaction); "
-                "commit or roll back prior queries before calling fork_world()."
+                "commit or roll back prior queries before calling fork_company()."
             )
 
     max_attempts = 1 if in_outer_tx else _MAX_FORK_SERIALIZATION_RETRIES
     for attempt in range(max_attempts):
         try:
-            return _fork_world_once(
+            return _fork_company_once(
                 conn,
                 new_wid=new_wid,
-                parent_world_id=parent_world_id,
+                parent_company_id=parent_company_id,
                 fork_snapshot_seq=fork_snapshot_seq,
                 snapshot_id=snapshot_id,
                 org_name=org_name,
@@ -359,14 +360,14 @@ def fork_world(
                 raise
             time.sleep(0.005 * (attempt + 1))
 
-    raise SnapshotForkError("Exhausted serialization retries during fork_world()")
+    raise SnapshotForkError("Exhausted serialization retries during fork_company()")
 
 
-def _fork_world_once(
+def _fork_company_once(
     conn: psycopg.Connection[Any],
     *,
     new_wid: UUID,
-    parent_world_id: UUID | None,
+    parent_company_id: UUID | None,
     fork_snapshot_seq: int | None,
     snapshot_id: UUID | None,
     org_name: str | None,
@@ -384,25 +385,25 @@ def _fork_world_once(
         if set_repeatable_read:
             cur.execute("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
-        # 1. Resolve fork point from snapshot_id or (parent_world_id, fork_snapshot_seq)
+        # 1. Resolve fork point from snapshot_id or (parent_company_id, fork_snapshot_seq)
         snap_clock: datetime | None = None
         if snapshot_id is not None:
             cur.execute(
                 """
-                SELECT world_id, snapshot_seq, sim_clock
-                  FROM world_snapshots
+                SELECT company_id, snapshot_seq, sim_clock
+                  FROM company_snapshots
                  WHERE snapshot_id = %s
                 """,
                 (snapshot_id,),
             )
             srow = cur.fetchone()
             if srow is None:
-                raise WorldNotFoundError(f"Logical snapshot {snapshot_id} does not exist")
+                raise CompanyNotFoundError(f"Logical snapshot {snapshot_id} does not exist")
             resolved_parent: UUID = srow[0]
-            if parent_world_id is not None and parent_world_id != resolved_parent:
+            if parent_company_id is not None and parent_company_id != resolved_parent:
                 raise ValueError(
-                    f"snapshot_id={snapshot_id} belongs to world {resolved_parent}, "
-                    f"not {parent_world_id}"
+                    f"snapshot_id={snapshot_id} belongs to company {resolved_parent}, "
+                    f"not {parent_company_id}"
                 )
             resolved_seq = int(srow[1])
             if fork_snapshot_seq is not None and fork_snapshot_seq != resolved_seq:
@@ -412,23 +413,23 @@ def _fork_world_once(
                 )
             snap_clock = srow[2]
         else:
-            if parent_world_id is None:
-                raise ValueError("fork_world() requires either snapshot_id or parent_world_id")
-            resolved_parent = parent_world_id
+            if parent_company_id is None:
+                raise ValueError("fork_company() requires either snapshot_id or parent_company_id")
+            resolved_parent = parent_company_id
             resolved_seq = -1
 
         cur.execute(
             """
             SELECT org_name, domain_pack, domain_pack_ver, current_commit_seq,
                    sim_clock, horizon_end, schema_version, policy_version, config_json
-              FROM worlds
-             WHERE world_id = %s
+              FROM companies
+             WHERE company_id = %s
             """,
             (resolved_parent,),
         )
         wrow = cur.fetchone()
         if wrow is None:
-            raise WorldNotFoundError(f"Parent world {resolved_parent} does not exist")
+            raise CompanyNotFoundError(f"Parent company {resolved_parent} does not exist")
 
         parent_org_name = str(wrow[0])
         domain_pack = str(wrow[1])
@@ -456,7 +457,7 @@ def _fork_world_once(
             effective_clock = snap_clock
         elif resolved_seq < parent_head_seq:
             cur.execute(
-                "SELECT MAX(occurred_at) FROM events WHERE world_id = %s AND commit_seq <= %s",
+                "SELECT MAX(occurred_at) FROM events WHERE company_id = %s AND commit_seq <= %s",
                 (resolved_parent, resolved_seq),
             )
             max_ev_row = cur.fetchone()
@@ -472,8 +473,8 @@ def _fork_world_once(
             pre_fork_snap_id = uuid.uuid4()
             cur.execute(
                 """
-                INSERT INTO world_snapshots (
-                    snapshot_id, world_id, snapshot_kind, snapshot_seq, sim_clock
+                INSERT INTO company_snapshots (
+                    snapshot_id, company_id, snapshot_kind, snapshot_seq, sim_clock
                 ) VALUES (%s, %s, 'pre_fork', %s, %s)
                 """,
                 (pre_fork_snap_id, resolved_parent, resolved_seq, effective_clock),
@@ -483,7 +484,7 @@ def _fork_world_once(
             """
             SELECT EXISTS (
                 SELECT 1 FROM group_memberships
-                 WHERE world_id = %s AND commit_seq > %s
+                 WHERE company_id = %s AND commit_seq > %s
             )
             """,
             (resolved_parent, resolved_seq),
@@ -508,18 +509,18 @@ def _fork_world_once(
         if res_id_map:
             ov_eids, ov_vers, ov_metas, ov_shas = _build_remapped_reservation_overrides(
                 cur,
-                parent_world_id=resolved_parent,
+                parent_company_id=resolved_parent,
                 fork_seq=resolved_seq,
                 res_id_map=res_id_map,
             )
 
-        # 2. Insert child world + copy actors, groups, ACL dictionary, memberships & reservations
+        # 2. Insert child company + copy actors, groups, ACL dictionary, memberships & reservations
         cur.execute(
             """
-            INSERT INTO worlds (
-                world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+            INSERT INTO companies (
+                company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                 current_epoch, current_commit_seq, sim_clock, horizon_end,
-                parent_world_id, fork_snapshot_seq,
+                parent_company_id, fork_snapshot_seq,
                 schema_version, policy_version, config_json
             ) VALUES (
                 %s, %s, %s, %s, %s,
@@ -551,7 +552,7 @@ def _fork_world_once(
                 INSERT INTO actors
                 SELECT %s, actor_id, actor_kind, display_name, role_title, timezone,
                        work_schedule_json, profile_json, is_active
-                  FROM actors WHERE world_id = %s
+                  FROM actors WHERE company_id = %s
                 """,
                 (new_wid, resolved_parent),
             )
@@ -559,7 +560,7 @@ def _fork_world_once(
                 """
                 INSERT INTO org_groups
                 SELECT %s, group_id, group_kind, display_name, acl_token_id, rules_json
-                  FROM org_groups WHERE world_id = %s
+                  FROM org_groups WHERE company_id = %s
                 """,
                 (new_wid, resolved_parent),
             )
@@ -567,7 +568,7 @@ def _fork_world_once(
                 """
                 INSERT INTO acl_token_dict
                 SELECT %s, token_id, token_kind, token_key
-                  FROM acl_token_dict WHERE world_id = %s
+                  FROM acl_token_dict WHERE company_id = %s
                 """,
                 (new_wid, resolved_parent),
             )
@@ -580,7 +581,7 @@ def _fork_world_once(
                        CASE WHEN superseded_seq <= %s THEN superseded_available_at ELSE NULL END,
                        is_active
                   FROM group_memberships
-                 WHERE world_id = %s AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (new_wid, resolved_seq, resolved_seq, resolved_parent, resolved_seq),
             )
@@ -589,7 +590,7 @@ def _fork_world_once(
                     """
                     INSERT INTO principal_token_sets
                     SELECT %s, principal_id, token_ids, LEAST(policy_seq, %s), now()
-                      FROM principal_token_sets WHERE world_id = %s
+                      FROM principal_token_sets WHERE company_id = %s
                     """,
                     (new_wid, resolved_seq, resolved_parent),
                 )
@@ -597,7 +598,7 @@ def _fork_world_once(
                 cur.execute(
                     """
                     INSERT INTO resource_reservations (
-                        reservation_id, world_id, resource_id, occupied_range,
+                        reservation_id, company_id, resource_id, occupied_range,
                         activity_kind, owner_event_id, is_active,
                         created_commit_seq, cancelled_commit_seq
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -654,9 +655,9 @@ def _fork_world_once(
         with conn.pipeline():
             cur.execute(
                 """
-                INSERT INTO world_index_watermarks (world_id, bm25_seq, embed_seq, updated_at)
+                INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
                 SELECT %s, LEAST(bm25_seq, %s), LEAST(embed_seq, %s), now()
-                  FROM world_index_watermarks WHERE world_id = %s
+                  FROM company_index_watermarks WHERE company_id = %s
                 """,
                 (new_wid, resolved_seq, resolved_seq, resolved_parent),
             )
@@ -667,7 +668,7 @@ def _fork_world_once(
                        CASE WHEN superseded_seq <= %s THEN superseded_seq ELSE NULL END,
                        CASE WHEN superseded_seq <= %s THEN superseded_available_at ELSE NULL END,
                        is_active, metadata_json
-                  FROM entity_edges WHERE world_id = %s AND commit_seq <= %s
+                  FROM entity_edges WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (new_wid, resolved_seq, resolved_seq, resolved_parent, resolved_seq),
             )
@@ -678,7 +679,7 @@ def _fork_world_once(
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     confidence, observed_seq, observed_at, source_entity_refs,
                     invalidated_at_seq, metadata_json, invalidated_at_time
                 )
@@ -687,7 +688,7 @@ def _fork_world_once(
                        CASE WHEN invalidated_at_seq <= %s THEN invalidated_at_seq ELSE NULL END,
                        metadata_json,
                        CASE WHEN invalidated_at_seq <= %s THEN invalidated_at_time ELSE NULL END
-                  FROM actor_memories WHERE world_id = %s AND observed_seq <= %s
+                  FROM actor_memories WHERE company_id = %s AND observed_seq <= %s
                 """,
                 (new_wid, resolved_seq, resolved_seq, resolved_parent, resolved_seq),
             )
@@ -697,7 +698,7 @@ def _fork_world_once(
                 SELECT %s, commit_seq, event_ordinal, event_type, command_id, actor_id,
                        observed_seq, origin_kind, entity_refs, payload_json,
                        occurred_at, committed_at
-                  FROM events WHERE world_id = %s AND commit_seq <= %s
+                  FROM events WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (new_wid, resolved_parent, resolved_seq),
             )
@@ -707,7 +708,7 @@ def _fork_world_once(
                 SELECT %s, command_id, payload_sha256, status, commit_seq,
                        error_code, result_json, created_at
                   FROM command_receipts
-                 WHERE world_id = %s AND commit_seq IS NOT NULL AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq IS NOT NULL AND commit_seq <= %s
                 """,
                 (new_wid, resolved_parent, resolved_seq),
             )
@@ -716,26 +717,26 @@ def _fork_world_once(
                 INSERT INTO visibility_receipts
                 SELECT %s, principal_id, entity_id, version, receipt_kind,
                        at_sim_time, commit_seq
-                  FROM visibility_receipts WHERE world_id = %s AND commit_seq <= %s
+                  FROM visibility_receipts WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (new_wid, resolved_parent, resolved_seq),
             )
             cur.execute(
                 """
                 INSERT INTO outbox (
-                    world_id, commit_seq, topic, dedup_key, payload_json,
+                    company_id, commit_seq, topic, dedup_key, payload_json,
                     status, attempts, available_after, created_at
                 )
                 SELECT %s, commit_seq, topic, dedup_key, payload_json,
                        status, attempts, available_after, created_at
-                  FROM outbox WHERE world_id = %s AND commit_seq <= %s
+                  FROM outbox WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (new_wid, resolved_parent, resolved_seq),
             )
             cur.execute(
                 """
                 INSERT INTO action_ledger (
-                    world_id, actor_id, actor_kind, tool_name, action_status,
+                    company_id, actor_id, actor_kind, tool_name, action_status,
                     is_measurable_act, command_id, commit_seq, at_sim_time,
                     sim_cost_minutes, args_digest, created_at
                 )
@@ -743,7 +744,7 @@ def _fork_world_once(
                        is_measurable_act, command_id, commit_seq, at_sim_time,
                        sim_cost_minutes, args_digest, created_at
                   FROM action_ledger
-                 WHERE world_id = %s AND commit_seq IS NOT NULL AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq IS NOT NULL AND commit_seq <= %s
                 """,
                 (new_wid, resolved_parent, resolved_seq),
             )
@@ -761,14 +762,14 @@ def _fork_world_once(
             cur.execute(
                 """
                 INSERT INTO control_interventions (
-                    intervention_id, world_id, operator_or_rule, lifecycle_phase,
+                    intervention_id, company_id, operator_or_rule, lifecycle_phase,
                     observed_seq, at_sim_time, reason, target_refs,
                     change_json, expected_effect, created_at
                 )
                 SELECT gen_random_uuid(), %s, operator_or_rule, lifecycle_phase,
                        observed_seq, at_sim_time, reason, target_refs,
                        change_json, expected_effect, created_at
-                  FROM control_interventions WHERE world_id = %s AND observed_seq <= %s
+                  FROM control_interventions WHERE company_id = %s AND observed_seq <= %s
                 """,
                 (new_wid, resolved_parent, resolved_seq),
             )
@@ -776,14 +777,14 @@ def _fork_world_once(
         # 5. Zero-copy CAS blob ref_count increment (0 disk bytes copied!)
         shared_count, refs_added, shared_bytes = _increment_shared_blob_refs(
             cur,
-            child_world_id=new_wid,
-            parent_world_id=resolved_parent,
+            child_company_id=new_wid,
+            parent_company_id=resolved_parent,
             verify_blob_refs=verify_blob_refs,
         )
 
     return ForkResult(
-        child_world_id=new_wid,
-        parent_world_id=resolved_parent,
+        child_company_id=new_wid,
+        parent_company_id=resolved_parent,
         fork_snapshot_seq=resolved_seq,
         sim_clock=effective_clock,
         pre_fork_snapshot_id=pre_fork_snap_id,

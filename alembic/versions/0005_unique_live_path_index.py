@@ -1,6 +1,6 @@
 """Upgrade idx_ev_live_lower_path to a scoped UNIQUE partial expression index (TC-08 hardening).
 
-Enforces case-insensitive path uniqueness per ``(world_id, COALESCE(parent_entity_id, ''))`` at
+Enforces case-insensitive path uniqueness per ``(company_id, COALESCE(parent_entity_id, ''))`` at
 the PostgreSQL B-tree level so concurrent two-phase ``execute_tool`` writers cannot create
 colliding paths across different ``entity_id``s, while allowing identical paths in distinct spaces.
 
@@ -24,7 +24,7 @@ def upgrade() -> None:
     op.execute("""
     CREATE UNIQUE INDEX idx_ev_live_lower_path
         ON entity_versions (
-            world_id,
+            company_id,
             COALESCE(parent_entity_id, ''),
             lower(metadata_json->>'path')
         )
@@ -38,7 +38,7 @@ def downgrade() -> None:
     op.execute("DROP INDEX IF EXISTS idx_ev_live_lower_path")
     op.execute("""
     CREATE INDEX idx_ev_live_lower_path
-        ON entity_versions (world_id, lower(metadata_json->>'path'))
+        ON entity_versions (company_id, lower(metadata_json->>'path'))
         WHERE superseded_seq IS NULL
           AND is_deleted = FALSE
           AND (metadata_json ? 'path')

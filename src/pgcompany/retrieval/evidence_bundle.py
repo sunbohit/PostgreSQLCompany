@@ -72,7 +72,7 @@ class _AuthEntityRow:
 def _resolve_tokens_fail_closed(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -81,11 +81,11 @@ def _resolve_tokens_fail_closed(
     try:
         if is_live_frontier:
             return readonly.fetch_live_principal_tokens(
-                cur, world_id=world_id, principal_id=principal_id
+                cur, company_id=company_id, principal_id=principal_id
             )
         return readonly.fetch_historical_principal_tokens(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -99,12 +99,12 @@ def _resolve_tokens_fail_closed(
 def _fetch_clamped_watermarks(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     snapshot_seq: int,
 ) -> tuple[int, int]:
     cur.execute(
-        "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
-        (world_id,),
+        "SELECT bm25_seq, embed_seq FROM company_index_watermarks WHERE company_id = %s",
+        (company_id,),
     )
     row = cur.fetchone()
     if row is None:
@@ -115,7 +115,7 @@ def _fetch_clamped_watermarks(
 def _fetch_authorized_entities_batch(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_ids: Sequence[str],
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -135,14 +135,14 @@ def _fetch_authorized_entities_batch(
                    ev.actor_id, ev.title, ev.body_text, ev.metadata_json,
                    ev.binary_sha256, ev.content_sha256
               FROM entity_versions ev
-             WHERE ev.world_id = %s
+             WHERE ev.company_id = %s
                AND ev.entity_id = ANY(%s)
                AND ev.superseded_seq IS NULL
                AND ev.is_deleted = FALSE
                AND ev.available_at <= %s
                AND ev.acl_tokens && %s::int4[]
             """,
-            (world_id, unique_ids, as_of, toks),
+            (company_id, unique_ids, as_of, toks),
         )
     else:
         cur.execute(
@@ -152,7 +152,7 @@ def _fetch_authorized_entities_batch(
                    ev.actor_id, ev.title, ev.body_text, ev.metadata_json,
                    ev.binary_sha256, ev.content_sha256
               FROM entity_versions ev
-             WHERE ev.world_id = %s
+             WHERE ev.company_id = %s
                AND ev.entity_id = ANY(%s)
                AND ev.commit_seq <= %s
                AND ev.available_at <= %s
@@ -164,7 +164,7 @@ def _fetch_authorized_entities_batch(
                AND ev.is_deleted = FALSE
                AND ev.acl_tokens && %s::int4[]
             """,
-            (world_id, unique_ids, snapshot_seq, as_of, snapshot_seq, as_of, toks),
+            (company_id, unique_ids, snapshot_seq, as_of, snapshot_seq, as_of, toks),
         )
 
     out: dict[str, _AuthEntityRow] = {}
@@ -192,7 +192,7 @@ def _fetch_authorized_entities_batch(
 def _fetch_bitemporal_edges_touching(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     frontier_ids: Sequence[str],
     snapshot_seq: int,
     as_of: datetime,
@@ -210,7 +210,7 @@ def _fetch_bitemporal_edges_touching(
             SELECT src_entity_id, edge_kind, dst_entity_id,
                    commit_seq, available_at, metadata_json
               FROM entity_edges
-             WHERE world_id = %s
+             WHERE company_id = %s
                AND (src_entity_id = ANY(%s) OR dst_entity_id = ANY(%s))
                AND edge_kind = ANY(%s)
                AND is_active = TRUE
@@ -224,7 +224,7 @@ def _fetch_bitemporal_edges_touching(
              ORDER BY src_entity_id ASC, edge_kind ASC, dst_entity_id ASC, commit_seq ASC
             """,
             (
-                world_id,
+                company_id,
                 ids_list,
                 ids_list,
                 kinds_list,
@@ -240,7 +240,7 @@ def _fetch_bitemporal_edges_touching(
             SELECT src_entity_id, edge_kind, dst_entity_id,
                    commit_seq, available_at, metadata_json
               FROM entity_edges
-             WHERE world_id = %s
+             WHERE company_id = %s
                AND (src_entity_id = ANY(%s) OR dst_entity_id = ANY(%s))
                AND is_active = TRUE
                AND commit_seq <= %s
@@ -253,7 +253,7 @@ def _fetch_bitemporal_edges_touching(
              ORDER BY src_entity_id ASC, edge_kind ASC, dst_entity_id ASC, commit_seq ASC
             """,
             (
-                world_id,
+                company_id,
                 ids_list,
                 ids_list,
                 snapshot_seq,
@@ -278,7 +278,7 @@ def _fetch_bitemporal_edges_touching(
 def _fetch_authorized_version_chains(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     authorized_entities: Mapping[str, _AuthEntityRow],
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -292,7 +292,7 @@ def _fetch_authorized_version_chains(
         SELECT entity_id, version, commit_seq, occurred_at, available_at,
                actor_id, title, content_sha256
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND entity_id = ANY(%s)
            AND commit_seq <= %s
            AND available_at <= %s
@@ -301,7 +301,7 @@ def _fetch_authorized_version_chains(
          ORDER BY entity_id ASC, version ASC
         """,
         (
-            world_id,
+            company_id,
             sorted(authorized_entities.keys()),
             snapshot_seq,
             as_of,
@@ -332,7 +332,7 @@ def _fetch_authorized_version_chains(
 def _resolve_authorized_parent_titles(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     parent_ids: Sequence[str],
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -343,7 +343,7 @@ def _resolve_authorized_parent_titles(
         return {}
     vis_ents = readonly.fetch_authorized_entity_heads(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         entity_ids=parent_ids,
         principal_tokens=principal_tokens,
         snapshot_seq=snapshot_seq,
@@ -352,7 +352,7 @@ def _resolve_authorized_parent_titles(
     )
     vis_grps = readonly.fetch_authorized_group_titles(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         group_ids=parent_ids,
         principal_tokens=principal_tokens,
     )
@@ -368,7 +368,7 @@ def _resolve_authorized_parent_titles(
 def _build_evidence_bundle_on_cursor(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -388,23 +388,23 @@ def _build_evidence_bundle_on_cursor(
     completeness_receipts: Sequence[ScopeCompletenessReceipt],
 ) -> EvidenceBundle:
     try:
-        frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
+        frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
     except Exception as exc:
         raise AuthorizationUnavailableError(
-            audit_reason=f"Failed reading world frontier for {world_id}: {exc}"
+            audit_reason=f"Failed reading company frontier for {company_id}: {exc}"
         ) from exc
 
     if frontier is None:
-        raise AccessDeniedError(audit_reason=f"World {world_id} not found")
+        raise AccessDeniedError(audit_reason=f"Company {company_id} not found")
 
     current_commit_seq, has_future_transition = frontier
     is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_transition
     bm25_seq, embed_seq = _fetch_clamped_watermarks(
-        cur, world_id=world_id, snapshot_seq=snapshot_seq
+        cur, company_id=company_id, snapshot_seq=snapshot_seq
     )
     tokens = _resolve_tokens_fail_closed(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -415,10 +415,10 @@ def _build_evidence_bundle_on_cursor(
     explicit_spans: dict[str, list[CharSpan]] = {}
     all_seed_ids: list[str] = list(seed_entity_ids)
     for page in seed_pages:
-        if page.world_id != world_id or page.principal_id != principal_id:
+        if page.company_id != company_id or page.principal_id != principal_id:
             raise ValueError(
-                f"seed_page for {page.entity_id!r} belongs to ({page.world_id}, "
-                f"{page.principal_id!r}), not ({world_id}, {principal_id!r})"
+                f"seed_page for {page.entity_id!r} belongs to ({page.company_id}, "
+                f"{page.principal_id!r}), not ({company_id}, {principal_id!r})"
             )
         if page.snapshot_seq != snapshot_seq or page.as_of != as_of:
             raise ValueError(
@@ -435,7 +435,7 @@ def _build_evidence_bundle_on_cursor(
     unique_seeds = sorted(set(all_seed_ids))
     auth_seeds = _fetch_authorized_entities_batch(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         entity_ids=unique_seeds,
         principal_tokens=tokens,
         snapshot_seq=snapshot_seq,
@@ -473,7 +473,7 @@ def _build_evidence_bundle_on_cursor(
                 break
             touching = _fetch_bitemporal_edges_touching(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 frontier_ids=frontier_ids,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -493,7 +493,7 @@ def _build_evidence_bundle_on_cursor(
             # Authorize candidate neighbors BEFORE adding them to the next BFS frontier!
             auth_neighbors = _fetch_authorized_entities_batch(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 entity_ids=sorted(candidate_neighbors.keys()),
                 principal_tokens=tokens,
                 snapshot_seq=snapshot_seq,
@@ -519,7 +519,7 @@ def _build_evidence_bundle_on_cursor(
         if frontier_ids:
             for edge in _fetch_bitemporal_edges_touching(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 frontier_ids=frontier_ids,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -540,7 +540,7 @@ def _build_evidence_bundle_on_cursor(
     version_chains = (
         _fetch_authorized_version_chains(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             authorized_entities=authorized_entities,
             principal_tokens=tokens,
             snapshot_seq=snapshot_seq,
@@ -556,7 +556,7 @@ def _build_evidence_bundle_on_cursor(
     ]
     auth_parents = _resolve_authorized_parent_titles(
         cur,
-        world_id=world_id,
+        company_id=company_id,
         parent_ids=parent_ids,
         principal_tokens=tokens,
         snapshot_seq=snapshot_seq,
@@ -630,7 +630,7 @@ def _build_evidence_bundle_on_cursor(
         )
 
     return EvidenceBundle(
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -646,7 +646,7 @@ def _build_evidence_bundle_on_cursor(
 def build_evidence_bundle(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -685,7 +685,7 @@ def build_evidence_bundle(
         with conn.cursor() as cur:
             return _build_evidence_bundle_on_cursor(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 principal_id=principal_id,
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
@@ -709,7 +709,7 @@ def build_evidence_bundle(
         cur.execute("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         return _build_evidence_bundle_on_cursor(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,

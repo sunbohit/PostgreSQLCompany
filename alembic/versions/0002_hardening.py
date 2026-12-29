@@ -65,7 +65,7 @@ def upgrade() -> None:
     BEGIN
         IF NEW.bundle_json IS DISTINCT FROM OLD.bundle_json
             OR NEW.contract_json IS DISTINCT FROM OLD.contract_json
-            OR NEW.world_id IS DISTINCT FROM OLD.world_id
+            OR NEW.company_id IS DISTINCT FROM OLD.company_id
             OR NEW.input_sha256 IS DISTINCT FROM OLD.input_sha256
         THEN
             NEW.approval_sha256 := NULL;

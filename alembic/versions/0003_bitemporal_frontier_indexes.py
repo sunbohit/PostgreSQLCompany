@@ -18,20 +18,20 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # 1. Partial/leading B-tree indexes so fetch_world_frontier_state() probes 1 leaf page
-    #    in O(log N) instead of scanning all entity_versions or group_memberships of a world.
+    # 1. Partial/leading B-tree indexes so fetch_company_frontier_state() probes 1 leaf page
+    #    in O(log N) instead of scanning all entity_versions or group_memberships of a company.
     op.execute("""
     CREATE INDEX idx_ev_superseded_avail
-        ON entity_versions (world_id, superseded_available_at DESC)
+        ON entity_versions (company_id, superseded_available_at DESC)
         WHERE superseded_available_at IS NOT NULL
     """)
     op.execute("""
     CREATE INDEX idx_gm_avail
-        ON group_memberships (world_id, available_at DESC)
+        ON group_memberships (company_id, available_at DESC)
     """)
     op.execute("""
     CREATE INDEX idx_gm_superseded_avail
-        ON group_memberships (world_id, superseded_available_at DESC)
+        ON group_memberships (company_id, superseded_available_at DESC)
         WHERE superseded_available_at IS NOT NULL
     """)
 

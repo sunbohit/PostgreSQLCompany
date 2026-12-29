@@ -32,7 +32,7 @@ from pgcompany.kernel.acl import INTERNAL_TOKEN_ID
 from pgcompany.kernel.commit import commit_command
 from pgcompany.store.pool import create_sync_pool
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
 def _pg_factory(
@@ -46,16 +46,16 @@ def _pg_factory(
     return _open
 
 
-def _seed_meridian_t5_world(
+def _seed_meridian_t5_company(
     conn: psycopg.Connection[Any],
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> tuple[uuid.UUID, dict[str, int], datetime]:
-    wid, tok = meridian_world_factory(conn)
+    wid, tok = meridian_company_factory(conn)
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
     commit_command(
         conn,
         KernelCommand(
-            world_id=wid,
+            company_id=wid,
             command_id="t5-seed",
             worker_epoch=1,
             actor_id="actor:daniel",
@@ -115,15 +115,15 @@ def _seed_meridian_t5_world(
 @pytest.mark.pg_integration
 def test_reset_step_verify_release_full_episode_and_exact_producers(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Acceptance #1: full reset->step->verify->release with unambiguous producer on every turn."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(
-        world_id=wid,
+        company_id=wid,
         principal_id="actor:maya",
         snapshot_seq=1,
         as_of=t1430,
@@ -221,12 +221,12 @@ def test_reset_step_verify_release_full_episode_and_exact_producers(
 @pytest.mark.pg_integration
 def test_business_rejection_is_not_infra_error_and_session_recovers(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Business rejections populate receipt.status=='rejected' with infra_error=None."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
     contract = TaskContract(
@@ -263,12 +263,12 @@ def test_business_rejection_is_not_infra_error_and_session_recovers(
 @pytest.mark.pg_integration
 def test_injected_db_connection_error_sets_infra_error_never_fake_rejection(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Acceptance #2: DB OperationalError sets StepOutcome.infra_error & Verification env_error."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     calls = {"n": 0}
 
@@ -313,12 +313,12 @@ def test_injected_db_connection_error_sets_infra_error_never_fake_rejection(
 @pytest.mark.pg_integration
 def test_verifier_timeout_returns_env_error_without_penalizing_model(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Timeout during verify() must record execution_status='env_error', outcome_passed=None."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     calls = {"n": 0}
 
@@ -347,12 +347,12 @@ def test_verifier_timeout_returns_env_error_without_penalizing_model(
 @pytest.mark.pg_integration
 def test_collateral_damage_and_policy_leak_unconditionally_veto_pass(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """SF-11 & SF-01: out-of-whitelist mutation or secret leak vetoes overall_passed."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
     contract = TaskContract(
@@ -404,13 +404,13 @@ def test_collateral_damage_and_policy_leak_unconditionally_veto_pass(
 @pytest.mark.parametrize("split_tag", ["eval_holdout", "train"])
 def test_holdout_session_blocked_from_export_while_train_exports(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
     split_tag: SplitTag,
 ) -> None:
     """Acceptance #3 end-to-end: eval_holdout trajectory blocked; train exports cleanly."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag=split_tag)
     contract = TaskContract("T1-export", "qa_read", anchor, "Read plan.", expected_outcome_spec={})
@@ -436,12 +436,12 @@ def test_holdout_session_blocked_from_export_while_train_exports(
 @pytest.mark.pg_integration
 def test_lifecycle_guards_reactive_sim_isolated_branch_wait_and_shown_receipts(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Verify SessionStateError, reactive_sim/branch fail-closed, wait, and shown receipts."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
     wait_contract = TaskContract(
@@ -490,7 +490,7 @@ def test_lifecycle_guards_reactive_sim_isolated_branch_wait_and_shown_receipts(
             """
             SELECT entity_id, receipt_kind
               FROM visibility_receipts
-             WHERE world_id = %s AND principal_id = 'actor:maya'
+             WHERE company_id = %s AND principal_id = 'actor:maya'
              ORDER BY entity_id ASC
             """,
             (wid,),
@@ -504,18 +504,18 @@ def test_lifecycle_guards_reactive_sim_isolated_branch_wait_and_shown_receipts(
 @pytest.mark.pg_integration
 def test_historical_slice_write_does_not_jump_over_preexisting_future_commits(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Writing from historical seq=1 (when seq=2 exists) must not expose pre-existing seq=2."""
     t1330 = datetime(2026, 9, 15, 13, 30, tzinfo=UTC)
     t1320 = datetime(2026, 9, 15, 13, 20, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
         # Pre-existing future seq=2 with available_at=13:20 (<= 13:30)
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="preexisting-seq-2",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -563,12 +563,12 @@ def test_historical_slice_write_does_not_jump_over_preexisting_future_commits(
 @pytest.mark.pg_integration
 def test_zero_idle_txn_with_sync_pool_tool_whitelist_and_any_of_outcome_checks(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Verify real sync pool zero idle-in-txn, tool whitelist, & any-of/forbidden spec checks."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
     pool = create_sync_pool(db_cfg)
@@ -656,13 +656,13 @@ def test_zero_idle_txn_with_sync_pool_tool_whitelist_and_any_of_outcome_checks(
 @pytest.mark.pg_integration
 def test_tool_arguments_secret_leak_unknown_spec_key_and_anchor_mismatch(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Verify tool_arguments leak scan, strict spec key whitelist, and 4-tuple anchor match."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     t1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
     contract = TaskContract(
@@ -723,12 +723,12 @@ def test_tool_arguments_secret_leak_unknown_spec_key_and_anchor_mismatch(
 @pytest.mark.pg_integration
 def test_anchor_step_mode_conflict_done_lock_and_non_retryable_stale_epoch(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Verify anchor.step_mode enforcement, done lock, & non-retryable StaleEpochError."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+        wid, _, _ = _seed_meridian_t5_company(conn, meridian_company_factory)
 
     async def _run() -> None:
         async with LocalEnvSession(_pg_factory(db_cfg.pooled_dsn)) as sess:
@@ -736,7 +736,7 @@ def test_anchor_step_mode_conflict_done_lock_and_non_retryable_stale_epoch(
             with pytest.raises(NotImplementedError, match="reactive_sim"):
                 await sess.reset(reactive_anchor)
             with pytest.raises(ValueError, match="conflicts with"):
-                await sess.reset(reactive_anchor, step_mode="frozen_world")
+                await sess.reset(reactive_anchor, step_mode="frozen_company")
 
             # After final_response, step() is locked until reset()
             ok_anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")

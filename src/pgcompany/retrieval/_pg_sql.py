@@ -33,7 +33,7 @@ CHUNK_SELECT_COLS = """
 """
 
 BITEMPORAL_WHERE_SQL = """
-       c.world_id = %s
+       c.company_id = %s
        AND c.commit_seq <= %s
        AND c.available_at <= %s
        AND (
@@ -47,7 +47,7 @@ BITEMPORAL_WHERE_SQL = """
 PENDING_EMBED_MIN_SEQ_SQL = """
 SELECT MIN(commit_seq)
   FROM search_chunks
- WHERE world_id = %s
+ WHERE company_id = %s
    AND embedding IS NULL
 """
 
@@ -56,7 +56,7 @@ SELECT count(*)
   FROM (
       SELECT 1
         FROM search_chunks c
-       WHERE c.world_id = %s
+       WHERE c.company_id = %s
          AND c.commit_seq <= %s
          AND c.available_at <= %s
          AND (
@@ -97,7 +97,7 @@ def build_filter_sql(filters: SearchFilters) -> tuple[str, list[object]]:
 
 def build_live_bm25_query(
     *,
-    world_id: UUID,
+    company_id: UUID,
     parsed: ParsedSearchQuery,
     as_of: datetime,
     tokens: Sequence[int],
@@ -120,7 +120,7 @@ def build_live_bm25_query(
                paradedb.score(c.chunk_id) AS raw_bm25,
                {vec_expr} AS raw_vec
           FROM search_chunks c
-         WHERE c.world_id = %s
+         WHERE c.company_id = %s
            AND c.chunk_id @@@ {pdb_sql}
            AND c.superseded_seq IS NULL
            AND c.available_at <= %s
@@ -138,7 +138,7 @@ def build_live_bm25_query(
     params: list[object] = []
     if query_vec_lit is not None:
         params.append(query_vec_lit)
-    params.append(world_id)
+    params.append(company_id)
     params.extend(pdb_params)
     params.extend((as_of, list(tokens)))
     params.extend(filter_params)
@@ -148,7 +148,7 @@ def build_live_bm25_query(
 
 def build_live_vec_query(
     *,
-    world_id: UUID,
+    company_id: UUID,
     as_of: datetime,
     tokens: Sequence[int],
     query_vec_lit: str,
@@ -168,7 +168,7 @@ def build_live_vec_query(
         SELECT {cols},
                1.0 - (c.embedding <=> %s::halfvec) AS raw_vec
           FROM search_chunks c
-         WHERE c.world_id = %s
+         WHERE c.company_id = %s
            AND c.embedding IS NOT NULL
            AND c.superseded_seq IS NULL
            AND c.available_at <= %s
@@ -183,7 +183,7 @@ def build_live_vec_query(
     )
     params: list[object] = [
         query_vec_lit,
-        world_id,
+        company_id,
         as_of,
         list(tokens),
         *filter_params,
@@ -195,7 +195,7 @@ def build_live_vec_query(
 
 def build_historical_bm25_query(
     *,
-    world_id: UUID,
+    company_id: UUID,
     snapshot_seq: int,
     parsed: ParsedSearchQuery,
     as_of: datetime,
@@ -235,7 +235,7 @@ def build_historical_bm25_query(
     params: list[object] = []
     if query_vec_lit is not None:
         params.append(query_vec_lit)
-    params.extend((world_id, snapshot_seq, as_of, snapshot_seq, as_of, list(tokens)))
+    params.extend((company_id, snapshot_seq, as_of, snapshot_seq, as_of, list(tokens)))
     params.extend(pdb_params)
     params.extend(filter_params)
     params.append(limit)
@@ -244,7 +244,7 @@ def build_historical_bm25_query(
 
 def build_historical_vec_query(
     *,
-    world_id: UUID,
+    company_id: UUID,
     snapshot_seq: int,
     as_of: datetime,
     tokens: Sequence[int],
@@ -272,7 +272,7 @@ def build_historical_vec_query(
     )
     params: list[object] = [
         query_vec_lit,
-        world_id,
+        company_id,
         snapshot_seq,
         as_of,
         snapshot_seq,

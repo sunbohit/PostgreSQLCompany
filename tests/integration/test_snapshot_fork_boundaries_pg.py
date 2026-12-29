@@ -1,4 +1,4 @@
-"""PG 17 causal boundary regression tests for TC-17 fork_world & dual-branch software_eng."""
+"""PG 17 causal boundary regression tests for TC-17 fork_company & dual-branch software_eng."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from tests.integration.test_software_eng_pack_pg import _seed_software_eng_world
+from tests.integration.test_software_eng_pack_pg import _seed_software_eng_company
 
 from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.contracts.config import DatabaseConfig
@@ -21,7 +21,7 @@ from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.contracts.verification import TaskAnchor, TaskContract
 from pgcompany.domains import build_default_registry
 from pgcompany.kernel.tool_compile import execute_tool
-from pgcompany.store.snapshot_fork import fork_world
+from pgcompany.store.snapshot_fork import fork_company
 
 T0800 = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
 T0900 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
@@ -33,12 +33,12 @@ T1600 = datetime(2026, 10, 1, 16, 0, tzinfo=UTC)
 @pytest.mark.pg_integration
 def test_fork_after_oncall_cancel_does_not_resurrect_event_and_recomputes_content_sha256(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """P1 #1B & P2 #1: post-cancel fork keeps event 'done' & remapped shift has valid sha256."""
     reg = build_default_registry()
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        parent_wid = _seed_software_eng_world(conn)
+        parent_wid = _seed_software_eng_company(conn)
     child_after_cancel: uuid.UUID | None = None
     child_before_cancel: uuid.UUID | None = None
 
@@ -85,13 +85,13 @@ def test_fork_after_oncall_cancel_does_not_resurrect_event_and_recomputes_conten
             assert c1.status == "committed" and c1.commit_seq == 2
 
             # 1. Fork AFTER cancel (seq=2, sim_clock=08:00 < scheduled_time=16:00!)
-            res_after = fork_world(
+            res_after = fork_company(
                 conn,
-                parent_world_id=parent_wid,
+                parent_company_id=parent_wid,
                 fork_snapshot_seq=2,
                 record_pre_fork_snapshot=False,
             )
-            child_after_cancel = res_after.child_world_id
+            child_after_cancel = res_after.child_company_id
 
             with conn.transaction(), conn.cursor() as cur:
                 # Cancelled sim_event_queue entry MUST stay 'done' (never resurrected to 'pending')
@@ -99,7 +99,7 @@ def test_fork_after_oncall_cancel_does_not_resurrect_event_and_recomputes_conten
                     """
                     SELECT status, completed_commit_seq
                       FROM sim_event_queue
-                     WHERE world_id = %s AND dedup_token = 'oncall_shift_end:oncall:s1'
+                     WHERE company_id = %s AND dedup_token = 'oncall_shift_end:oncall:s1'
                     """,
                     (child_after_cancel,),
                 )
@@ -110,7 +110,7 @@ def test_fork_after_oncall_cancel_does_not_resurrect_event_and_recomputes_conten
                     """
                     SELECT bool_or(is_active), MIN(cancelled_commit_seq)
                       FROM resource_reservations
-                     WHERE world_id = %s
+                     WHERE company_id = %s
                     """,
                     (child_after_cancel,),
                 )
@@ -141,20 +141,20 @@ def test_fork_after_oncall_cancel_does_not_resurrect_event_and_recomputes_conten
 
             # 2. Fork BEFORE cancel (seq=1): remapped metadata_json.reservation_ids MUST have
             #    exact recomputed canonical content_sha256!
-            res_before = fork_world(
+            res_before = fork_company(
                 conn,
-                parent_world_id=parent_wid,
+                parent_company_id=parent_wid,
                 fork_snapshot_seq=1,
                 record_pre_fork_snapshot=False,
             )
-            child_before_cancel = res_before.child_world_id
+            child_before_cancel = res_before.child_company_id
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT entity_type, parent_entity_id, title, body_text,
                            metadata_json, binary_sha256, is_deleted, content_sha256
                       FROM entity_versions
-                     WHERE world_id = %s AND entity_id = 'oncall:s1' AND version = 1
+                     WHERE company_id = %s AND entity_id = 'oncall:s1' AND version = 1
                     """,
                     (child_before_cancel,),
                 )
@@ -177,28 +177,28 @@ def test_fork_after_oncall_cancel_does_not_resurrect_event_and_recomputes_conten
                     """
                     SELECT status, completed_commit_seq
                       FROM sim_event_queue
-                     WHERE world_id = %s AND dedup_token = 'oncall_shift_end:oncall:s1'
+                     WHERE company_id = %s AND dedup_token = 'oncall_shift_end:oncall:s1'
                     """,
                     (child_before_cancel,),
                 )
                 assert cur.fetchone() == ("pending", None)
     finally:
         if child_after_cancel is not None:
-            world_purger(child_after_cancel)
+            company_purger(child_after_cancel)
         if child_before_cancel is not None:
-            world_purger(child_before_cancel)
-        world_purger(parent_wid)
+            company_purger(child_before_cancel)
+        company_purger(parent_wid)
 
 
 @pytest.mark.pg_integration
 def test_fork_before_release_deploy_window_does_not_leak_future_reservation(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """P1 #1A: future seq=5 deploy reservation MUST NOT leak into a seq=4 counterfactual fork."""
     reg = build_default_registry()
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        parent_wid = _seed_software_eng_world(conn)
+        parent_wid = _seed_software_eng_company(conn)
     child_wid: uuid.UUID | None = None
 
     try:
@@ -304,18 +304,18 @@ def test_fork_before_release_deploy_window_does_not_leak_future_reservation(
             assert p_rel.status == "committed" and p_rel.commit_seq == 5
 
             # Fork parent at seq=4 (BEFORE release!)
-            fres = fork_world(
+            fres = fork_company(
                 conn,
-                parent_world_id=parent_wid,
+                parent_company_id=parent_wid,
                 fork_snapshot_seq=4,
                 record_pre_fork_snapshot=False,
             )
-            child_wid = fres.child_world_id
+            child_wid = fres.child_company_id
 
             # Child must have ZERO leaked env:production reservations!
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT count(*) FROM resource_reservations WHERE world_id = %s",
+                    "SELECT count(*) FROM resource_reservations WHERE company_id = %s",
                     (child_wid,),
                 )
                 assert cur.fetchone() == (0,)
@@ -345,14 +345,14 @@ def test_fork_before_release_deploy_window_does_not_leak_future_reservation(
             assert c_rel.status == "committed" and c_rel.commit_seq == 5
     finally:
         if child_wid is not None:
-            world_purger(child_wid)
-        world_purger(parent_wid)
+            company_purger(child_wid)
+        company_purger(parent_wid)
 
 
 @pytest.mark.pg_integration
 def test_dual_counterfactual_software_eng_branches_via_env_session(
     db_cfg: DatabaseConfig,
-    world_purger: Callable[[uuid.UUID], None],
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Two forked software_eng branches run LocalEnvSession + verify() with zero cross-pollution."""
     reg = build_default_registry()
@@ -363,7 +363,7 @@ def test_dual_counterfactual_software_eng_branches_via_env_session(
             yield c
 
     with _open() as conn:
-        parent_wid = _seed_software_eng_world(conn)
+        parent_wid = _seed_software_eng_company(conn)
         execute_tool(
             conn,
             ToolCallRequest(
@@ -413,12 +413,12 @@ def test_dual_counterfactual_software_eng_branches_via_env_session(
             ),
             registry=reg,
         )
-        child_a = fork_world(
-            conn, parent_world_id=parent_wid, fork_snapshot_seq=3, record_pre_fork_snapshot=False
-        ).child_world_id
-        child_b = fork_world(
-            conn, parent_world_id=parent_wid, fork_snapshot_seq=3, record_pre_fork_snapshot=False
-        ).child_world_id
+        child_a = fork_company(
+            conn, parent_company_id=parent_wid, fork_snapshot_seq=3, record_pre_fork_snapshot=False
+        ).child_company_id
+        child_b = fork_company(
+            conn, parent_company_id=parent_wid, fork_snapshot_seq=3, record_pre_fork_snapshot=False
+        ).child_company_id
 
     try:
 
@@ -476,11 +476,13 @@ def test_dual_counterfactual_software_eng_branches_via_env_session(
 
         asyncio.run(_run())
 
-        # Parent world stayed strictly untouched at seq=3 (pr:target still v2, approved not merged)
+        # Parent company stayed untouched at seq=3 (pr:target still v2, approved not merged)
         with _open() as conn, conn.cursor() as cur:
-            cur.execute("SELECT current_commit_seq FROM worlds WHERE world_id = %s", (parent_wid,))
+            cur.execute(
+                "SELECT current_commit_seq FROM companies WHERE company_id = %s", (parent_wid,)
+            )
             assert cur.fetchone() == (3,)
     finally:
-        world_purger(child_a)
-        world_purger(child_b)
-        world_purger(parent_wid)
+        company_purger(child_a)
+        company_purger(child_b)
+        company_purger(parent_wid)

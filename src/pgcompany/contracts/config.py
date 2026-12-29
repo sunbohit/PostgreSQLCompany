@@ -32,7 +32,7 @@ _FORBIDDEN_GITIGNORED_ROOTS: frozenset[str] = frozenset({"plans", "docs", "repor
 RETIRED_KEY_RENAMES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("database", "dsn"): ("database", "pooled_dsn"),
     ("storage", "binary_dir"): ("storage", "cas_root"),
-    ("world_defaults", "revocation_policy"): ("world_defaults", "memory_revocation_mode"),
+    ("company_defaults", "revocation_policy"): ("company_defaults", "memory_revocation_mode"),
 }
 
 
@@ -92,26 +92,28 @@ class StorageConfig(_StrictModel):
         return _reject_gitignored_doc_path(value, str(info.field_name))
 
 
-class WorldDefaultsConfig(_StrictModel):
+class CompanyDefaultsConfig(_StrictModel):
     domain_pack: str = Field(default="knowledge_collab", min_length=1)
     policy_version: str = Field(default="v1", min_length=1)
     memory_revocation_mode: Literal["strict_revoke", "human_like"] = "strict_revoke"
     barrier_timeout_policy: Literal["halt", "skip_with_disclosure"] = "halt"
-    max_actors_per_world: int = Field(default=500, ge=1, le=5_000)
+    max_actors_per_company: int = Field(default=500, ge=1, le=5_000)
 
 
 class BudgetConfig(_StrictModel):
     mode: Literal["stub_zero_cost", "live_llm"] = "stub_zero_cost"
-    max_usd_per_world: float | None = Field(default=0.0, ge=0.0)
-    max_tokens_per_world: int | None = Field(default=0, ge=0)
+    max_usd_per_company: float | None = Field(default=0.0, ge=0.0)
+    max_tokens_per_company: int | None = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_live_llm_caps(self) -> BudgetConfig:
         if self.mode == "live_llm":
-            if self.max_usd_per_world is None or self.max_usd_per_world <= 0:
-                raise ValueError("live_llm mode requires an explicit positive max_usd_per_world")
-            if self.max_tokens_per_world is None or self.max_tokens_per_world <= 0:
-                raise ValueError("live_llm mode requires an explicit positive max_tokens_per_world")
+            if self.max_usd_per_company is None or self.max_usd_per_company <= 0:
+                raise ValueError("live_llm mode requires an explicit positive max_usd_per_company")
+            if self.max_tokens_per_company is None or self.max_tokens_per_company <= 0:
+                raise ValueError(
+                    "live_llm mode requires an explicit positive max_tokens_per_company"
+                )
         return self
 
 
@@ -123,7 +125,7 @@ class AppConfig(_StrictModel):
     )
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
-    world_defaults: WorldDefaultsConfig = Field(default_factory=WorldDefaultsConfig)
+    company_defaults: CompanyDefaultsConfig = Field(default_factory=CompanyDefaultsConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
 
 

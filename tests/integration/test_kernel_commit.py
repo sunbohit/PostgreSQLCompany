@@ -1,4 +1,4 @@
-"""Live PostgreSQL 17 integration tests for TC-06 five-in-one ACID World Kernel commits."""
+"""Live PostgreSQL 17 integration tests for TC-06 five-in-one ACID Company Kernel commits."""
 
 from __future__ import annotations
 
@@ -11,13 +11,14 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 from psycopg import sql
-from tests.integration.conftest import purge_test_world
+from tests.integration.conftest import purge_test_company
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.config import DatabaseConfig
 from pgcompany.contracts.kernel import (
     CommandConflictError,
     CommandReceipt,
+    CompanyNotWritableError,
     EdgeWrite,
     EntityWrite,
     EventSpec,
@@ -29,24 +30,23 @@ from pgcompany.contracts.kernel import (
     StaleEpochError,
     UnsupportedBranchError,
     VersionConflictError,
-    WorldNotWritableError,
 )
 from pgcompany.kernel.commit import commit_command
 
-_CREATED_WORLDS: list[uuid.UUID] = []
+_CREATED_COMPANIES: list[uuid.UUID] = []
 
 
 @pytest.fixture(autouse=True)
-def _purge_kernel_commit_worlds() -> Iterator[None]:
-    """Guarantee every world created in test_kernel_commit.py is purged on teardown."""
-    _CREATED_WORLDS.clear()
+def _purge_kernel_commit_companies() -> Iterator[None]:
+    """Guarantee every company created in test_kernel_commit.py is purged on teardown."""
+    _CREATED_COMPANIES.clear()
     try:
         yield
     finally:
         cfg = _db_config()
-        for wid in list(_CREATED_WORLDS):
-            purge_test_world(cfg, wid)
-        _CREATED_WORLDS.clear()
+        for wid in list(_CREATED_COMPANIES):
+            purge_test_company(cfg, wid)
+        _CREATED_COMPANIES.clear()
 
 
 def _db_config() -> DatabaseConfig:
@@ -57,29 +57,29 @@ def _db_config() -> DatabaseConfig:
     )
 
 
-def _create_world(
+def _create_company(
     conn: psycopg.Connection[tuple[object, ...]],
     *,
     epoch: int = 1,
     lifecycle_state: str = "running",
 ) -> uuid.UUID:
-    world_id = uuid.uuid4()
+    company_id = uuid.uuid4()
     now = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO worlds (
-                world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+            INSERT INTO companies (
+                company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                 current_epoch, sim_clock, horizon_end, schema_version, policy_version, config_json
             ) VALUES (
                 %s, 'Northstar Advisory', 'knowledge_collab', '0.1.0', %s,
                 %s, %s, %s, 'v1', 'v1', '{}'::jsonb
             )
             """,
-            (world_id, lifecycle_state, epoch, now, now + timedelta(days=7)),
+            (company_id, lifecycle_state, epoch, now, now + timedelta(days=7)),
         )
-    _CREATED_WORLDS.append(world_id)
-    return world_id
+    _CREATED_COMPANIES.append(company_id)
+    return company_id
 
 
 @pytest.mark.pg_integration
@@ -89,9 +89,9 @@ def test_five_in_one_commit_idempotent_retry_and_tampered_conflict() -> None:
     res_id = uuid.uuid4()
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        world_id = _create_world(conn)
+        company_id = _create_company(conn)
         cmd = KernelCommand(
-            world_id=world_id,
+            company_id=company_id,
             command_id="cmd-meridian-001",
             worker_epoch=1,
             actor_id="actor:maya",
@@ -171,9 +171,11 @@ def test_five_in_one_commit_idempotent_retry_and_tampered_conflict() -> None:
 
         # Verify failover-safe idempotency: bump epoch to 2 and retry with worker_epoch=2
         with conn.transaction(), conn.cursor() as cur:
-            cur.execute("UPDATE worlds SET current_epoch = 2 WHERE world_id = %s", (world_id,))
+            cur.execute(
+                "UPDATE companies SET current_epoch = 2 WHERE company_id = %s", (company_id,)
+            )
         cmd_after_failover = KernelCommand(
-            world_id=cmd.world_id,
+            company_id=cmd.company_id,
             command_id=cmd.command_id,
             worker_epoch=2,
             actor_id=cmd.actor_id,
@@ -197,7 +199,7 @@ def test_five_in_one_commit_idempotent_retry_and_tampered_conflict() -> None:
 
         # 3. Same command_id with tampered content raises CommandConflictError
         tampered = KernelCommand(
-            world_id=world_id,
+            company_id=company_id,
             command_id="cmd-meridian-001",
             worker_epoch=2,
             actor_id="actor:maya",
@@ -224,21 +226,23 @@ def test_five_in_one_commit_idempotent_retry_and_tampered_conflict() -> None:
 
         # Verify exact row counts (zero duplicate rows, zero sequence gaps)
         with conn.cursor() as cur:
-            cur.execute("SELECT current_commit_seq FROM worlds WHERE world_id = %s", (world_id,))
+            cur.execute(
+                "SELECT current_commit_seq FROM companies WHERE company_id = %s", (company_id,)
+            )
             assert cur.fetchone() == (1,)
-            cur.execute("SELECT COUNT(*) FROM entity_versions WHERE world_id = %s", (world_id,))
+            cur.execute("SELECT COUNT(*) FROM entity_versions WHERE company_id = %s", (company_id,))
             assert cur.fetchone() == (1,)
-            cur.execute("SELECT COUNT(*) FROM search_chunks WHERE world_id = %s", (world_id,))
+            cur.execute("SELECT COUNT(*) FROM search_chunks WHERE company_id = %s", (company_id,))
             assert cur.fetchone() == (1,)
-            cur.execute("SELECT COUNT(*) FROM events WHERE world_id = %s", (world_id,))
+            cur.execute("SELECT COUNT(*) FROM events WHERE company_id = %s", (company_id,))
             assert cur.fetchone() == (2,)
-            cur.execute("SELECT COUNT(*) FROM outbox WHERE world_id = %s", (world_id,))
+            cur.execute("SELECT COUNT(*) FROM outbox WHERE company_id = %s", (company_id,))
             # 1 auto search_embed + 1 caller notify_actor = 2
             assert cur.fetchone() == (2,)
-            cur.execute("SELECT COUNT(*) FROM action_ledger WHERE world_id = %s", (world_id,))
+            cur.execute("SELECT COUNT(*) FROM action_ledger WHERE company_id = %s", (company_id,))
             assert cur.fetchone() == (1,)
             cur.execute(
-                "SELECT bm25_seq FROM world_index_watermarks WHERE world_id = %s", (world_id,)
+                "SELECT bm25_seq FROM company_index_watermarks WHERE company_id = %s", (company_id,)
             )
             assert cur.fetchone() == (1,)
         conn.rollback()
@@ -251,11 +255,11 @@ def test_concurrent_optimistic_lock_race_allows_exactly_one_winner() -> None:
     t2 = datetime(2026, 9, 15, 14, 15, tzinfo=UTC)
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as setup_conn:
-        world_id = _create_world(setup_conn)
+        company_id = _create_company(setup_conn)
         commit_command(
             setup_conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-seed-v1",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -290,7 +294,7 @@ def test_concurrent_optimistic_lock_race_allows_exactly_one_winner() -> None:
                 rec = commit_command(
                     c,
                     KernelCommand(
-                        world_id=world_id,
+                        company_id=company_id,
                         command_id=cmd_id,
                         worker_epoch=1,
                         actor_id=actor,
@@ -346,18 +350,18 @@ def test_concurrent_optimistic_lock_race_allows_exactly_one_winner() -> None:
     ):
         cur.execute(
             "SELECT version, superseded_seq FROM entity_versions "
-            "WHERE world_id = %s AND entity_id = 'doc:meridian_plan' ORDER BY version",
-            (world_id,),
+            "WHERE company_id = %s AND entity_id = 'doc:meridian_plan' ORDER BY version",
+            (company_id,),
         )
         assert cur.fetchall() == [(1, 2), (2, None)]
         cur.execute(
             "SELECT version, superseded_seq FROM search_chunks "
-            "WHERE world_id = %s AND entity_id = 'doc:meridian_plan' ORDER BY version",
-            (world_id,),
+            "WHERE company_id = %s AND entity_id = 'doc:meridian_plan' ORDER BY version",
+            (company_id,),
         )
         assert cur.fetchall() == [(1, 2), (2, None)]
         # Seed had 1 auto outbox; winning race commit had 1 auto + 1 notify = 3 total; loser wrote 0
-        cur.execute("SELECT COUNT(*) FROM outbox WHERE world_id = %s", (world_id,))
+        cur.execute("SELECT COUNT(*) FROM outbox WHERE company_id = %s", (company_id,))
         assert cur.fetchone() == (3,)
 
 
@@ -368,13 +372,13 @@ def test_multi_entity_atomic_lock_and_logical_delete_search_chunk_consistency() 
     t2 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        world_id = _create_world(conn)
+        company_id = _create_company(conn)
 
         # Create two entities atomically (e.g., PO + Inventory lot)
         r1 = commit_command(
             conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-multi-create",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -398,7 +402,7 @@ def test_multi_entity_atomic_lock_and_logical_delete_search_chunk_consistency() 
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=world_id,
+                    company_id=company_id,
                     command_id="cmd-multi-stale",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -420,8 +424,8 @@ def test_multi_entity_atomic_lock_and_logical_delete_search_chunk_consistency() 
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT MAX(version) FROM entity_versions "
-                "WHERE world_id = %s AND entity_id = 'po:42'",
-                (world_id,),
+                "WHERE company_id = %s AND entity_id = 'po:42'",
+                (company_id,),
             )
             assert cur.fetchone() == (1,)
 
@@ -429,7 +433,7 @@ def test_multi_entity_atomic_lock_and_logical_delete_search_chunk_consistency() 
         r_del = commit_command(
             conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-delete-po42",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -457,34 +461,34 @@ def test_multi_entity_atomic_lock_and_logical_delete_search_chunk_consistency() 
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT COUNT(*) FROM search_chunks "
-                "WHERE world_id = %s AND entity_id = 'po:42' AND superseded_seq IS NULL",
-                (world_id,),
+                "WHERE company_id = %s AND entity_id = 'po:42' AND superseded_seq IS NULL",
+                (company_id,),
             )
             assert cur.fetchone() == (0,)
             cur.execute(
                 "SELECT version, superseded_seq FROM search_chunks "
-                "WHERE world_id = %s AND entity_id = 'po:42'",
-                (world_id,),
+                "WHERE company_id = %s AND entity_id = 'po:42'",
+                (company_id,),
             )
             assert cur.fetchall() == [(1, 2)]
             # Deleted entity must not emit a search_embed outbox message for v2
             cur.execute(
                 "SELECT COUNT(*) FROM outbox "
-                "WHERE world_id = %s AND commit_seq = 2 AND topic = 'search_embed'",
-                (world_id,),
+                "WHERE company_id = %s AND commit_seq = 2 AND topic = 'search_embed'",
+                (company_id,),
             )
             assert cur.fetchone() == (0,)
 
 
 @pytest.mark.pg_integration
-def test_stale_epoch_finished_world_and_crash_before_commit_rollback() -> None:
+def test_stale_epoch_finished_company_and_crash_before_commit_rollback() -> None:
     cfg = _db_config()
     t1 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        world_id = _create_world(conn, epoch=2)
+        company_id = _create_company(conn, epoch=2)
         base_cmd = KernelCommand(
-            world_id=world_id,
+            company_id=company_id,
             command_id="cmd-stale-zombie",
             worker_epoch=1,
             actor_id="actor:maya",
@@ -509,12 +513,12 @@ def test_stale_epoch_finished_world_and_crash_before_commit_rollback() -> None:
             commit_command(
                 conn,
                 base_cmd,
-                branch=BranchScope(world_id, 0, branch_id="rollout-1"),
+                branch=BranchScope(company_id, 0, branch_id="rollout-1"),
             )
 
         # 3. Crash right before COMMIT leaves zero rows in all tables
         crash_cmd = KernelCommand(
-            world_id=world_id,
+            company_id=company_id,
             command_id="cmd-crash-before-commit",
             worker_epoch=2,
             actor_id="actor:maya",
@@ -538,7 +542,9 @@ def test_stale_epoch_finished_world_and_crash_before_commit_rollback() -> None:
             commit_command(conn, crash_cmd, _before_commit_hook=_inject_crash)
 
         with conn.cursor() as cur:
-            cur.execute("SELECT current_commit_seq FROM worlds WHERE world_id = %s", (world_id,))
+            cur.execute(
+                "SELECT current_commit_seq FROM companies WHERE company_id = %s", (company_id,)
+            )
             assert cur.fetchone() == (0,)
             for tbl in (
                 "entity_versions",
@@ -549,20 +555,20 @@ def test_stale_epoch_finished_world_and_crash_before_commit_rollback() -> None:
                 "command_receipts",
             ):
                 cur.execute(
-                    sql.SQL("SELECT COUNT(*) FROM {} WHERE world_id = %s").format(
+                    sql.SQL("SELECT COUNT(*) FROM {} WHERE company_id = %s").format(
                         sql.Identifier(tbl)
                     ),
-                    (world_id,),
+                    (company_id,),
                 )
                 assert cur.fetchone() == (0,), f"Expected 0 leaked rows in {tbl} after rollback"
 
-        # 4. Finished world rejects writes
-        finished_wid = _create_world(conn, epoch=1, lifecycle_state="finished")
-        with pytest.raises(WorldNotWritableError):
+        # 4. Finished company rejects writes
+        finished_wid = _create_company(conn, epoch=1, lifecycle_state="finished")
+        with pytest.raises(CompanyNotWritableError):
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=finished_wid,
+                    company_id=finished_wid,
                     command_id="cmd-write-finished",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -588,13 +594,13 @@ def test_half_open_reservations_overlap_rejection_and_cancel_release() -> None:
     r4_id = uuid.uuid4()
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        world_id = _create_world(conn)
+        company_id = _create_company(conn)
 
         # Book [14:00, 14:30) and adjacent [14:30, 15:00) -> both succeed
         commit_command(
             conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-res-1",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -616,7 +622,7 @@ def test_half_open_reservations_overlap_rejection_and_cancel_release() -> None:
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=world_id,
+                    company_id=company_id,
                     command_id="cmd-res-overlap",
                     worker_epoch=1,
                     actor_id="actor:kenji",
@@ -643,7 +649,7 @@ def test_half_open_reservations_overlap_rejection_and_cancel_release() -> None:
         commit_command(
             conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-res-cancel-rebook",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -668,8 +674,8 @@ def test_half_open_reservations_overlap_rejection_and_cancel_release() -> None:
             assert cur.fetchone() == (False,)
             cur.execute(
                 "SELECT COUNT(*) FROM resource_reservations "
-                "WHERE world_id = %s AND is_active = TRUE",
-                (world_id,),
+                "WHERE company_id = %s AND is_active = TRUE",
+                (company_id,),
             )
             assert cur.fetchone() == (2,)
 
@@ -681,13 +687,13 @@ def test_obligation_first_witness_preserved_and_edge_supersede_by_src_kind() -> 
     t2 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        world_id = _create_world(conn)
+        company_id = _create_company(conn)
 
         # seq=1: close obligation with witness=1 and assign reports_to -> actor:daniel
         commit_command(
             conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-ob-close-1",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -717,7 +723,7 @@ def test_obligation_first_witness_preserved_and_edge_supersede_by_src_kind() -> 
         commit_command(
             conn,
             KernelCommand(
-                world_id=world_id,
+                company_id=company_id,
                 command_id="cmd-ob-retouch-2",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -753,15 +759,15 @@ def test_obligation_first_witness_preserved_and_edge_supersede_by_src_kind() -> 
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT witness_commit_seq FROM obligations "
-                "WHERE world_id = %s AND obligation_id = 'ob:meridian-plan'",
-                (world_id,),
+                "WHERE company_id = %s AND obligation_id = 'ob:meridian-plan'",
+                (company_id,),
             )
             assert cur.fetchone() == (1,)
 
             cur.execute(
                 "SELECT dst_entity_id, superseded_seq FROM entity_edges "
-                "WHERE world_id = %s AND src_entity_id = 'actor:maya' "
+                "WHERE company_id = %s AND src_entity_id = 'actor:maya' "
                 "AND edge_kind = 'reports_to' ORDER BY commit_seq",
-                (world_id,),
+                (company_id,),
             )
             assert cur.fetchall() == [("actor:daniel", 2), ("actor:helena", None)]

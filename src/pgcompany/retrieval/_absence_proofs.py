@@ -123,7 +123,7 @@ def certify_bundle_absence(
     exhaustive = watermarks_caught_up and (not reasons)
 
     receipt = ScopeCompletenessReceipt(
-        world_id=bundle.world_id,
+        company_id=bundle.company_id,
         principal_id=bundle.principal_id,
         snapshot_seq=bundle.snapshot_seq,
         as_of=bundle.as_of,
@@ -179,7 +179,7 @@ def receipt_from_keyword_search(
         and search_result.embed_seq >= search_result.snapshot_seq
     )
     receipt = ScopeCompletenessReceipt(
-        world_id=search_result.world_id,
+        company_id=search_result.company_id,
         principal_id=search_result.principal_id,
         snapshot_seq=search_result.snapshot_seq,
         as_of=search_result.as_of,

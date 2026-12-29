@@ -96,17 +96,17 @@ class DefaultSessionVerifier:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 db_written_entities = tool_queries.fetch_committed_entities_for_commands(
                     cur,
-                    world_id=contract.anchor.world_id,
+                    company_id=contract.anchor.company_id,
                     command_ids=list(state.committed_command_ids),
                 )
                 live_entities = tool_queries.fetch_live_entities_for_verification(
                     cur,
-                    world_id=contract.anchor.world_id,
+                    company_id=contract.anchor.company_id,
                     entity_ids=target_entity_ids,
                 )
                 obligations = tool_queries.fetch_obligations_for_verification(
                     cur,
-                    world_id=contract.anchor.world_id,
+                    company_id=contract.anchor.company_id,
                     obligation_ids=sorted(exp_ob_states),
                 )
 

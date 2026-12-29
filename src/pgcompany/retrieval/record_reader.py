@@ -180,7 +180,7 @@ def resolve_read_span(
 def _fetch_version_content_sha256(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_id: str,
     version: int,
 ) -> str:
@@ -188,15 +188,15 @@ def _fetch_version_content_sha256(
         """
         SELECT content_sha256
           FROM entity_versions
-         WHERE world_id = %s AND entity_id = %s AND version = %s
+         WHERE company_id = %s AND entity_id = %s AND version = %s
         """,
-        (world_id, entity_id, version),
+        (company_id, entity_id, version),
     )
     row = cur.fetchone()
     if row is None or not row[0]:
         raise RuntimeError(
             f"Authorized entity_versions row missing content_sha256: "
-            f"({world_id}, {entity_id!r}, v{version})"
+            f"({company_id}, {entity_id!r}, v{version})"
         )
     return str(row[0]).strip()
 
@@ -204,7 +204,7 @@ def _fetch_version_content_sha256(
 def _build_record_page(
     rec: ObservedRecord,
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -219,7 +219,7 @@ def _build_record_page(
     outline = extract_document_outline(rec.body_text, fallback_window_chars=page_chars)
     has_more = span.char_end < total
     return RecordPage(
-        world_id=world_id,
+        company_id=company_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
@@ -251,7 +251,7 @@ def _build_record_page(
 def read_record_page(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     entity_id: str,
     snapshot_seq: int,
@@ -273,7 +273,7 @@ def read_record_page(
     def _run(c: psycopg.Connection[Any]) -> RecordPage:
         rec = read_entity_as(
             c,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             entity_id=entity_id,
             snapshot_seq=snapshot_seq,
@@ -284,7 +284,7 @@ def read_record_page(
         with c.cursor() as cur:
             sha = _fetch_version_content_sha256(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 entity_id=rec.entity_id,
                 version=rec.version,
             )
@@ -298,7 +298,7 @@ def read_record_page(
         )
         return _build_record_page(
             rec,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
@@ -320,7 +320,7 @@ def read_record_page(
 def read_record_spans(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     entity_id: str,
     snapshot_seq: int,
@@ -343,7 +343,7 @@ def read_record_spans(
     def _run(c: psycopg.Connection[Any]) -> tuple[tuple[RecordPage, ...], ReadCoverage]:
         rec = read_entity_as(
             c,
-            world_id=world_id,
+            company_id=company_id,
             principal_id=principal_id,
             entity_id=entity_id,
             snapshot_seq=snapshot_seq,
@@ -354,7 +354,7 @@ def read_record_spans(
         with c.cursor() as cur:
             sha = _fetch_version_content_sha256(
                 cur,
-                world_id=world_id,
+                company_id=company_id,
                 entity_id=rec.entity_id,
                 version=rec.version,
             )
@@ -372,7 +372,7 @@ def read_record_spans(
             pages.append(
                 _build_record_page(
                     rec,
-                    world_id=world_id,
+                    company_id=company_id,
                     principal_id=principal_id,
                     snapshot_seq=snapshot_seq,
                     as_of=as_of,

@@ -101,7 +101,7 @@ def _schema_declared_properties(parameters_schema: dict[str, Any]) -> set[str]:
 class ActorIdentity:
     """Kernel-trusted actor row fetched from ``actors`` inside the pre-check transaction."""
 
-    world_id: UUID
+    company_id: UUID
     actor_id: str
     actor_kind: ActorKind
     display_name: str
@@ -119,7 +119,7 @@ class ActorIdentity:
 
 @dataclass(frozen=True)
 class GroupInfo:
-    world_id: UUID
+    company_id: UUID
     group_id: str
     group_kind: GroupKind
     display_name: str
@@ -280,7 +280,7 @@ class ToolShellProfile:
 class ToolCallRequest:
     """Trusted runtime invocation envelope passed to ``execute_tool``."""
 
-    world_id: UUID
+    company_id: UUID
     command_id: str
     worker_epoch: int
     actor_id: str
@@ -361,7 +361,7 @@ class CompiledToolAction:
 class ToolExecutionReceipt:
     """Structured machine-readable receipt returned by ``execute_tool``."""
 
-    world_id: UUID
+    company_id: UUID
     command_id: str
     canonical_tool_name: str
     exposed_tool_name: str
@@ -380,7 +380,7 @@ class ToolCompileContext(Protocol):
     """
 
     @property
-    def world_id(self) -> UUID: ...
+    def company_id(self) -> UUID: ...
 
     @property
     def command_id(self) -> str: ...

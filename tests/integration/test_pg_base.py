@@ -101,7 +101,7 @@ def test_app_role_cannot_create_tables_in_public_schema() -> None:
     with psycopg.connect(_pooled_dsn(), connect_timeout=5, autocommit=False) as conn:
         for forbidden_sql in (
             "CREATE TABLE public._unauthorized_app_ddl (id INT)",
-            "DROP TABLE public.worlds",
+            "DROP TABLE public.companies",
             "SET LOCAL session_replication_role = 'replica'",
         ):
             with (

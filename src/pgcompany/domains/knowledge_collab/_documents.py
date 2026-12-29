@@ -184,7 +184,7 @@ def compile_publish_document(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         )
 
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -279,7 +279,7 @@ def compile_update_document_acl(
         binary_sha256=head.binary_sha256,
     )
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,

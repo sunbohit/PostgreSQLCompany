@@ -15,7 +15,7 @@ import psycopg
 PATH_CASE_CONFLICT_SQL = """
 SELECT 1
   FROM entity_versions
- WHERE world_id = %s
+ WHERE company_id = %s
    AND superseded_seq IS NULL
    AND is_deleted = FALSE
    AND (metadata_json ? 'path')
@@ -26,19 +26,19 @@ SELECT 1
 """
 
 
-def fetch_world_tool_meta(
+def fetch_company_tool_meta(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
 ) -> tuple[str, str, int, int] | None:
     """Return ``(domain_pack, lifecycle_state, current_epoch, current_commit_seq)``."""
     cur.execute(
         """
         SELECT domain_pack, lifecycle_state, current_epoch, current_commit_seq
-          FROM worlds
-         WHERE world_id = %s
+          FROM companies
+         WHERE company_id = %s
         """,
-        (world_id,),
+        (company_id,),
     )
     row = cur.fetchone()
     if row is None:
@@ -49,17 +49,17 @@ def fetch_world_tool_meta(
 def fetch_actor_identity_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     actor_id: str,
 ) -> tuple[Any, ...] | None:
     cur.execute(
         """
         SELECT actor_id, actor_kind, display_name, role_title, timezone, profile_json, is_active
           FROM actors
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND actor_id = %s
         """,
-        (world_id, actor_id),
+        (company_id, actor_id),
     )
     return cur.fetchone()
 
@@ -67,17 +67,17 @@ def fetch_actor_identity_row(
 def fetch_group_info_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     group_id: str,
 ) -> tuple[Any, ...] | None:
     cur.execute(
         """
         SELECT group_id, group_kind, display_name, acl_token_id, rules_json
           FROM org_groups
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND group_id = %s
         """,
-        (world_id, group_id),
+        (company_id, group_id),
     )
     return cur.fetchone()
 
@@ -85,7 +85,7 @@ def fetch_group_info_row(
 def resolve_recipient_rows(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     ref: str,
 ) -> list[tuple[str, str, str, str | None]]:
     """Return matching ``(target_id, target_kind, display_name, actor_kind)`` candidates."""
@@ -97,9 +97,9 @@ def resolve_recipient_rows(
         """
         SELECT actor_id, display_name, actor_kind
           FROM actors
-         WHERE world_id = %s AND actor_id = %s AND is_active = TRUE
+         WHERE company_id = %s AND actor_id = %s AND is_active = TRUE
         """,
-        (world_id, cleaned),
+        (company_id, cleaned),
     )
     actor_row = cur.fetchone()
     if actor_row is not None:
@@ -109,9 +109,9 @@ def resolve_recipient_rows(
         """
         SELECT group_id, group_kind, display_name
           FROM org_groups
-         WHERE world_id = %s AND group_id = %s
+         WHERE company_id = %s AND group_id = %s
         """,
-        (world_id, cleaned),
+        (company_id, cleaned),
     )
     group_row = cur.fetchone()
     if group_row is not None:
@@ -122,12 +122,12 @@ def resolve_recipient_rows(
         """
         SELECT actor_id, display_name, actor_kind
           FROM actors
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND is_active = TRUE
            AND lower(display_name) = lower(%s)
          ORDER BY actor_id ASC
         """,
-        (world_id, cleaned),
+        (company_id, cleaned),
     )
     for r in cur.fetchall():
         matches.append((str(r[0]), "actor", str(r[1]), str(r[2])))
@@ -136,11 +136,11 @@ def resolve_recipient_rows(
         """
         SELECT group_id, group_kind, display_name
           FROM org_groups
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND lower(display_name) = lower(%s)
          ORDER BY group_id ASC
         """,
-        (world_id, cleaned),
+        (company_id, cleaned),
     )
     for r in cur.fetchall():
         matches.append((str(r[0]), str(r[1]), str(r[2]), None))
@@ -150,7 +150,7 @@ def resolve_recipient_rows(
 def fetch_entity_version_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_id: str,
     version: int,
 ) -> tuple[Any, ...] | None:
@@ -160,12 +160,12 @@ def fetch_entity_version_row(
         SELECT entity_id, version, entity_type, parent_entity_id, title, body_text,
                metadata_json, acl_tokens, content_sha256, available_at, binary_sha256, actor_id
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND entity_id = %s
            AND version = %s
            AND is_deleted = FALSE
         """,
-        (world_id, entity_id, version),
+        (company_id, entity_id, version),
     )
     return cur.fetchone()
 
@@ -173,12 +173,12 @@ def fetch_entity_version_row(
 def entity_exists_any_version(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_id: str,
 ) -> bool:
     cur.execute(
-        "SELECT 1 FROM entity_versions WHERE world_id = %s AND entity_id = %s LIMIT 1",
-        (world_id, entity_id),
+        "SELECT 1 FROM entity_versions WHERE company_id = %s AND entity_id = %s LIMIT 1",
+        (company_id, entity_id),
     )
     return cur.fetchone() is not None
 
@@ -186,7 +186,7 @@ def entity_exists_any_version(
 def has_case_insensitive_path_conflict(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     normalized_path: str,
     exclude_entity_id: str | None = None,
     parent_entity_id: str | None = None,
@@ -194,7 +194,7 @@ def has_case_insensitive_path_conflict(
     cur.execute(
         PATH_CASE_CONFLICT_SQL,
         (
-            world_id,
+            company_id,
             parent_entity_id,
             normalized_path,
             exclude_entity_id,
@@ -207,12 +207,12 @@ def has_case_insensitive_path_conflict(
 def fetch_acl_token_by_key(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     token_key: str,
 ) -> int | None:
     cur.execute(
-        "SELECT token_id FROM acl_token_dict WHERE world_id = %s AND token_key = %s",
-        (world_id, token_key),
+        "SELECT token_id FROM acl_token_dict WHERE company_id = %s AND token_key = %s",
+        (company_id, token_key),
     )
     row = cur.fetchone()
     return int(row[0]) if row is not None else None
@@ -221,7 +221,7 @@ def fetch_acl_token_by_key(
 def is_actor_in_group_bitemporal(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     actor_id: str,
     group_id: str,
     snapshot_seq: int,
@@ -233,7 +233,7 @@ def is_actor_in_group_bitemporal(
         WITH RECURSIVE member_groups(gid, path) AS (
             SELECT gm.group_id, ARRAY[gm.group_id]::text[]
               FROM group_memberships gm
-             WHERE gm.world_id = %s
+             WHERE gm.company_id = %s
                AND gm.member_id = %s
                AND gm.member_kind = 'actor'
                AND gm.is_active = TRUE
@@ -248,7 +248,7 @@ def is_actor_in_group_bitemporal(
             SELECT p.group_id, mg.path || p.group_id
               FROM member_groups mg
               JOIN group_memberships p
-                ON p.world_id = %s
+                ON p.company_id = %s
                AND p.member_id = mg.gid
                AND p.member_kind = 'group'
                AND p.is_active = TRUE
@@ -264,13 +264,13 @@ def is_actor_in_group_bitemporal(
         SELECT 1 FROM member_groups WHERE gid = %s LIMIT 1
         """,
         (
-            world_id,
+            company_id,
             actor_id,
             snapshot_seq,
             as_of,
             snapshot_seq,
             as_of,
-            world_id,
+            company_id,
             snapshot_seq,
             as_of,
             snapshot_seq,
@@ -284,7 +284,7 @@ def is_actor_in_group_bitemporal(
 def fetch_obligation_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     obligation_id: str,
 ) -> tuple[Any, ...] | None:
     cur.execute(
@@ -293,10 +293,10 @@ def fetch_obligation_row(
                obligation_kind, state, due_at, required_artifact,
                witness_commit_seq, cadence_json
           FROM obligations
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND obligation_id = %s
         """,
-        (world_id, obligation_id),
+        (company_id, obligation_id),
     )
     return cur.fetchone()
 
@@ -304,18 +304,18 @@ def fetch_obligation_row(
 def fetch_command_receipt_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     command_id: str,
 ) -> tuple[Any, ...] | None:
-    """Fetch existing idempotency receipt for ``(world_id, command_id)`` (read-only)."""
+    """Fetch existing idempotency receipt for ``(company_id, command_id)`` (read-only)."""
     cur.execute(
         """
         SELECT status, commit_seq, error_code, result_json
           FROM command_receipts
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND command_id = %s
         """,
-        (world_id, command_id),
+        (company_id, command_id),
     )
     return cur.fetchone()
 
@@ -323,7 +323,7 @@ def fetch_command_receipt_row(
 def fetch_committed_entities_for_commands(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     command_ids: list[str],
 ) -> tuple[str, ...]:
     """Return sorted distinct entity IDs written to ``entity_versions`` or ``events``."""
@@ -334,10 +334,10 @@ def fetch_committed_entities_for_commands(
         """
         SELECT DISTINCT entity_id
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND command_id = ANY(%s)
         """,
-        (world_id, command_ids),
+        (company_id, command_ids),
     )
     for r in cur.fetchall():
         found.add(str(r[0]))
@@ -346,11 +346,11 @@ def fetch_committed_entities_for_commands(
         """
         SELECT DISTINCT unnest(entity_refs)
           FROM events
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND command_id = ANY(%s)
            AND event_type = 'group_membership_changed'
         """,
-        (world_id, command_ids),
+        (company_id, command_ids),
     )
     for r in cur.fetchall():
         found.add(str(r[0]))
@@ -360,7 +360,7 @@ def fetch_committed_entities_for_commands(
 def fetch_live_entities_for_verification(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_ids: list[str],
 ) -> dict[str, tuple[int, str, str, dict[str, Any]]]:
     """Fetch live non-deleted ``(version, title, body_text, metadata)`` strictly for verify()."""
@@ -370,12 +370,12 @@ def fetch_live_entities_for_verification(
         """
         SELECT entity_id, version, title, body_text, metadata_json
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND entity_id = ANY(%s)
            AND superseded_seq IS NULL
            AND is_deleted = FALSE
         """,
-        (world_id, entity_ids),
+        (company_id, entity_ids),
     )
     out: dict[str, tuple[int, str, str, dict[str, Any]]] = {}
     for r in cur.fetchall():
@@ -391,7 +391,7 @@ def fetch_live_entities_for_verification(
 def fetch_obligations_for_verification(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     obligation_ids: list[str],
 ) -> dict[str, tuple[str, int | None]]:
     """Fetch ``(state, witness_commit_seq)`` for target obligations strictly for verify()."""
@@ -401,9 +401,9 @@ def fetch_obligations_for_verification(
         """
         SELECT obligation_id, state, witness_commit_seq
           FROM obligations
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND obligation_id = ANY(%s)
         """,
-        (world_id, obligation_ids),
+        (company_id, obligation_ids),
     )
     return {str(r[0]): (str(r[1]), int(r[2]) if r[2] is not None else None) for r in cur.fetchall()}

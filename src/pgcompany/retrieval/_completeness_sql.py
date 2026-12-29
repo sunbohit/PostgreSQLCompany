@@ -14,7 +14,7 @@ WITH RECURSIVE org_tree(actor_id, depth, path) AS (
     SELECT e.src_entity_id, ot.depth + 1, ot.path || e.src_entity_id
       FROM org_tree ot
       JOIN entity_edges e
-        ON e.world_id = %s
+        ON e.company_id = %s
        AND e.dst_entity_id = ot.actor_id
        AND e.edge_kind = ANY(%s::text[])
        AND e.is_active = TRUE
@@ -39,7 +39,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
        ev.actor_id, ev.available_at, ev.title, ev.body_text,
        ev.metadata_json, ev.content_sha256
   FROM entity_versions ev
- WHERE ev.world_id = %s
+ WHERE ev.company_id = %s
    AND ev.actor_id = ANY(%s::text[])
    AND ev.commit_seq <= %s
    AND ev.available_at <= %s
@@ -65,7 +65,7 @@ WITH RECURSIVE grp_tree(node_id, node_kind, depth, path) AS (
     SELECT gm.member_id, gm.member_kind, gt.depth + 1, gt.path || gm.member_id
       FROM grp_tree gt
       JOIN group_memberships gm
-        ON gm.world_id = %s
+        ON gm.company_id = %s
        AND gm.group_id = gt.node_id
        AND gm.is_active = TRUE
        AND gm.commit_seq <= %s
@@ -90,7 +90,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
        ev.actor_id, ev.available_at, ev.title, ev.body_text,
        ev.metadata_json, ev.content_sha256
   FROM entity_versions ev
- WHERE ev.world_id = %s
+ WHERE ev.company_id = %s
    AND (
        ev.parent_entity_id = ANY(%s::text[])
        OR (%s::boolean AND ev.actor_id = ANY(%s::text[]))
@@ -117,7 +117,7 @@ WITH RECURSIVE visible_entities AS (
            ev.actor_id, ev.available_at, ev.title, ev.body_text,
            ev.metadata_json, ev.content_sha256
       FROM entity_versions ev
-     WHERE ev.world_id = %s
+     WHERE ev.company_id = %s
        AND ev.commit_seq <= %s
        AND ev.available_at <= %s
        AND (
@@ -137,7 +137,7 @@ scope_graph(entity_id, depth, path) AS (
     SELECT nxt.entity_id, sg.depth + 1, sg.path || nxt.entity_id
       FROM scope_graph sg
       JOIN entity_edges e
-        ON e.world_id = %s
+        ON e.company_id = %s
        AND (e.src_entity_id = sg.entity_id OR e.dst_entity_id = sg.entity_id)
        AND e.is_active = TRUE
        AND e.commit_seq <= %s

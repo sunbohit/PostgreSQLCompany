@@ -196,7 +196,7 @@ def _check_imports_for_module(
                         rel_file,
                         lineno,
                         "R3-EVAL-READONLY",
-                        f"evaluation/ must not import world write path '{target}'",
+                        f"evaluation/ must not import company write path '{target}'",
                     )
                 )
 

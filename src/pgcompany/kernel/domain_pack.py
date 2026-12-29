@@ -32,11 +32,11 @@ class DomainPackRegistrationError(DomainPackError):
 
 
 class DomainPackNotFoundError(DomainPackError):
-    """Raised when a world's ``domain_pack`` is not registered."""
+    """Raised when a company's ``domain_pack`` is not registered."""
 
 
 class DomainPack(Protocol):
-    """Declarative industry/collaboration plugin mounted onto the universal World Kernel."""
+    """Declarative industry/collaboration plugin mounted onto the universal Company Kernel."""
 
     @property
     def pack_id(self) -> str: ...

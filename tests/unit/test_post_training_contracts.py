@@ -41,7 +41,7 @@ def _sample_trajectory(
 ) -> TrajectoryRecord:
     wid = uuid.uuid4()
     anchor = TaskAnchor(
-        world_id=wid,
+        company_id=wid,
         principal_id="actor:maya",
         snapshot_seq=10,
         as_of=T1430,
@@ -55,7 +55,7 @@ def _sample_trajectory(
         collateral_damage=collateral_damage,
     )
     read_receipt = ToolExecutionReceipt(
-        world_id=wid,
+        company_id=wid,
         command_id="cmd-read-1",
         canonical_tool_name="read_record",
         exposed_tool_name="read_record",
@@ -88,7 +88,7 @@ def _sample_trajectory(
     )
     return TrajectoryRecord(
         trajectory_id=f"traj-{split_tag}-{wid.hex[:8]}",
-        world_id=wid,
+        company_id=wid,
         domain_pack="knowledge_collab",
         split_tag=split_tag,
         data_provenance="synthetic_only",
@@ -103,43 +103,43 @@ def _sample_trajectory(
 
 def test_branch_scope_validation_and_isolated_property() -> None:
     wid = uuid.uuid4()
-    default_scope = BranchScope(base_world_id=wid, base_snapshot_seq=10)
+    default_scope = BranchScope(base_company_id=wid, base_snapshot_seq=10)
     assert default_scope.branch_id is None
     assert default_scope.is_isolated is False
 
-    iso = BranchScope(base_world_id=wid, base_snapshot_seq=10, branch_id="branch-42")
+    iso = BranchScope(base_company_id=wid, base_snapshot_seq=10, branch_id="branch-42")
     assert iso.is_isolated is True
 
     with pytest.raises(ValueError, match="non-negative int"):
-        BranchScope(base_world_id=wid, base_snapshot_seq=-1)
+        BranchScope(base_company_id=wid, base_snapshot_seq=-1)
     with pytest.raises(ValueError, match="non-negative int"):
-        BranchScope(base_world_id=wid, base_snapshot_seq=True)
+        BranchScope(base_company_id=wid, base_snapshot_seq=True)
     with pytest.raises(ValueError, match="non-empty string"):
-        BranchScope(base_world_id=wid, base_snapshot_seq=0, branch_id="   ")
+        BranchScope(base_company_id=wid, base_snapshot_seq=0, branch_id="   ")
 
 
 def test_task_anchor_defaults_to_eval_holdout_and_validates_fields() -> None:
     wid = uuid.uuid4()
-    anchor = TaskAnchor(world_id=wid, principal_id="actor:maya", snapshot_seq=10, as_of=T1430)
-    # Fail-closed default prevents untagged worlds from ever leaking into training
+    anchor = TaskAnchor(company_id=wid, principal_id="actor:maya", snapshot_seq=10, as_of=T1430)
+    # Fail-closed default prevents untagged companies from ever leaking into training
     assert anchor.split_tag == "eval_holdout"
-    assert anchor.step_mode == "frozen_world"
+    assert anchor.step_mode == "frozen_company"
     assert anchor.data_provenance == "synthetic_only"
 
     naive = datetime(2026, 9, 15, 14, 30)  # noqa: DTZ001
     with pytest.raises(ValueError, match="timezone-aware"):
-        TaskAnchor(world_id=wid, principal_id="actor:maya", snapshot_seq=0, as_of=naive)
+        TaskAnchor(company_id=wid, principal_id="actor:maya", snapshot_seq=0, as_of=naive)
     with pytest.raises(ValueError, match="non-negative integer"):
-        TaskAnchor(world_id=wid, principal_id="actor:maya", snapshot_seq=True, as_of=T1430)
+        TaskAnchor(company_id=wid, principal_id="actor:maya", snapshot_seq=True, as_of=T1430)
     with pytest.raises(ValueError, match="worker_epoch"):
         TaskAnchor(
-            world_id=wid, principal_id="actor:maya", snapshot_seq=0, as_of=T1430, worker_epoch=0
+            company_id=wid, principal_id="actor:maya", snapshot_seq=0, as_of=T1430, worker_epoch=0
         )
 
 
 def test_task_contract_content_sha256_excludes_approval_and_tracks_changes() -> None:
     wid = uuid.uuid4()
-    anchor = TaskAnchor(world_id=wid, principal_id="actor:maya", snapshot_seq=10, as_of=T1430)
+    anchor = TaskAnchor(company_id=wid, principal_id="actor:maya", snapshot_seq=10, as_of=T1430)
     c1 = TaskContract(
         task_id="T5",
         task_kind="constrained_write",
@@ -285,7 +285,7 @@ def test_trajectory_record_blocks_split_tag_smuggling_and_non_sequential_turns()
     with pytest.raises(ValueError, match="anti-smuggling"):
         TrajectoryRecord(
             trajectory_id="smuggled",
-            world_id=base.world_id,
+            company_id=base.company_id,
             domain_pack=base.domain_pack,
             split_tag="train",  # trying to relabel eval_holdout anchor as train!
             data_provenance=base.data_provenance,
@@ -300,7 +300,7 @@ def test_trajectory_record_blocks_split_tag_smuggling_and_non_sequential_turns()
     with pytest.raises(ValueError, match="non-sequential"):
         TrajectoryRecord(
             trajectory_id="bad-idx",
-            world_id=base.world_id,
+            company_id=base.company_id,
             domain_pack=base.domain_pack,
             split_tag=base.split_tag,
             data_provenance=base.data_provenance,

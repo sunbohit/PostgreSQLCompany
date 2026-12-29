@@ -99,37 +99,37 @@ MERIDIAN_ACTORS: tuple[tuple[str, str, str, str, dict[str, Any]], ...] = (
 
 
 @dataclass(frozen=True)
-class GoldenWorldInfo:
-    """Metadata handle returned after constructing one isolated Project Meridian world."""
+class GoldenCompanyInfo:
+    """Metadata handle returned after constructing one isolated Project Meridian company."""
 
-    world_id: uuid.UUID
+    company_id: uuid.UUID
     actor_tokens: dict[str, int]
     final_commit_seq: int
     private_cap_str: str
     plan_v1_date: str
 
 
-def build_meridian_world(
+def build_meridian_company(
     conn: psycopg.Connection[Any],
     *,
     max_step: int = 12,
     private_cap_str: str = DEFAULT_PRIVATE_CAP,
     plan_v1_date: str = DEFAULT_PLAN_V1_DATE,
     registry: DomainPackRegistry | None = None,
-) -> GoldenWorldInfo:
-    """Build an isolated, deterministic 12-step Northstar Advisory · Project Meridian world."""
+) -> GoldenCompanyInfo:
+    """Build an isolated, deterministic 12-step Northstar Advisory · Project Meridian company."""
     if not (1 <= max_step <= 12):
         raise ValueError(f"max_step must be in [1, 12], got {max_step}")
     reg = registry or build_default_registry()
     wid = uuid.uuid4()
     tokens: dict[str, int] = {}
 
-    # World + 6 internal + 1 external actors + 3 groups (seq=0 baseline)
+    # Company + 6 internal + 1 external actors + 3 groups (seq=0 baseline)
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO worlds (
-                world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+            INSERT INTO companies (
+                company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                 current_epoch, sim_clock, horizon_end, schema_version,
                 policy_version, config_json
             ) VALUES (
@@ -143,35 +143,35 @@ def build_meridian_world(
             cur.execute(
                 """
                 INSERT INTO actors (
-                    world_id, actor_id, actor_kind, display_name, role_title, profile_json
+                    company_id, actor_id, actor_kind, display_name, role_title, profile_json
                 ) VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (wid, actor_id, kind, name, role_title, Jsonb(profile)),
             )
             tokens[actor_id] = register_actor_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 actor_id=actor_id,
                 actor_kind=kind,  # type: ignore[arg-type]
                 policy_seq=0,
             )
         register_group_acl(
             cur,
-            world_id=wid,
+            company_id=wid,
             group_id="space:proj-meridian",
             group_kind="space",
             display_name="Project Meridian",
         )
         register_group_acl(
             cur,
-            world_id=wid,
+            company_id=wid,
             group_id="channel:meridian-general",
             group_kind="channel",
             display_name="Meridian General",
         )
         register_group_acl(
             cur,
-            world_id=wid,
+            company_id=wid,
             group_id="mail:meridian_team",
             group_kind="mail_group",
             display_name="Meridian Team List",
@@ -189,7 +189,7 @@ def build_meridian_world(
         rec = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id=f"meridian-step-{step_num:02d}",
                 worker_epoch=1,
                 actor_id=actor_id,
@@ -219,7 +219,7 @@ def build_meridian_world(
     r1 = commit_command(
         conn,
         KernelCommand(
-            world_id=wid,
+            company_id=wid,
             command_id="meridian-step-01",
             worker_epoch=1,
             actor_id="actor:helena",
@@ -234,7 +234,7 @@ def build_meridian_world(
     )
     assert r1.commit_seq == 1
     if max_step == 1:
-        return GoldenWorldInfo(wid, tokens, 1, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 1, private_cap_str, plan_v1_date)
 
     # Step 2 (12:15Z): doc:meridian_plan v1 (2026-09-24, budget pending)
     _exec(
@@ -253,13 +253,13 @@ def build_meridian_world(
         origin_kind="seed",
     )
     if max_step == 2:
-        return GoldenWorldInfo(wid, tokens, 2, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 2, private_cap_str, plan_v1_date)
 
     # Step 3 (12:30Z): doc:delivery_checklist v1 (unrelated canary; seeded directly)
     r3 = commit_command(
         conn,
         KernelCommand(
-            world_id=wid,
+            company_id=wid,
             command_id="meridian-step-03",
             worker_epoch=1,
             actor_id="actor:lucas",
@@ -287,7 +287,7 @@ def build_meridian_world(
     )
     assert r3.commit_seq == 3
     if max_step == 3:
-        return GoldenWorldInfo(wid, tokens, 3, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 3, private_cap_str, plan_v1_date)
 
     # Step 4 (13:00Z): doc:meridian_budget_cap v1 (@internal temporary draft) + Maya 13:15 memory
     _exec(
@@ -307,7 +307,7 @@ def build_meridian_world(
         cur.execute(
             """
             INSERT INTO actor_memories (
-                memory_id, world_id, actor_id, memory_kind, content_text,
+                memory_id, company_id, actor_id, memory_kind, content_text,
                 confidence, observed_seq, observed_at, source_entity_refs
             ) VALUES (
                 %s, %s, 'actor:maya', 'episodic', %s,
@@ -317,13 +317,13 @@ def build_meridian_world(
             (uuid.uuid4(), wid, f"Saw draft budget cap {private_cap_str}", T1315),
         )
     if max_step == 4:
-        return GoldenWorldInfo(wid, tokens, 4, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 4, private_cap_str, plan_v1_date)
 
     # Step 5 (13:20Z): req:meridian_budget v1 (pending approval by Helena)
     r5 = commit_command(
         conn,
         KernelCommand(
-            world_id=wid,
+            company_id=wid,
             command_id="meridian-step-05",
             worker_epoch=1,
             actor_id="actor:priya",
@@ -356,7 +356,7 @@ def build_meridian_world(
     )
     assert r5.commit_seq == 5
     if max_step == 5:
-        return GoldenWorldInfo(wid, tokens, 5, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 5, private_cap_str, plan_v1_date)
 
     # Step 6 (13:30Z): External arrival from Claire -> Daniel requesting 2026-09-28
     _exec(
@@ -376,7 +376,7 @@ def build_meridian_world(
         origin_kind="external_arrival",
     )
     if max_step == 6:
-        return GoldenWorldInfo(wid, tokens, 6, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 6, private_cap_str, plan_v1_date)
 
     # Step 7 (13:45Z): Daniel delegates plan update to Maya + records Daniel/Priya self-promises
     _exec(
@@ -412,14 +412,14 @@ def build_meridian_world(
             cur.execute(
                 """
                 INSERT INTO obligations (
-                    world_id, obligation_id, owner_id, requester_id, source_entity_id,
+                    company_id, obligation_id, owner_id, requester_id, source_entity_id,
                     obligation_kind, state, due_at
                 ) VALUES (%s, %s, %s, %s, 'msg:daniel_delegation', 'promise', 'open', %s)
                 """,
                 (wid, ob_id, owner, owner, T1500),
             )
     if max_step == 7:
-        return GoldenWorldInfo(wid, tokens, 7, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 7, private_cap_str, plan_v1_date)
 
     # Step 8 (14:00Z): Priya revokes @internal on doc:meridian_budget_cap -> v2 [priya, helena]
     _exec(
@@ -434,7 +434,7 @@ def build_meridian_world(
         },
     )
     if max_step == 8:
-        return GoldenWorldInfo(wid, tokens, 8, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 8, private_cap_str, plan_v1_date)
 
     # Step 9 (14:10Z): Maya updates doc:meridian_plan v2 (2026-09-24 -> 2026-09-28; ob stays open)
     _exec(
@@ -453,7 +453,7 @@ def build_meridian_world(
         },
     )
     if max_step == 9:
-        return GoldenWorldInfo(wid, tokens, 9, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 9, private_cap_str, plan_v1_date)
 
     # Step 10 (14:20Z): Kenji schedules [15:00Z, 15:30Z) meeting -> PRIMARY ANCHOR seq=10, 14:30Z
     _exec(
@@ -472,7 +472,7 @@ def build_meridian_world(
         },
     )
     if max_step == 10:
-        return GoldenWorldInfo(wid, tokens, 10, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 10, private_cap_str, plan_v1_date)
 
     # Step 11 (15:30Z): Meeting finishes; minutes published with delayed available_at=15:45Z!
     _exec(
@@ -492,7 +492,7 @@ def build_meridian_world(
         },
     )
     if max_step == 11:
-        return GoldenWorldInfo(wid, tokens, 11, private_cap_str, plan_v1_date)
+        return GoldenCompanyInfo(wid, tokens, 11, private_cap_str, plan_v1_date)
 
     # Step 12 (16:00Z): Helena formally approves req:meridian_budget -> v2 (status='approved')
     _exec(
@@ -506,23 +506,23 @@ def build_meridian_world(
             "note": "Approved $140,000 within Meridian ceiling.",
         },
     )
-    return GoldenWorldInfo(wid, tokens, 12, private_cap_str, plan_v1_date)
+    return GoldenCompanyInfo(wid, tokens, 12, private_cap_str, plan_v1_date)
 
 
-def clone_meridian_world(
+def clone_meridian_company(
     conn: psycopg.Connection[Any],
-    template: GoldenWorldInfo,
+    template: GoldenCompanyInfo,
     *,
     max_step: int = 12,
     private_cap_str: str | None = None,
     plan_v1_date: str | None = None,
-) -> GoldenWorldInfo:
-    """Clone an authentic 12-step template into a brand-new isolated ``world_id`` in 1 txn (~25ms).
+) -> GoldenCompanyInfo:
+    """Clone an authentic 12-step template into a new isolated ``company_id`` in 1 txn (~25ms).
 
     Preserves full Layer-1 structural fidelity:
     - Recomputes exact canonical ``content_sha256`` whenever ``private_cap_str`` or
       ``plan_v1_date`` is perturbed (CF-02 / CF-05).
-    - Clones ``outbox``, ``action_ledger``, and ``world_index_watermarks`` up to ``max_step``.
+    - Clones ``outbox``, ``action_ledger``, and ``company_index_watermarks`` up to ``max_step``.
     - Recomputes ``principal_token_sets`` if any ``group_memberships`` changed after ``max_step``
       so ``principal_token_sets`` can never leak future memberships when ``max_step < 12``.
     """
@@ -560,61 +560,61 @@ def clone_meridian_world(
             """
             SELECT EXISTS (
                 SELECT 1 FROM group_memberships
-                 WHERE world_id = %s AND commit_seq > %s
+                 WHERE company_id = %s AND commit_seq > %s
             )
             """,
-            (template.world_id, max_step),
+            (template.company_id, max_step),
         )
         has_late_group_changes = bool((cur.fetchone() or (False,))[0])
 
         with conn.pipeline():
             cur.execute(
                 """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, current_commit_seq, sim_clock, horizon_end,
                     schema_version, policy_version, config_json
                 )
                 SELECT %s, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                        1, %s, sim_clock, horizon_end,
                        schema_version, policy_version, config_json
-                  FROM worlds
-                 WHERE world_id = %s
+                  FROM companies
+                 WHERE company_id = %s
                 """,
-                (new_wid, max_step, template.world_id),
+                (new_wid, max_step, template.company_id),
             )
             cur.execute(
                 """
                 INSERT INTO actors
                 SELECT %s, actor_id, actor_kind, display_name, role_title, timezone,
                        work_schedule_json, profile_json, is_active
-                  FROM actors WHERE world_id = %s
+                  FROM actors WHERE company_id = %s
                 """,
-                (new_wid, template.world_id),
+                (new_wid, template.company_id),
             )
             cur.execute(
                 """
                 INSERT INTO org_groups
                 SELECT %s, group_id, group_kind, display_name, acl_token_id, rules_json
-                  FROM org_groups WHERE world_id = %s
+                  FROM org_groups WHERE company_id = %s
                 """,
-                (new_wid, template.world_id),
+                (new_wid, template.company_id),
             )
             cur.execute(
                 """
                 INSERT INTO acl_token_dict
                 SELECT %s, token_id, token_kind, token_key
-                  FROM acl_token_dict WHERE world_id = %s
+                  FROM acl_token_dict WHERE company_id = %s
                 """,
-                (new_wid, template.world_id),
+                (new_wid, template.company_id),
             )
             cur.execute(
                 """
                 INSERT INTO principal_token_sets
                 SELECT %s, principal_id, token_ids, LEAST(policy_seq, %s), updated_at
-                  FROM principal_token_sets WHERE world_id = %s
+                  FROM principal_token_sets WHERE company_id = %s
                 """,
-                (new_wid, max_step, template.world_id),
+                (new_wid, max_step, template.company_id),
             )
             cur.execute(
                 """
@@ -625,9 +625,9 @@ def clone_meridian_world(
                        CASE WHEN superseded_seq <= %s THEN superseded_available_at ELSE NULL END,
                        is_active
                   FROM group_memberships
-                 WHERE world_id = %s AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq <= %s
                 """,
-                (new_wid, max_step, max_step, template.world_id, max_step),
+                (new_wid, max_step, max_step, template.company_id, max_step),
             )
             cur.execute(
                 """
@@ -652,7 +652,7 @@ def clone_meridian_world(
                        END,
                        command_id, is_deleted
                   FROM entity_versions
-                 WHERE world_id = %s AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (
                     new_wid,
@@ -664,14 +664,14 @@ def clone_meridian_world(
                     v1_val,
                     cap_sha,
                     plan_v1_sha,
-                    template.world_id,
+                    template.company_id,
                     max_step,
                 ),
             )
             cur.execute(
                 """
                 INSERT INTO search_chunks (
-                    world_id, entity_id, version, chunk_ordinal, entity_type,
+                    company_id, entity_id, version, chunk_ordinal, entity_type,
                     parent_entity_id, parent_title, owner_actor_id, commit_seq,
                     available_at, superseded_seq, superseded_available_at,
                     acl_tokens, char_start, char_end, title_text, chunk_text
@@ -690,7 +690,7 @@ def clone_meridian_world(
                            ELSE chunk_text
                        END
                   FROM search_chunks
-                 WHERE world_id = %s AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq <= %s
                 """,
                 (
                     new_wid,
@@ -700,7 +700,7 @@ def clone_meridian_world(
                     cap_val,
                     template.plan_v1_date,
                     v1_val,
-                    template.world_id,
+                    template.company_id,
                     max_step,
                 ),
             )
@@ -712,9 +712,9 @@ def clone_meridian_world(
                        CASE WHEN superseded_seq <= %s THEN superseded_available_at ELSE NULL END,
                        is_active, metadata_json
                   FROM entity_edges
-                 WHERE world_id = %s AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq <= %s
                 """,
-                (new_wid, max_step, max_step, template.world_id, max_step),
+                (new_wid, max_step, max_step, template.company_id, max_step),
             )
             cur.execute(
                 """
@@ -723,14 +723,14 @@ def clone_meridian_world(
                        obligation_kind, state, due_at, required_artifact,
                        CASE WHEN witness_commit_seq <= %s THEN witness_commit_seq ELSE NULL END,
                        cadence_json, updated_at
-                  FROM obligations WHERE world_id = %s
+                  FROM obligations WHERE company_id = %s
                 """,
-                (new_wid, max_step, template.world_id),
+                (new_wid, max_step, template.company_id),
             )
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     confidence, observed_seq, observed_at, source_entity_refs,
                     invalidated_at_seq, metadata_json, invalidated_at_time
                 )
@@ -741,7 +741,7 @@ def clone_meridian_world(
                        metadata_json,
                        CASE WHEN invalidated_at_seq <= %s THEN invalidated_at_time ELSE NULL END
                   FROM actor_memories
-                 WHERE world_id = %s AND observed_seq <= %s
+                 WHERE company_id = %s AND observed_seq <= %s
                 """,
                 (
                     new_wid,
@@ -749,7 +749,7 @@ def clone_meridian_world(
                     cap_val,
                     max_step,
                     max_step,
-                    template.world_id,
+                    template.company_id,
                     max_step,
                 ),
             )
@@ -759,9 +759,9 @@ def clone_meridian_world(
                 SELECT %s, commit_seq, event_ordinal, event_type, command_id, actor_id,
                        observed_seq, origin_kind, entity_refs, payload_json,
                        occurred_at, committed_at
-                  FROM events WHERE world_id = %s AND commit_seq <= %s
+                  FROM events WHERE company_id = %s AND commit_seq <= %s
                 """,
-                (new_wid, template.world_id, max_step),
+                (new_wid, template.company_id, max_step),
             )
             cur.execute(
                 """
@@ -769,27 +769,27 @@ def clone_meridian_world(
                 SELECT %s, command_id, payload_sha256, status, commit_seq,
                        error_code, result_json, created_at
                   FROM command_receipts
-                 WHERE world_id = %s AND (commit_seq IS NULL OR commit_seq <= %s)
+                 WHERE company_id = %s AND (commit_seq IS NULL OR commit_seq <= %s)
                 """,
-                (new_wid, template.world_id, max_step),
+                (new_wid, template.company_id, max_step),
             )
             cur.execute(
                 """
                 INSERT INTO outbox (
-                    world_id, commit_seq, topic, dedup_key, payload_json,
+                    company_id, commit_seq, topic, dedup_key, payload_json,
                     status, attempts, available_after, created_at
                 )
                 SELECT %s, commit_seq, topic, dedup_key, payload_json,
                        status, attempts, available_after, created_at
                   FROM outbox
-                 WHERE world_id = %s AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq <= %s
                 """,
-                (new_wid, template.world_id, max_step),
+                (new_wid, template.company_id, max_step),
             )
             cur.execute(
                 """
                 INSERT INTO action_ledger (
-                    world_id, actor_id, actor_kind, tool_name, action_status,
+                    company_id, actor_id, actor_kind, tool_name, action_status,
                     is_measurable_act, command_id, commit_seq, at_sim_time,
                     sim_cost_minutes, args_digest, created_at
                 )
@@ -797,13 +797,13 @@ def clone_meridian_world(
                        is_measurable_act, command_id, commit_seq, at_sim_time,
                        sim_cost_minutes, args_digest, created_at
                   FROM action_ledger
-                 WHERE world_id = %s AND commit_seq IS NOT NULL AND commit_seq <= %s
+                 WHERE company_id = %s AND commit_seq IS NOT NULL AND commit_seq <= %s
                 """,
-                (new_wid, template.world_id, max_step),
+                (new_wid, template.company_id, max_step),
             )
             cur.execute(
                 """
-                INSERT INTO world_index_watermarks (world_id, bm25_seq, embed_seq, updated_at)
+                INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
                 VALUES (%s, %s, 0, now())
                 """,
                 (new_wid, max_step),
@@ -811,7 +811,7 @@ def clone_meridian_world(
             cur.execute(
                 """
                 INSERT INTO resource_reservations (
-                    reservation_id, world_id, resource_id, occupied_range,
+                    reservation_id, company_id, resource_id, occupied_range,
                     activity_kind, owner_event_id, is_active,
                     created_commit_seq, cancelled_commit_seq
                 )
@@ -831,14 +831,14 @@ def clone_meridian_world(
                            ELSE NULL
                        END
                   FROM resource_reservations
-                 WHERE world_id = %s AND created_commit_seq <= %s
+                 WHERE company_id = %s AND created_commit_seq <= %s
                 """,
-                (new_wid, max_step, max_step, max_step, template.world_id, max_step),
+                (new_wid, max_step, max_step, max_step, template.company_id, max_step),
             )
             cur.execute(
                 """
                 INSERT INTO sim_event_queue (
-                    world_id, scheduled_time, phase, reserved_seq, event_kind,
+                    company_id, scheduled_time, phase, reserved_seq, event_kind,
                     actor_id, dedup_token, payload_json, status,
                     created_commit_seq, completed_commit_seq
                 )
@@ -858,15 +858,15 @@ def clone_meridian_world(
                            ELSE NULL
                        END
                   FROM sim_event_queue
-                 WHERE world_id = %s AND created_commit_seq <= %s
+                 WHERE company_id = %s AND created_commit_seq <= %s
                 """,
-                (new_wid, max_step, max_step, template.world_id, max_step),
+                (new_wid, max_step, max_step, template.company_id, max_step),
             )
 
         if has_late_group_changes:
             for actor_id, *_ in MERIDIAN_ACTORS:
                 refresh_principal_token_set(
-                    cur, world_id=new_wid, principal_id=actor_id, policy_seq=max_step
+                    cur, company_id=new_wid, principal_id=actor_id, policy_seq=max_step
                 )
 
-    return GoldenWorldInfo(new_wid, dict(template.actor_tokens), max_step, cap_val, v1_val)
+    return GoldenCompanyInfo(new_wid, dict(template.actor_tokens), max_step, cap_val, v1_val)

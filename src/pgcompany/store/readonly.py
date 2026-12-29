@@ -29,7 +29,7 @@ SELECT ev.entity_id,
        ev.metadata_json,
        ev.binary_sha256
   FROM entity_versions ev
- WHERE ev.world_id = %s
+ WHERE ev.company_id = %s
    AND ev.superseded_seq IS NULL
    AND ev.is_deleted = FALSE
    AND ev.available_at <= %s
@@ -53,7 +53,7 @@ SELECT ev.entity_id,
        ev.metadata_json,
        ev.binary_sha256
   FROM entity_versions ev
- WHERE ev.world_id = %s
+ WHERE ev.company_id = %s
    AND ev.commit_seq <= %s
    AND ev.available_at <= %s
    AND (
@@ -73,21 +73,21 @@ SELECT (
     EXISTS (
         SELECT 1
           FROM entity_versions
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND superseded_available_at > %s
          LIMIT 1
     )
     OR EXISTS (
         SELECT 1
           FROM group_memberships
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND available_at > %s
          LIMIT 1
     )
     OR EXISTS (
         SELECT 1
           FROM group_memberships
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND superseded_available_at > %s
          LIMIT 1
     )
@@ -95,16 +95,16 @@ SELECT (
 """
 
 
-def fetch_world_frontier_state(
+def fetch_company_frontier_state(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     as_of: datetime,
 ) -> tuple[int, bool] | None:
     """Return ``(current_commit_seq, has_future_transition)`` in O(log N) via frontier indexes."""
     cur.execute(
-        "SELECT current_commit_seq FROM worlds WHERE world_id = %s",
-        (world_id,),
+        "SELECT current_commit_seq FROM companies WHERE company_id = %s",
+        (company_id,),
     )
     row = cur.fetchone()
     if row is None:
@@ -113,7 +113,7 @@ def fetch_world_frontier_state(
 
     # Split into three single-column index probes (idx_ev_superseded_avail, idx_gm_avail,
     # idx_gm_superseded_avail) so PostgreSQL performs Index Only Scans without BitmapOr/SeqScan.
-    cur.execute(FRONTIER_CHECK_SQL, (world_id, as_of, world_id, as_of, world_id, as_of))
+    cur.execute(FRONTIER_CHECK_SQL, (company_id, as_of, company_id, as_of, company_id, as_of))
     exists_row = cur.fetchone()
     has_future_transition = bool(exists_row[0]) if exists_row is not None else False
     return current_commit_seq, has_future_transition
@@ -122,7 +122,7 @@ def fetch_world_frontier_state(
 def fetch_live_principal_tokens(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
 ) -> tuple[int, ...]:
     """O(1) lookup of current live ``INT4[]`` tokens from ``principal_token_sets``."""
@@ -130,9 +130,9 @@ def fetch_live_principal_tokens(
         """
         SELECT token_ids
           FROM principal_token_sets
-         WHERE world_id = %s AND principal_id = %s
+         WHERE company_id = %s AND principal_id = %s
         """,
-        (world_id, principal_id),
+        (company_id, principal_id),
     )
     row = cur.fetchone()
     if row is None or not row[0]:
@@ -143,7 +143,7 @@ def fetch_live_principal_tokens(
 def fetch_historical_principal_tokens(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -155,8 +155,8 @@ def fetch_historical_principal_tokens(
     recipient snapshots on each message).
     """
     cur.execute(
-        "SELECT actor_kind FROM actors WHERE world_id = %s AND actor_id = %s",
-        (world_id, principal_id),
+        "SELECT actor_kind FROM actors WHERE company_id = %s AND actor_id = %s",
+        (company_id, principal_id),
     )
     actor_row = cur.fetchone()
     if actor_row is None:
@@ -171,9 +171,9 @@ def fetch_historical_principal_tokens(
         """
         SELECT token_id
           FROM acl_token_dict
-         WHERE world_id = %s AND token_key = ANY(%s)
+         WHERE company_id = %s AND token_key = ANY(%s)
         """,
-        (world_id, keys),
+        (company_id, keys),
     )
     tokens: set[int] = {int(r[0]) for r in cur.fetchall()}
 
@@ -182,7 +182,7 @@ def fetch_historical_principal_tokens(
         WITH RECURSIVE ancestor_groups(group_id, path) AS (
             SELECT gm.group_id, ARRAY[gm.group_id]::text[]
               FROM group_memberships gm
-             WHERE gm.world_id = %s
+             WHERE gm.company_id = %s
                AND gm.member_id = %s
                AND gm.member_kind = 'actor'
                AND gm.is_active = TRUE
@@ -197,7 +197,7 @@ def fetch_historical_principal_tokens(
             SELECT parent_gm.group_id, ag.path || parent_gm.group_id
               FROM ancestor_groups ag
               JOIN group_memberships parent_gm
-                ON parent_gm.world_id = %s
+                ON parent_gm.company_id = %s
                AND parent_gm.member_id = ag.group_id
                AND parent_gm.member_kind = 'group'
                AND parent_gm.is_active = TRUE
@@ -213,24 +213,24 @@ def fetch_historical_principal_tokens(
         SELECT DISTINCT og.acl_token_id
           FROM ancestor_groups ag
           JOIN org_groups og
-            ON og.world_id = %s
+            ON og.company_id = %s
            AND og.group_id = ag.group_id
          WHERE og.acl_token_id IS NOT NULL
            AND og.group_kind <> 'mail_group'
         """,
         (
-            world_id,
+            company_id,
             principal_id,
             snapshot_seq,
             as_of,
             snapshot_seq,
             as_of,
-            world_id,
+            company_id,
             snapshot_seq,
             as_of,
             snapshot_seq,
             as_of,
-            world_id,
+            company_id,
         ),
     )
     for row in cur.fetchall():
@@ -241,7 +241,7 @@ def fetch_historical_principal_tokens(
 def fetch_group_actor_members_at_slice(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     group_ids: Sequence[str],
     snapshot_seq: int,
     as_of: datetime,
@@ -254,7 +254,7 @@ def fetch_group_actor_members_at_slice(
         WITH RECURSIVE members(member_id, member_kind, visited_groups) AS (
             SELECT gm.member_id, gm.member_kind, ARRAY[gm.group_id]::text[]
               FROM group_memberships gm
-             WHERE gm.world_id = %s
+             WHERE gm.company_id = %s
                AND gm.group_id = ANY(%s)
                AND gm.is_active = TRUE
                AND gm.commit_seq <= %s
@@ -268,7 +268,7 @@ def fetch_group_actor_members_at_slice(
             SELECT child.member_id, child.member_kind, m.visited_groups || child.group_id
               FROM members m
               JOIN group_memberships child
-                ON child.world_id = %s
+                ON child.company_id = %s
                AND child.group_id = m.member_id
                AND child.is_active = TRUE
                AND child.commit_seq <= %s
@@ -287,13 +287,13 @@ def fetch_group_actor_members_at_slice(
          ORDER BY member_id ASC
         """,
         (
-            world_id,
+            company_id,
             list(group_ids),
             snapshot_seq,
             as_of,
             snapshot_seq,
             as_of,
-            world_id,
+            company_id,
             snapshot_seq,
             as_of,
             snapshot_seq,
@@ -306,7 +306,7 @@ def fetch_group_actor_members_at_slice(
 def query_visible_entity_rows(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_tokens: Sequence[int],
     snapshot_seq: int,
     as_of: datetime,
@@ -327,7 +327,7 @@ def query_visible_entity_rows(
                        ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
                        ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
                   FROM entity_versions ev
-                 WHERE ev.world_id = %s
+                 WHERE ev.company_id = %s
                    AND ev.superseded_seq IS NULL
                    AND ev.is_deleted = FALSE
                    AND ev.entity_type = ANY(%s)
@@ -336,10 +336,10 @@ def query_visible_entity_rows(
                  ORDER BY ev.available_at ASC, ev.commit_seq ASC, ev.entity_id ASC
                  LIMIT %s
                 """,
-                (world_id, list(entity_types), as_of, token_list, limit),
+                (company_id, list(entity_types), as_of, token_list, limit),
             )
         else:
-            cur.execute(LIVE_OBSERVE_SQL, (world_id, as_of, token_list, limit))
+            cur.execute(LIVE_OBSERVE_SQL, (company_id, as_of, token_list, limit))
         return list(cur.fetchall())
 
     if entity_types:
@@ -349,7 +349,7 @@ def query_visible_entity_rows(
                    ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
                    ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
               FROM entity_versions ev
-             WHERE ev.world_id = %s
+             WHERE ev.company_id = %s
                AND ev.commit_seq <= %s
                AND ev.available_at <= %s
                AND (
@@ -364,7 +364,7 @@ def query_visible_entity_rows(
              LIMIT %s
             """,
             (
-                world_id,
+                company_id,
                 snapshot_seq,
                 as_of,
                 snapshot_seq,
@@ -377,7 +377,7 @@ def query_visible_entity_rows(
     else:
         cur.execute(
             BITEMPORAL_OBSERVE_SQL,
-            (world_id, snapshot_seq, as_of, snapshot_seq, as_of, token_list, limit),
+            (company_id, snapshot_seq, as_of, snapshot_seq, as_of, token_list, limit),
         )
     return list(cur.fetchall())
 
@@ -385,7 +385,7 @@ def query_visible_entity_rows(
 def query_single_visible_entity_row(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_id: str,
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -403,14 +403,14 @@ def query_single_visible_entity_row(
                    ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
                    ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
               FROM entity_versions ev
-             WHERE ev.world_id = %s
+             WHERE ev.company_id = %s
                AND ev.entity_id = %s
                AND ev.superseded_seq IS NULL
                AND ev.is_deleted = FALSE
                AND ev.available_at <= %s
                AND ev.acl_tokens && %s::int4[]
             """,
-            (world_id, entity_id, as_of, token_list),
+            (company_id, entity_id, as_of, token_list),
         )
         return cur.fetchone()
 
@@ -420,7 +420,7 @@ def query_single_visible_entity_row(
                ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
                ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
           FROM entity_versions ev
-         WHERE ev.world_id = %s
+         WHERE ev.company_id = %s
            AND ev.entity_id = %s
            AND ev.commit_seq <= %s
            AND ev.available_at <= %s
@@ -432,7 +432,7 @@ def query_single_visible_entity_row(
            AND ev.is_deleted = FALSE
            AND ev.acl_tokens && %s::int4[]
         """,
-        (world_id, entity_id, snapshot_seq, as_of, snapshot_seq, as_of, token_list),
+        (company_id, entity_id, snapshot_seq, as_of, snapshot_seq, as_of, token_list),
     )
     return cur.fetchone()
 
@@ -440,7 +440,7 @@ def query_single_visible_entity_row(
 def fetch_authorized_entity_heads(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     entity_ids: Sequence[str],
     principal_tokens: Sequence[int],
     snapshot_seq: int,
@@ -458,21 +458,21 @@ def fetch_authorized_entity_heads(
             """
             SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.binary_sha256
               FROM entity_versions ev
-             WHERE ev.world_id = %s
+             WHERE ev.company_id = %s
                AND ev.entity_id = ANY(%s)
                AND ev.superseded_seq IS NULL
                AND ev.is_deleted = FALSE
                AND ev.available_at <= %s
                AND ev.acl_tokens && %s::int4[]
             """,
-            (world_id, unique_ids, as_of, token_list),
+            (company_id, unique_ids, as_of, token_list),
         )
     else:
         cur.execute(
             """
             SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.binary_sha256
               FROM entity_versions ev
-             WHERE ev.world_id = %s
+             WHERE ev.company_id = %s
                AND ev.entity_id = ANY(%s)
                AND ev.commit_seq <= %s
                AND ev.available_at <= %s
@@ -484,7 +484,7 @@ def fetch_authorized_entity_heads(
                AND ev.is_deleted = FALSE
                AND ev.acl_tokens && %s::int4[]
             """,
-            (world_id, unique_ids, snapshot_seq, as_of, snapshot_seq, as_of, token_list),
+            (company_id, unique_ids, snapshot_seq, as_of, snapshot_seq, as_of, token_list),
         )
     return {
         str(r[0]): (
@@ -501,7 +501,7 @@ def fetch_authorized_entity_heads(
 def fetch_authorized_group_titles(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     group_ids: Sequence[str],
     principal_tokens: Sequence[int],
 ) -> dict[str, str]:
@@ -512,11 +512,11 @@ def fetch_authorized_group_titles(
         """
         SELECT group_id, display_name
           FROM org_groups
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND group_id = ANY(%s)
            AND acl_token_id = ANY(%s::int4[])
         """,
-        (world_id, sorted(set(group_ids)), list(principal_tokens)),
+        (company_id, sorted(set(group_ids)), list(principal_tokens)),
     )
     return {str(r[0]): str(r[1]) for r in cur.fetchall()}
 
@@ -524,7 +524,7 @@ def fetch_authorized_group_titles(
 def fetch_attachment_edges_at_slice(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     src_entity_ids: Sequence[str],
     snapshot_seq: int,
     as_of: datetime,
@@ -536,7 +536,7 @@ def fetch_attachment_edges_at_slice(
         """
         SELECT src_entity_id, dst_entity_id
           FROM entity_edges
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND src_entity_id = ANY(%s)
            AND edge_kind = 'attaches'
            AND is_active = TRUE
@@ -549,7 +549,7 @@ def fetch_attachment_edges_at_slice(
            )
          ORDER BY src_entity_id ASC, dst_entity_id ASC
         """,
-        (world_id, sorted(set(src_entity_ids)), snapshot_seq, as_of, snapshot_seq, as_of),
+        (company_id, sorted(set(src_entity_ids)), snapshot_seq, as_of, snapshot_seq, as_of),
     )
     mapping: dict[str, list[str]] = {}
     for src, dst in cur.fetchall():
@@ -560,7 +560,7 @@ def fetch_attachment_edges_at_slice(
 def fetch_visible_actor_memories(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     actor_id: str,
     snapshot_seq: int,
     as_of: datetime,
@@ -571,7 +571,7 @@ def fetch_visible_actor_memories(
         SELECT memory_id, memory_kind, content_text, confidence,
                observed_seq, observed_at, source_entity_refs
           FROM actor_memories
-         WHERE world_id = %s
+         WHERE company_id = %s
            AND actor_id = %s
            AND observed_seq <= %s
            AND observed_at <= %s
@@ -582,6 +582,6 @@ def fetch_visible_actor_memories(
            )
          ORDER BY observed_at ASC, observed_seq ASC, memory_id ASC
         """,
-        (world_id, actor_id, snapshot_seq, as_of, snapshot_seq, as_of),
+        (company_id, actor_id, snapshot_seq, as_of, snapshot_seq, as_of),
     )
     return list(cur.fetchall())

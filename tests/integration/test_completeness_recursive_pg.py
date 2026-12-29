@@ -36,7 +36,7 @@ from pgcompany.retrieval import (
     substring_predicate,
 )
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T1200 = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 T1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -47,12 +47,12 @@ T1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 @pytest.mark.pg_integration
 def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_cycles(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """STOP CONDITION: historical WITH RECURSIVE reads (S, T) reporting line, NEVER latest reorg."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
@@ -61,7 +61,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="org-1",
                     worker_epoch=1,
                     actor_id="actor:daniel",
@@ -92,7 +92,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="org-2",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -114,7 +114,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
                     events=(EventSpec("reorg", ("actor:maya",)),),
                 ),
             )
-            EmbedWorker(DeterministicHashEmbeddingProvider()).run_once(conn, world_id=wid)
+            EmbedWorker(DeterministicHashEmbeddingProvider()).run_once(conn, company_id=wid)
 
             pred = substring_predicate("travel expense")
 
@@ -123,7 +123,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             for snap_s in (1, 2):
                 hist_rcpt = certify_org_reporting_tree_scope(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:helena",
                     snapshot_seq=snap_s,
                     as_of=T1300,
@@ -144,7 +144,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             # 2. Post-reorg (seq=2, 15:00): Helena's org is ONLY {helena} -> proves_absence=True!
             post_helena = certify_org_reporting_tree_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:helena",
                 snapshot_seq=2,
                 as_of=T1500,
@@ -161,7 +161,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             # 3. Post-reorg (seq=2, 15:00): Lucas now owns {daniel, lucas, maya} & sees the expense!
             post_lucas = certify_org_reporting_tree_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:lucas",
                 snapshot_seq=2,
                 as_of=T1500,
@@ -176,7 +176,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             # 4. max_depth=1 truncates 2-hop tree -> honestly sets truncated=True, exhaustive=False!
             shallow = certify_org_reporting_tree_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:lucas",
                 snapshot_seq=2,
                 as_of=T1500,
@@ -193,7 +193,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             with pytest.raises(AccessDeniedError):
                 certify_org_reporting_tree_scope(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:ext_claire",
                     snapshot_seq=2,
                     as_of=T1500,
@@ -204,7 +204,7 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
             with pytest.raises(UnsupportedBranchError):
                 certify_org_reporting_tree_scope(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:helena",
                     snapshot_seq=2,
                     as_of=T1500,
@@ -215,18 +215,18 @@ def test_with_recursive_historical_org_reporting_tree_obeys_stop_condition_and_c
                 )
             assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_parent_oracle(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Nested group hierarchy history + visible-only SQL WITH RECURSIVE project graph."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, toks = meridian_world_factory(conn)
+        wid, toks = meridian_company_factory(conn)
 
     try:
         priya_tok = toks["actor:priya"]
@@ -234,18 +234,18 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
                 tok_dept = register_group_acl(
-                    cur, world_id=wid, group_id="dept:eng", group_kind="team", display_name="Eng"
+                    cur, company_id=wid, group_id="dept:eng", group_kind="team", display_name="Eng"
                 )
                 tok_sub = register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="team:backend",
                     group_kind="team",
                     display_name="Backend",
                 )
                 register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="space:titan_secret",
                     group_kind="space",
                     display_name="Titan Secret",
@@ -259,7 +259,7 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="gp-1",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -342,7 +342,7 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="gp-2",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -364,12 +364,12 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
                     events=(EventSpec("detached", ("dept:eng",)),),
                 ),
             )
-            EmbedWorker(DeterministicHashEmbeddingProvider()).run_once(conn, world_id=wid)
+            EmbedWorker(DeterministicHashEmbeddingProvider()).run_once(conn, company_id=wid)
 
             # 1. Group hierarchy at (seq=2, 13:00 BEFORE detachment): sees dept:eng + team:backend
             g_before = certify_group_hierarchy_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=2,
                 as_of=T1300,
@@ -385,7 +385,7 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             with pytest.raises(AccessDeniedError):
                 certify_group_hierarchy_scope(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:maya",
                     snapshot_seq=2,
                     as_of=T1500,
@@ -397,7 +397,7 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             # 2. SQL WITH RECURSIVE project_graph: P1 -> Private P2 -> Public P3 stops at P2!
             pg_maya = certify_project_graph_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=2,
                 as_of=T1500,
@@ -412,7 +412,7 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             # Priya CAN see P2_priv -> reaches P3 and matches HIDDEN_BEYOND_PRIV!
             pg_priya = certify_project_graph_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:priya",
                 snapshot_seq=2,
                 as_of=T1500,
@@ -427,7 +427,7 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             # 3. Parent-container oracle closed: Maya probing secret space:titan_secret gets 0 rows!
             oracle_rcpt = certify_project_graph_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=2,
                 as_of=T1500,
@@ -438,25 +438,25 @@ def test_with_recursive_group_hierarchy_and_project_graph_block_private_and_pare
             assert oracle_rcpt.scanned_scope_ids == ()
             assert oracle_rcpt.matched_entity_ids == ()
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #4: Top-K empty never exhaustive; lag reported honestly; 0008 index EXPLAIN."""
     with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="lag-cmp-1",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -483,7 +483,7 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
             # 1. EmbedWorker NOT run yet -> embed_seq=0 < snapshot_seq=1 -> honest lag!
             lag_rcpt = certify_org_reporting_tree_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:helena",
                 snapshot_seq=1,
                 as_of=T1300,
@@ -499,10 +499,10 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
 
             # 2. Run EmbedWorker -> now exhaustive=True & proves_absence=True!
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
             caught_up = certify_org_reporting_tree_scope(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:helena",
                 snapshot_seq=1,
                 as_of=T1300,
@@ -537,7 +537,7 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
             dcur.execute(
                 """
                 INSERT INTO entity_edges (
-                    world_id, src_entity_id, edge_kind, dst_entity_id,
+                    company_id, src_entity_id, edge_kind, dst_entity_id,
                     commit_seq, available_at, superseded_seq, superseded_available_at, is_active
                 )
                 SELECT %s, 'actor:emp_' || gs, 'reports_to', 'actor:mgr_' || (gs %% 200),
@@ -552,7 +552,7 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
                 EXPLAIN (ANALYZE, BUFFERS)
                 SELECT src_entity_id
                   FROM entity_edges
-                 WHERE world_id = %s
+                 WHERE company_id = %s
                    AND dst_entity_id = 'actor:mgr_7'
                    AND edge_kind = 'reports_to'
                    AND is_active = TRUE
@@ -570,4 +570,4 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
             assert "idx_edges_dst_bitemporal" in plan or "dst_entity_id_edge_kind_commit" in plan
             assert "Seq Scan" not in plan
     finally:
-        world_purger(wid)
+        company_purger(wid)

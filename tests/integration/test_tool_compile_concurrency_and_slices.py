@@ -29,13 +29,13 @@ from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe, read_entity_as
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
 @pytest.mark.pg_integration
 def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """P0 regression: stale observed_seq omitting expected_version MUST NOT peek live v2."""
     reg = build_default_registry()
@@ -44,13 +44,13 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         # seq=1 (13:00): public draft v1 visible to Maya
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="p0-v1",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -77,7 +77,7 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="p0-v2-revoke",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -107,7 +107,7 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
         acl_same_as_v1 = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="p0-maya-acl-same",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -125,7 +125,7 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
         acl_attack = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="p0-maya-acl-attack",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -147,7 +147,7 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
         edit_attack = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="p0-maya-edit-attack",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -168,7 +168,7 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
         # Verify doc:budget stayed untouched at v2, private to Priya/Helena, invisible to Maya
         priya_view = read_entity_as(
             conn,
-            world_id=wid,
+            company_id=wid,
             principal_id="actor:priya",
             entity_id="doc:budget",
             snapshot_seq=2,
@@ -178,7 +178,7 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
         assert priya_view.body_text == "Hard ceiling: $145,000"
         assert (
             observe(
-                conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1400
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1400
             ).records
             == ()
         )
@@ -187,19 +187,19 @@ def test_stale_observed_seq_cannot_bypass_revocation_or_copy_secret_v2(
 @pytest.mark.pg_integration
 def test_concurrent_two_thread_same_path_and_same_doc_execute_tool_races(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """P0 concurrency: PG UNIQUE path index + optimistic lock allow exactly 1 winner per race."""
     reg = build_default_registry()
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as setup_conn:
-        wid, _ = meridian_world_factory(setup_conn)
+        wid, _ = meridian_company_factory(setup_conn)
         # Seed shared doc for Race B
         seed = execute_tool(
             setup_conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="race-seed",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -223,7 +223,7 @@ def test_concurrent_two_thread_same_path_and_same_doc_execute_tool_races(
             rec = execute_tool(
                 tconn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=cmd_id,
                     worker_epoch=1,
                     actor_id=actor_id,
@@ -265,7 +265,7 @@ def test_concurrent_two_thread_same_path_and_same_doc_execute_tool_races(
             rec = execute_tool(
                 tconn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=cmd_id,
                     worker_epoch=1,
                     actor_id=actor_id,
@@ -293,7 +293,7 @@ def test_concurrent_two_thread_same_path_and_same_doc_execute_tool_races(
 @pytest.mark.pg_integration
 def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chunks(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Distinct spaces may share /Plan.md; same space rejects; doc edits keep parent_title."""
     reg = build_default_registry()
@@ -301,18 +301,18 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
         with conn.transaction(), conn.cursor() as cur:
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:meridian",
                 group_kind="space",
                 display_name="Project Meridian",
             )
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="space:apollo",
                 group_kind="space",
                 display_name="Project Apollo",
@@ -322,7 +322,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
             add = execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=f"sp-add-{idx}",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -339,7 +339,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
         m_doc = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="sp-doc-m",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -360,7 +360,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
         a_doc = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="sp-doc-a",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -384,7 +384,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
         dup_m = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="sp-doc-m-dup",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -408,7 +408,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
         upd = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="sp-doc-m-v2",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -429,7 +429,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
                 """
                 SELECT parent_title
                   FROM search_chunks
-                 WHERE world_id = %s AND entity_id = 'doc:m_plan' AND version = 2
+                 WHERE company_id = %s AND entity_id = 'doc:m_plan' AND version = 2
                 """,
                 (wid,),
             )
@@ -439,7 +439,7 @@ def test_cross_space_same_path_coexists_and_parent_title_preserved_in_search_chu
 @pytest.mark.pg_integration
 def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_conflict(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Verify read_record on private/deleted docs, audit flag, inactive/missing actor, conflict."""
     reg = build_default_registry()
@@ -447,13 +447,13 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
     t1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         # Seed private doc, deleted doc, private message, and reworked approval_request
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="edge-seed-1",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -498,7 +498,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
         commit_command(
             conn,
             KernelCommand(
-                world_id=wid,
+                company_id=wid,
                 command_id="edge-del-2",
                 worker_epoch=1,
                 actor_id="actor:priya",
@@ -528,7 +528,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
             res = execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=cid,
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -548,7 +548,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
                 """
                 SELECT command_id, is_measurable_act
                   FROM action_ledger
-                 WHERE world_id = %s AND command_id IN ('rd-priv', 'rd-del')
+                 WHERE company_id = %s AND command_id IN ('rd-priv', 'rd-del')
                  ORDER BY command_id ASC
                 """,
                 (wid,),
@@ -559,7 +559,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
         no_audit = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="no-audit-cmd",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -577,7 +577,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
                 """
                 SELECT count(*)
                   FROM action_ledger
-                 WHERE world_id = %s AND command_id = 'no-audit-cmd'
+                 WHERE company_id = %s AND command_id = 'no-audit-cmd'
                 """,
                 (wid,),
             )
@@ -587,7 +587,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
         msg_oracle = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="oracle-msg",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -610,7 +610,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
         req_self = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="req-helena-self",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -629,7 +629,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
                 """
                 UPDATE actors
                    SET is_active = FALSE
-                 WHERE world_id = %s AND actor_id = 'actor:lucas'
+                 WHERE company_id = %s AND actor_id = 'actor:lucas'
                 """,
                 (wid,),
             )
@@ -637,7 +637,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
             res = execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id=cid,
                     worker_epoch=1,
                     actor_id=aid,
@@ -654,7 +654,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
         first = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-tamper-id",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -669,7 +669,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
         replay = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="cmd-tamper-id",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -689,7 +689,7 @@ def test_read_record_deleted_private_audit_flag_inactive_actor_and_command_confl
             execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="cmd-tamper-id",
                     worker_epoch=1,
                     actor_id="actor:maya",

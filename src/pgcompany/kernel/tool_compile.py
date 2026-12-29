@@ -2,7 +2,7 @@
 
 Executes every Agent tool call through a strict, zero-LLM three-step pipeline:
 1. Short ``SET LOCAL TRANSACTION READ ONLY`` pre-check transaction:
-   - Loads trusted world metadata and trusted ``ActorIdentity`` from PostgreSQL.
+   - Loads trusted company metadata and trusted ``ActorIdentity`` from PostgreSQL.
    - Rejects forbidden raw CRUD tools, unknown tools, and unauthorized tools.
    - Resolves layered ``ToolShellProfile`` aliases and strips all spoofable system keys.
    - Runs ``DomainPack.compile_tool(ctx, canonical_name, clean_args)`` inside the read-only
@@ -14,10 +14,10 @@ Executes every Agent tool call through a strict, zero-LLM three-step pipeline:
    - Business rejections (compile-time or ``VersionConflictError`` /
      ``ReservationConflictError``) -> records an audit row in ``action_ledger``
      (``action_status='rejected', commit_seq=NULL``) inside an independent short write
-     transaction without ever advancing ``worlds.current_commit_seq``.
+     transaction without ever advancing ``companies.current_commit_seq``.
    - Valid writes / long actions -> delegates to ``kernel.commit.commit_command()``.
    - Infrastructure / fencing / tampering errors (``StaleEpochError``,
-     ``WorldNotWritableError``, ``CommandConflictError``, ``AuthorizationUnavailableError``,
+     ``CompanyNotWritableError``, ``CommandConflictError``, ``AuthorizationUnavailableError``,
      ``UnsupportedBranchError``) propagate unmasked (never disguised as business rejections).
 """
 
@@ -34,6 +34,7 @@ from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.kernel import (
     ActorKind,
     CommandConflictError,
+    CompanyNotWritableError,
     KernelCommand,
     ObligationKind,
     ObligationState,
@@ -44,7 +45,6 @@ from pgcompany.contracts.kernel import (
     StaleEpochError,
     UnsupportedBranchError,
     VersionConflictError,
-    WorldNotWritableError,
 )
 from pgcompany.contracts.observation import (
     NEUTRAL_UNAVAILABLE_MESSAGE,
@@ -98,8 +98,8 @@ class KernelCompileContext:
         self._branch = branch
 
     @property
-    def world_id(self) -> UUID:
-        return self._request.world_id
+    def company_id(self) -> UUID:
+        return self._request.company_id
 
     @property
     def command_id(self) -> str:
@@ -126,7 +126,7 @@ class KernelCompileContext:
         return self._request.origin_kind
 
     def resolve_recipient(self, ref: str) -> RecipientResolution:
-        rows = tool_queries.resolve_recipient_rows(self._cur, world_id=self.world_id, ref=ref)
+        rows = tool_queries.resolve_recipient_rows(self._cur, company_id=self.company_id, ref=ref)
         if not rows:
             return RecipientResolution(status="not_found", query=ref)
         if len(rows) > 1:
@@ -147,7 +147,7 @@ class KernelCompileContext:
         try:
             return read_entity_as(
                 self._conn,
-                world_id=self.world_id,
+                company_id=self.company_id,
                 principal_id=self._actor.actor_id,
                 entity_id=entity_id,
                 snapshot_seq=self.observed_seq,
@@ -165,7 +165,7 @@ class KernelCompileContext:
             return None
         row = tool_queries.fetch_entity_version_row(
             self._cur,
-            world_id=self.world_id,
+            company_id=self.company_id,
             entity_id=entity_id,
             version=rec.version,
         )
@@ -189,7 +189,7 @@ class KernelCompileContext:
 
     def entity_exists_any_version(self, entity_id: str) -> bool:
         return tool_queries.entity_exists_any_version(
-            self._cur, world_id=self.world_id, entity_id=entity_id
+            self._cur, company_id=self.company_id, entity_id=entity_id
         )
 
     def has_case_insensitive_path_conflict(
@@ -201,7 +201,7 @@ class KernelCompileContext:
     ) -> bool:
         return tool_queries.has_case_insensitive_path_conflict(
             self._cur,
-            world_id=self.world_id,
+            company_id=self.company_id,
             normalized_path=path,
             exclude_entity_id=exclude_entity_id,
             parent_entity_id=parent_entity_id,
@@ -209,12 +209,12 @@ class KernelCompileContext:
 
     def get_group_info(self, group_id: str) -> GroupInfo | None:
         row = tool_queries.fetch_group_info_row(
-            self._cur, world_id=self.world_id, group_id=group_id
+            self._cur, company_id=self.company_id, group_id=group_id
         )
         if row is None:
             return None
         return GroupInfo(
-            world_id=self.world_id,
+            company_id=self.company_id,
             group_id=str(row[0]),
             group_kind=cast(GroupKind, str(row[1])),
             display_name=str(row[2]),
@@ -225,7 +225,7 @@ class KernelCompileContext:
     def is_actor_in_group(self, actor_id: str, group_id: str) -> bool:
         return tool_queries.is_actor_in_group_bitemporal(
             self._cur,
-            world_id=self.world_id,
+            company_id=self.company_id,
             actor_id=actor_id,
             group_id=group_id,
             snapshot_seq=self.observed_seq,
@@ -234,18 +234,18 @@ class KernelCompileContext:
 
     def get_actor_token(self, actor_id: str) -> int | None:
         return tool_queries.fetch_acl_token_by_key(
-            self._cur, world_id=self.world_id, token_key=actor_id
+            self._cur, company_id=self.company_id, token_key=actor_id
         )
 
     def get_internal_token(self) -> int | None:
         return tool_queries.fetch_acl_token_by_key(
-            self._cur, world_id=self.world_id, token_key=INTERNAL_TOKEN_KEY
+            self._cur, company_id=self.company_id, token_key=INTERNAL_TOKEN_KEY
         )
 
     def freeze_mail_group_tokens(self, group_id: str) -> tuple[int, ...]:
         return freeze_mail_group_recipient_tokens(
             self._cur,
-            world_id=self.world_id,
+            company_id=self.company_id,
             group_ids=(group_id,),
             extra_actor_ids=(),
             snapshot_seq=self.observed_seq,
@@ -254,7 +254,7 @@ class KernelCompileContext:
 
     def fetch_obligation(self, obligation_id: str) -> ObligationSnapshot | None:
         row = tool_queries.fetch_obligation_row(
-            self._cur, world_id=self.world_id, obligation_id=obligation_id
+            self._cur, company_id=self.company_id, obligation_id=obligation_id
         )
         if row is None:
             return None
@@ -278,8 +278,8 @@ def _assert_trusted_command_invariants(
     actor: ActorIdentity,
 ) -> None:
     """Defense-in-depth: prevent any DomainPack from forging kernel-trusted metadata."""
-    if command.world_id != request.world_id:
-        raise ValueError("Compiled KernelCommand forged world_id")
+    if command.company_id != request.company_id:
+        raise ValueError("Compiled KernelCommand forged company_id")
     if command.command_id != request.command_id:
         raise ValueError("Compiled KernelCommand forged command_id")
     if command.worker_epoch != request.worker_epoch:
@@ -315,7 +315,7 @@ def _record_rejected_audit(
     with conn.transaction(), conn.cursor() as cur:
         kernel_repo.insert_rejected_action_ledger_row(
             cur,
-            world_id=request.world_id,
+            company_id=request.company_id,
             actor_id=request.actor_id,
             actor_kind=actor_kind,
             tool_name=canonical_tool_name,
@@ -326,9 +326,9 @@ def _record_rejected_audit(
         )
 
 
-def _build_actor_identity(world_id: UUID, row: tuple[Any, ...]) -> ActorIdentity:
+def _build_actor_identity(company_id: UUID, row: tuple[Any, ...]) -> ActorIdentity:
     return ActorIdentity(
-        world_id=world_id,
+        company_id=company_id,
         actor_id=str(row[0]),
         actor_kind=cast(ActorKind, str(row[1])),
         display_name=str(row[2]),
@@ -342,27 +342,29 @@ def _build_actor_identity(world_id: UUID, row: tuple[Any, ...]) -> ActorIdentity
 def load_session_bootstrap_cur(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
 ) -> tuple[str, ActorIdentity]:
     """Load ``(domain_pack, ActorIdentity)`` using an existing read-only cursor."""
-    world_meta = tool_queries.fetch_world_tool_meta(cur, world_id=world_id)
-    if world_meta is None:
-        raise WorldNotWritableError(f"World {world_id} does not exist")
-    domain_pack_id = world_meta[0]
-    actor_row = tool_queries.fetch_actor_identity_row(cur, world_id=world_id, actor_id=principal_id)
+    company_meta = tool_queries.fetch_company_tool_meta(cur, company_id=company_id)
+    if company_meta is None:
+        raise CompanyNotWritableError(f"Company {company_id} does not exist")
+    domain_pack_id = company_meta[0]
+    actor_row = tool_queries.fetch_actor_identity_row(
+        cur, company_id=company_id, actor_id=principal_id
+    )
     if actor_row is None:
-        raise ValueError(f"Actor {principal_id!r} does not exist in world {world_id}")
-    actor = _build_actor_identity(world_id, actor_row)
+        raise ValueError(f"Actor {principal_id!r} does not exist in company {company_id}")
+    actor = _build_actor_identity(company_id, actor_row)
     if not actor.is_active:
-        raise ValueError(f"Actor {principal_id!r} is inactive in world {world_id}")
+        raise ValueError(f"Actor {principal_id!r} is inactive in company {company_id}")
     return domain_pack_id, actor
 
 
 def load_session_bootstrap(
     conn: psycopg.Connection[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     principal_id: str,
 ) -> tuple[str, ActorIdentity]:
     """Load ``(domain_pack, ActorIdentity)`` inside a short ``READ ONLY`` transaction.
@@ -371,7 +373,7 @@ def load_session_bootstrap(
     """
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
-        return load_session_bootstrap_cur(cur, world_id=world_id, principal_id=principal_id)
+        return load_session_bootstrap_cur(cur, company_id=company_id, principal_id=principal_id)
 
 
 def execute_tool(
@@ -403,23 +405,23 @@ def execute_tool(
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
 
-        world_meta = tool_queries.fetch_world_tool_meta(cur, world_id=request.world_id)
-        if world_meta is None:
-            raise WorldNotWritableError(f"World {request.world_id} does not exist")
-        domain_pack_id, lifecycle_state, current_epoch, _current_seq = world_meta
+        company_meta = tool_queries.fetch_company_tool_meta(cur, company_id=request.company_id)
+        if company_meta is None:
+            raise CompanyNotWritableError(f"Company {request.company_id} does not exist")
+        domain_pack_id, lifecycle_state, current_epoch, _current_seq = company_meta
 
         pack = registry.get(domain_pack_id)
         actor_row = tool_queries.fetch_actor_identity_row(
-            cur, world_id=request.world_id, actor_id=request.actor_id
+            cur, company_id=request.company_id, actor_id=request.actor_id
         )
         if actor_row is not None:
-            actor = _build_actor_identity(request.world_id, actor_row)
+            actor = _build_actor_identity(request.company_id, actor_row)
             actor_kind_for_audit = actor.actor_kind
 
         if is_forbidden_crud_tool_name(request.tool_name):
             # Enforce write fencing before auditing so stale zombie workers still fail fenced.
             if request.worker_epoch != current_epoch:
-                raise StaleEpochError(request.world_id, request.worker_epoch, current_epoch)
+                raise StaleEpochError(request.company_id, request.worker_epoch, current_epoch)
             compiled = CompiledToolAction.reject(
                 ERR_FORBIDDEN_CRUD_TOOL,
                 "Raw CRUD tools are forbidden",
@@ -428,7 +430,7 @@ def execute_tool(
             resolved = profile.resolve_exposed_call(request.tool_name, pack.canonical_tools())
             if resolved is None:
                 if request.worker_epoch != current_epoch:
-                    raise StaleEpochError(request.world_id, request.worker_epoch, current_epoch)
+                    raise StaleEpochError(request.company_id, request.worker_epoch, current_epoch)
                 compiled = CompiledToolAction.reject(
                     ERR_UNKNOWN_TOOL,
                     f"Unknown tool {request.tool_name!r}",
@@ -440,11 +442,14 @@ def execute_tool(
 
                 if canonical_spec.kind in ("write", "long_action"):
                     if lifecycle_state not in DEFAULT_WRITABLE_STATES:
-                        raise WorldNotWritableError(
-                            f"World {request.world_id} is in non-writable state {lifecycle_state!r}"
+                        raise CompanyNotWritableError(
+                            f"Company {request.company_id} is in non-writable state "
+                            f"{lifecycle_state!r}"
                         )
                     if request.worker_epoch != current_epoch:
-                        raise StaleEpochError(request.world_id, request.worker_epoch, current_epoch)
+                        raise StaleEpochError(
+                            request.company_id, request.worker_epoch, current_epoch
+                        )
 
                 if actor is None or not pack.is_tool_authorized(actor, canonical_spec):
                     compiled = CompiledToolAction.reject(
@@ -458,7 +463,7 @@ def execute_tool(
                     if canonical_spec.kind in ("write", "long_action"):
                         request_digest = canonical_sha256(
                             {
-                                "world_id": request.world_id,
+                                "company_id": request.company_id,
                                 "actor_id": actor.actor_id,
                                 "origin_kind": request.origin_kind,
                                 "observed_seq": request.observed_seq,
@@ -468,7 +473,7 @@ def execute_tool(
                             }
                         )
                         existing_row = tool_queries.fetch_command_receipt_row(
-                            cur, world_id=request.world_id, command_id=request.command_id
+                            cur, company_id=request.company_id, command_id=request.command_id
                         )
                         if existing_row is not None:
                             stored_status = cast(ReceiptStatus, str(existing_row[0]))
@@ -488,7 +493,7 @@ def execute_tool(
                                     "a different canonical tool payload"
                                 )
                             replayed_receipt = ToolExecutionReceipt(
-                                world_id=request.world_id,
+                                company_id=request.company_id,
                                 command_id=request.command_id,
                                 canonical_tool_name=canonical_tool_name,
                                 exposed_tool_name=exposed_tool_name,
@@ -518,7 +523,7 @@ def execute_tool(
         if compiled.read_result is None:
             raise RuntimeError("CompiledToolAction(kind='read_result') missing read_result")
         return ToolExecutionReceipt(
-            world_id=request.world_id,
+            company_id=request.company_id,
             command_id=request.command_id,
             canonical_tool_name=canonical_tool_name,
             exposed_tool_name=exposed_tool_name,
@@ -540,7 +545,7 @@ def execute_tool(
                 is_measurable_act=compiled.is_measurable_act,
             )
         return ToolExecutionReceipt(
-            world_id=request.world_id,
+            company_id=request.company_id,
             command_id=request.command_id,
             canonical_tool_name=canonical_tool_name,
             exposed_tool_name=exposed_tool_name,
@@ -579,7 +584,7 @@ def execute_tool(
                 is_measurable_act=compiled.is_measurable_act,
             )
         return ToolExecutionReceipt(
-            world_id=request.world_id,
+            company_id=request.company_id,
             command_id=request.command_id,
             canonical_tool_name=canonical_tool_name,
             exposed_tool_name=exposed_tool_name,
@@ -600,7 +605,7 @@ def execute_tool(
                 is_measurable_act=compiled.is_measurable_act,
             )
         return ToolExecutionReceipt(
-            world_id=request.world_id,
+            company_id=request.company_id,
             command_id=request.command_id,
             canonical_tool_name=canonical_tool_name,
             exposed_tool_name=exposed_tool_name,
@@ -621,7 +626,7 @@ def execute_tool(
                 is_measurable_act=compiled.is_measurable_act,
             )
         return ToolExecutionReceipt(
-            world_id=request.world_id,
+            company_id=request.company_id,
             command_id=request.command_id,
             canonical_tool_name=canonical_tool_name,
             exposed_tool_name=exposed_tool_name,
@@ -636,7 +641,7 @@ def execute_tool(
     merged_result = {**cmd_receipt.result, **compiled.extra_result}
     merged_result.pop("_tool_request_sha256", None)
     return ToolExecutionReceipt(
-        world_id=cmd_receipt.world_id,
+        company_id=cmd_receipt.company_id,
         command_id=cmd_receipt.command_id,
         canonical_tool_name=canonical_tool_name,
         exposed_tool_name=exposed_tool_name,

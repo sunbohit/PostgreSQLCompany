@@ -1,4 +1,4 @@
-"""Fast pooled PostgreSQL fixtures with guaranteed per-world purge for TC-10 (< 3 s SLA)."""
+"""Fast pooled PostgreSQL fixtures with guaranteed per-company purge for TC-10 (< 3 s SLA)."""
 
 from __future__ import annotations
 
@@ -19,19 +19,19 @@ from pgcompany.domains import build_default_registry
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.store.pool import create_sync_pool
 from tests.acceptance.golden_fixture import (
-    GoldenWorldInfo,
-    build_meridian_world,
-    clone_meridian_world,
+    GoldenCompanyInfo,
+    build_meridian_company,
+    clone_meridian_company,
 )
 
 T = TypeVar("T")
 
-_WORLD_TABLES: tuple[str, ...] = (
+_COMPANY_TABLES: tuple[str, ...] = (
     "llm_usage_buckets",
-    "world_snapshots",
+    "company_snapshots",
     "task_cases",
     "jobs",
-    "world_index_watermarks",
+    "company_index_watermarks",
     "search_chunks",
     "capacity_reservations",
     "action_ledger",
@@ -51,7 +51,7 @@ _WORLD_TABLES: tuple[str, ...] = (
     "group_memberships",
     "org_groups",
     "actors",
-    "worlds",
+    "companies",
 )
 
 
@@ -107,18 +107,18 @@ def _golden_template_and_tracker(
     acc_pool: ConnectionPool[Any],
     acc_db_cfg: DatabaseConfig,
     acc_registry: DomainPackRegistry,
-) -> Iterator[tuple[GoldenWorldInfo, list[uuid.UUID]]]:
-    """Build ONE authentic 12-step world via execute_tool/commit_command; batch-purge at end."""
+) -> Iterator[tuple[GoldenCompanyInfo, list[uuid.UUID]]]:
+    """Build ONE authentic 12-step company via execute_tool/commit_command; batch-purge at end."""
     with acc_pool.connection() as conn:
-        template = build_meridian_world(conn, registry=acc_registry)
-    all_worlds: list[uuid.UUID] = [template.world_id]
+        template = build_meridian_company(conn, registry=acc_registry)
+    all_companies: list[uuid.UUID] = [template.company_id]
     try:
-        yield template, all_worlds
-        # Assert immutable read-only template world was NEVER mutated by any read-only test!
+        yield template, all_companies
+        # Assert immutable read-only template company was NEVER mutated by any read-only test!
         with acc_pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT current_commit_seq, current_epoch FROM worlds WHERE world_id = %s",
-                (template.world_id,),
+                "SELECT current_commit_seq, current_epoch FROM companies WHERE company_id = %s",
+                (template.company_id,),
             )
             assert cur.fetchone() == (12, 1)
     finally:
@@ -129,33 +129,35 @@ def _golden_template_and_tracker(
             aconn.cursor() as cur,
         ):
             cur.execute("SET LOCAL session_replication_role = 'replica'")
-            for tbl in _WORLD_TABLES:
+            for tbl in _COMPANY_TABLES:
                 cur.execute(
-                    sql.SQL("DELETE FROM {} WHERE world_id = ANY(%s)").format(sql.Identifier(tbl)),
-                    (all_worlds,),
+                    sql.SQL("DELETE FROM {} WHERE company_id = ANY(%s)").format(
+                        sql.Identifier(tbl)
+                    ),
+                    (all_companies,),
                 )
 
 
 @pytest.fixture
-def golden_readonly_world(
-    _golden_template_and_tracker: tuple[GoldenWorldInfo, list[uuid.UUID]],
-) -> GoldenWorldInfo:
-    """Immutable 12-step world shared strictly by pure read-only acceptance tests."""
+def golden_readonly_company(
+    _golden_template_and_tracker: tuple[GoldenCompanyInfo, list[uuid.UUID]],
+) -> GoldenCompanyInfo:
+    """Immutable 12-step company shared strictly by pure read-only acceptance tests."""
     return _golden_template_and_tracker[0]
 
 
 @pytest.fixture
-def golden_world_builder(
+def golden_company_builder(
     acc_pool: ConnectionPool[Any],
-    _golden_template_and_tracker: tuple[GoldenWorldInfo, list[uuid.UUID]],
-) -> Callable[..., GoldenWorldInfo]:
+    _golden_template_and_tracker: tuple[GoldenCompanyInfo, list[uuid.UUID]],
+) -> Callable[..., GoldenCompanyInfo]:
     """Return a fast (~25ms) isolated single-transaction clone per test case."""
-    template, all_worlds = _golden_template_and_tracker
+    template, all_companies = _golden_template_and_tracker
 
-    def _build(**kwargs: Any) -> GoldenWorldInfo:
+    def _build(**kwargs: Any) -> GoldenCompanyInfo:
         with acc_pool.connection() as conn:
-            info = clone_meridian_world(conn, template, **kwargs)
-        all_worlds.append(info.world_id)
+            info = clone_meridian_company(conn, template, **kwargs)
+        all_companies.append(info.company_id)
         return info
 
     return _build

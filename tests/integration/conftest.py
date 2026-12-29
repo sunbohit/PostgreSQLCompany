@@ -1,4 +1,4 @@
-"""Shared PostgreSQL integration fixtures with isolated per-world teardown (zero zombie rows)."""
+"""Shared PostgreSQL integration fixtures with isolated per-company teardown (zero zombie rows)."""
 
 from __future__ import annotations
 
@@ -16,12 +16,12 @@ from psycopg.types.json import Jsonb
 from pgcompany.contracts.config import DatabaseConfig
 from pgcompany.kernel.acl import register_actor_acl
 
-_WORLD_SCOPED_TABLES: tuple[str, ...] = (
+_COMPANY_SCOPED_TABLES: tuple[str, ...] = (
     "llm_usage_buckets",
-    "world_snapshots",
+    "company_snapshots",
     "task_cases",
     "jobs",
-    "world_index_watermarks",
+    "company_index_watermarks",
     "search_chunks",
     "capacity_reservations",
     "action_ledger",
@@ -41,11 +41,11 @@ _WORLD_SCOPED_TABLES: tuple[str, ...] = (
     "group_memberships",
     "org_groups",
     "actors",
-    "worlds",
+    "companies",
 )
 
 _ALL_28_CORE_TABLES: tuple[str, ...] = (
-    *_WORLD_SCOPED_TABLES,
+    *_COMPANY_SCOPED_TABLES,
     "query_embedding_cache",
     "blob_objects",
     "parsed_artifact_cache",
@@ -91,8 +91,8 @@ def get_test_db_config() -> DatabaseConfig:
     )
 
 
-def purge_test_world(cfg: DatabaseConfig, world_id: uuid.UUID) -> None:
-    """Purge a single synthetic test world via admin direct DSN so local runs leave 0 zombie rows.
+def purge_test_company(cfg: DatabaseConfig, company_id: uuid.UUID) -> None:
+    """Purge a single synthetic test company via admin direct DSN so local runs leave 0 zombie rows.
 
     Uses superuser-only ``session_replication_role = 'replica'`` strictly inside the test cleanup
     transaction; application role ``pgcompany_app`` never has permission to bypass triggers.
@@ -103,10 +103,10 @@ def purge_test_world(cfg: DatabaseConfig, world_id: uuid.UUID) -> None:
         admin_conn.cursor() as cur,
     ):
         cur.execute("SET LOCAL session_replication_role = 'replica'")
-        for tbl in _WORLD_SCOPED_TABLES:
+        for tbl in _COMPANY_SCOPED_TABLES:
             cur.execute(
-                sql.SQL("DELETE FROM {} WHERE world_id = %s").format(sql.Identifier(tbl)),
-                (world_id,),
+                sql.SQL("DELETE FROM {} WHERE company_id = %s").format(sql.Identifier(tbl)),
+                (company_id,),
             )
 
 
@@ -116,22 +116,22 @@ def db_cfg() -> DatabaseConfig:
 
 
 @pytest.fixture
-def world_purger(db_cfg: DatabaseConfig) -> Callable[[uuid.UUID], None]:
-    def _purge(world_id: uuid.UUID) -> None:
-        purge_test_world(db_cfg, world_id)
+def company_purger(db_cfg: DatabaseConfig) -> Callable[[uuid.UUID], None]:
+    def _purge(company_id: uuid.UUID) -> None:
+        purge_test_company(db_cfg, company_id)
 
     return _purge
 
 
 @pytest.fixture
-def meridian_world_factory(
+def meridian_company_factory(
     db_cfg: DatabaseConfig,
 ) -> Iterator[Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]]:
-    """Create isolated Project Meridian worlds and purge every created world at test teardown."""
-    created_worlds: list[uuid.UUID] = []
+    """Create isolated Project Meridian companies and purge each created company on teardown."""
+    created_companies: list[uuid.UUID] = []
 
     def _create(conn: psycopg.Connection[Any]) -> tuple[uuid.UUID, dict[str, int]]:
-        world_id = uuid.uuid4()
+        company_id = uuid.uuid4()
         now = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
         actors: list[tuple[str, str, str, str, dict[str, Any]]] = [
             ("actor:daniel", "internal", "Daniel Okafor", "Account Manager", {}),
@@ -164,8 +164,8 @@ def meridian_world_factory(
         with conn.transaction(), conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, sim_clock, horizon_end, schema_version,
                     policy_version, config_json
                 ) VALUES (
@@ -173,29 +173,29 @@ def meridian_world_factory(
                     1, %s, %s, 'v1', 'v1', '{}'::jsonb
                 )
                 """,
-                (world_id, now, now + timedelta(days=7)),
+                (company_id, now, now + timedelta(days=7)),
             )
             for actor_id, kind, name, role_title, profile in actors:
                 cur.execute(
                     """
                     INSERT INTO actors (
-                        world_id, actor_id, actor_kind, display_name, role_title, profile_json
+                        company_id, actor_id, actor_kind, display_name, role_title, profile_json
                     ) VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (world_id, actor_id, kind, name, role_title, Jsonb(profile)),
+                    (company_id, actor_id, kind, name, role_title, Jsonb(profile)),
                 )
                 tokens[actor_id] = register_actor_acl(
                     cur,
-                    world_id=world_id,
+                    company_id=company_id,
                     actor_id=actor_id,
                     actor_kind=kind,  # type: ignore[arg-type]
                     policy_seq=0,
                 )
-        created_worlds.append(world_id)
-        return world_id, tokens
+        created_companies.append(company_id)
+        return company_id, tokens
 
     try:
         yield _create
     finally:
-        for wid in created_worlds:
-            purge_test_world(db_cfg, wid)
+        for wid in created_companies:
+            purge_test_company(db_cfg, wid)

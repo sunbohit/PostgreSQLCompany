@@ -33,9 +33,9 @@ from pgcompany.retrieval import (
 )
 from pgcompany.simulation.observe import observe, read_entity_as
 from pgcompany.store.pool import create_async_pool
-from pgcompany.store.snapshot_fork import fork_world
+from pgcompany.store.snapshot_fork import fork_company
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T1200 = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 T1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -46,19 +46,19 @@ T1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 @pytest.mark.pg_integration
 def test_observe_and_read_entity_close_readonly_txn_and_compose_with_search_and_fork(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
-    """Fix #1: observe()/read_entity_as() leave conn IDLE so search() & fork_world() compose."""
+    """Fix #1: observe()/read_entity_as() leave conn IDLE so search() & fork_company() compose."""
     child_wid: uuid.UUID | None = None
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="obs-tx-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -85,7 +85,7 @@ def test_observe_and_read_entity_close_readonly_txn_and_compose_with_search_and_
 
             # 1. observe() on an idle autocommit=False connection MUST leave conn IDLE!
             env = observe(
-                conn, world_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=T1300
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=T1300
             )
             assert [r.entity_id for r in env.records] == ["doc:compose"]
             assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
@@ -93,7 +93,7 @@ def test_observe_and_read_entity_close_readonly_txn_and_compose_with_search_and_
             # 2. read_entity_as() MUST also leave conn IDLE!
             rec = read_entity_as(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="doc:compose",
                 snapshot_seq=1,
@@ -110,11 +110,11 @@ def test_observe_and_read_entity_close_readonly_txn_and_compose_with_search_and_
             assert [h.entity_id for h in sres.hits] == ["doc:compose"]
             assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
 
-            # 4. fork_world() right after observe() succeeds cleanly (zero leftover READ COMMITTED)!
-            fres = fork_world(
-                conn, parent_world_id=wid, fork_snapshot_seq=1, record_pre_fork_snapshot=False
+            # 4. fork_company() right after observe() succeeds cleanly (no leftover READ COMMITTED)
+            fres = fork_company(
+                conn, parent_company_id=wid, fork_snapshot_seq=1, record_pre_fork_snapshot=False
             )
-            child_wid = fres.child_world_id
+            child_wid = fres.child_company_id
             assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
 
             # 5. Inside an explicit outer READ ONLY transaction, both still cooperate seamlessly
@@ -122,11 +122,11 @@ def test_observe_and_read_entity_close_readonly_txn_and_compose_with_search_and_
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 cur.execute("SELECT 1")
                 inner_env = observe(
-                    conn, world_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=T1300
+                    conn, company_id=wid, principal_id="actor:maya", snapshot_seq=1, as_of=T1300
                 )
                 inner_rec = read_entity_as(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:maya",
                     entity_id="doc:compose",
                     snapshot_seq=1,
@@ -136,19 +136,19 @@ def test_observe_and_read_entity_close_readonly_txn_and_compose_with_search_and_
                 assert inner_rec.version == 1
     finally:
         if child_wid is not None:
-            world_purger(child_wid)
-        world_purger(wid)
+            company_purger(child_wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_channel(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Fixes #2 & #3: search prunes secret parent container & private docs never flip truncated."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, toks = meridian_world_factory(conn)
+        wid, toks = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             priya_tok = toks["actor:priya"]
@@ -156,7 +156,7 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
             with conn.transaction(), conn.cursor() as cur:
                 register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="space:titan_ma",
                     group_kind="space",
                     display_name="Project Titan Secret M&A",
@@ -167,7 +167,7 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="prn-1",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -209,12 +209,12 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
                     events=(EventSpec("created", ("doc:shared_child", "doc:maya_second")),),
                 ),
             )
-            # seq=2: Priya adds 3 strictly private docs so total world rows (5) > max_rows (2)
+            # seq=2: Priya adds 3 strictly private docs so total company rows (5) > max_rows (2)
             # while Maya's visible count stays 2 <= max_rows (2)!
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="prn-2",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -242,7 +242,7 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="prn-3",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -261,7 +261,7 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
                 ),
             )
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
 
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
@@ -271,7 +271,7 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
 
             # A. Whole-envelope parent pruning parity between observe() and search()!
             obs_maya = observe(
-                conn, world_id=wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1400
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1400
             )
             obs_child = [r for r in obs_maya.records if r.entity_id == "doc:shared_child"][0]
             assert obs_child.parent_entity_id is None
@@ -319,24 +319,24 @@ def test_hybrid_search_prunes_unauthorized_parent_and_blocks_private_count_side_
             assert hist_2.truncated is False
             assert canonical_json_bytes(hist_1.hits) == canonical_json_bytes(hist_2.hits)
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_atomic_group_add_plus_entity_acl_move_preserves_new_member_memory(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Fix #4: same-command group add + ACL move keeps new member's memory & revokes non-member."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
                 titan_tok = register_group_acl(
                     cur,
-                    world_id=wid,
+                    company_id=wid,
                     group_id="space:titan_ma",
                     group_kind="space",
                     display_name="Titan M&A",
@@ -347,7 +347,7 @@ def test_atomic_group_add_plus_entity_acl_move_preserves_new_member_memory(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="mem-ord-1",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -376,7 +376,7 @@ def test_atomic_group_add_plus_entity_acl_move_preserves_new_member_memory(
                     cur.execute(
                         """
                         INSERT INTO actor_memories (
-                            memory_id, world_id, actor_id, memory_kind, content_text,
+                            memory_id, company_id, actor_id, memory_kind, content_text,
                             confidence, observed_seq, observed_at, source_entity_refs
                         ) VALUES (
                             %s, %s, %s, 'episodic', 'Read Deal draft',
@@ -390,7 +390,7 @@ def test_atomic_group_add_plus_entity_acl_move_preserves_new_member_memory(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="mem-ord-2",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -425,34 +425,34 @@ def test_atomic_group_add_plus_entity_acl_move_preserves_new_member_memory(
             )
 
             maya_obs = observe(
-                conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=T1300
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=T1300
             )
             daniel_obs = observe(
-                conn, world_id=wid, principal_id="actor:daniel", snapshot_seq=2, as_of=T1300
+                conn, company_id=wid, principal_id="actor:daniel", snapshot_seq=2, as_of=T1300
             )
             assert [(r.entity_id, r.version) for r in maya_obs.records] == [("doc:deal", 2)]
             assert len(maya_obs.memories) == 1  # Maya's memory SURVIVED!
             assert daniel_obs.records == ()
             assert daniel_obs.memories == ()  # Daniel's memory WAS revoked!
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
-def test_backfill_multiworld_embed_worker_async_pool_and_concurrent_cache_upsert(
+def test_backfill_multicompany_embed_worker_async_pool_and_concurrent_cache_upsert(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
-    """Cover backfill_world_embeddings, global run_once(world_id=None), async pool & cache races."""
+    """Cover backfill_company_embeddings, run_once(company_id=None), async pool & cache races."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid_a, _ = meridian_world_factory(conn)
-        wid_b, _ = meridian_world_factory(conn)
+        wid_a, _ = meridian_company_factory(conn)
+        wid_b, _ = meridian_company_factory(conn)
     unique_model = f"pgcompany-conc-cache-{uuid.uuid4().hex[:8]}"
 
     try:
-        # 1. Cross-world EmbedWorker.run_once(world_id=None) with mixed batch -> embed_wid=None
-        seen_world_ids: list[uuid.UUID | None] = []
+        # 1. Cross-company EmbedWorker.run_once(company_id=None) with mixed batch -> embed_wid=None
+        seen_company_ids: list[uuid.UUID | None] = []
         base_emb = DeterministicHashEmbeddingProvider(model_id=unique_model)
 
         class _SpyProvider:
@@ -460,17 +460,17 @@ def test_backfill_multiworld_embed_worker_async_pool_and_concurrent_cache_upsert
             dimensions = EMBEDDING_DIMENSIONS
 
             def embed_batch(
-                self, texts: Sequence[str], *, world_id: uuid.UUID | None = None
+                self, texts: Sequence[str], *, company_id: uuid.UUID | None = None
             ) -> tuple[tuple[float, ...], ...]:
-                seen_world_ids.append(world_id)
-                return base_emb.embed_batch(texts, world_id=world_id)
+                seen_company_ids.append(company_id)
+                return base_emb.embed_batch(texts, company_id=company_id)
 
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             for wid, tag in ((wid_a, "alpha"), (wid_b, "beta")):
                 commit_command(
                     conn,
                     KernelCommand(
-                        world_id=wid,
+                        company_id=wid,
                         command_id=f"mw-{tag}",
                         worker_epoch=1,
                         actor_id="actor:maya",
@@ -495,19 +495,19 @@ def test_backfill_multiworld_embed_worker_async_pool_and_concurrent_cache_upsert
                 )
 
             rep_global = EmbedWorker(_SpyProvider(), batch_size=16).run_once(
-                conn, world_id=None, max_batches=5
+                conn, company_id=None, max_batches=5
             )
             assert rep_global.chunks_embedded == 2
             assert rep_global.outbox_rows_completed == 2
-            assert set(rep_global.worlds_updated) == {wid_a, wid_b}
-            assert seen_world_ids == [None]
+            assert set(rep_global.companies_updated) == {wid_a, wid_b}
+            assert seen_company_ids == [None]
 
-            # 2. Direct backfill_world_embeddings() on bulk-inserted NULL chunk (no outbox row!)
+            # 2. Direct backfill_company_embeddings() on bulk-inserted NULL chunk (no outbox row!)
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO search_chunks (
-                        world_id, entity_id, version, chunk_ordinal, entity_type,
+                        company_id, entity_id, version, chunk_ordinal, entity_type,
                         owner_actor_id, commit_seq, available_at, acl_tokens,
                         char_start, char_end, title_text, chunk_text
                     ) VALUES (
@@ -520,19 +520,20 @@ def test_backfill_multiworld_embed_worker_async_pool_and_concurrent_cache_upsert
                 )
                 cur.execute(
                     """
-                    UPDATE world_index_watermarks
+                    UPDATE company_index_watermarks
                        SET bm25_seq = 2
-                     WHERE world_id = %s
+                     WHERE company_id = %s
                     """,
                     (wid_a,),
                 )
-            bf_rep = EmbedWorker(base_emb, batch_size=4).backfill_world_embeddings(
-                conn, world_id=wid_a
+            bf_rep = EmbedWorker(base_emb, batch_size=4).backfill_company_embeddings(
+                conn, company_id=wid_a
             )
             assert bf_rep.chunks_embedded == 1
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
+                    "SELECT bm25_seq, embed_seq FROM company_index_watermarks "
+                    "WHERE company_id = %s",
                     (wid_a,),
                 )
                 assert cur.fetchone() == (2, 2)
@@ -589,11 +590,11 @@ def test_backfill_multiworld_embed_worker_async_pool_and_concurrent_cache_upsert
             dconn.cursor() as dcur,
         ):
             dcur.execute("DELETE FROM query_embedding_cache WHERE model_id = %s", (unique_model,))
-        world_purger(wid_a)
-        world_purger(wid_b)
+        company_purger(wid_a)
+        company_purger(wid_b)
 
 
-def _find_same_partition_world_id(
+def _find_same_partition_company_id(
     cur: psycopg.Cursor[Any],
     anchor_wid: uuid.UUID,
 ) -> uuid.UUID:
@@ -625,20 +626,20 @@ def _find_same_partition_world_id(
 @pytest.mark.pg_integration
 def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Co-tenancy in identical HASH partition + seeded random trace vs independent oracle."""
     rng = random.Random(20261229)  # noqa: S311
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid_a, toks_a = meridian_world_factory(conn)
+        wid_a, toks_a = meridian_company_factory(conn)
         with conn.transaction(), conn.cursor() as cur:
-            wid_b = _find_same_partition_world_id(cur, wid_a)
-            # Provision World B in the exact same HASH partition as World A
+            wid_b = _find_same_partition_company_id(cur, wid_a)
+            # Provision Company B in the exact same HASH partition as Company A
             cur.execute(
                 """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, sim_clock, horizon_end, schema_version,
                     policy_version, config_json
                 ) VALUES (
@@ -650,7 +651,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
             )
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-            # Seed 20 distractor entities in World B sharing the EXACT same HASH partition!
+            # Seed 20 distractor entities in Company B sharing the EXACT same HASH partition!
             b_writes = tuple(
                 EntityWrite(
                     f"doc:b_{i}",
@@ -665,7 +666,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid_b,
+                    company_id=wid_b,
                     command_id="b-noise",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -680,18 +681,18 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
                 ),
             )
 
-            # Register nested groups in World A: grp:parent -> grp:child
+            # Register nested groups in Company A: grp:parent -> grp:child
             with conn.transaction(), conn.cursor() as cur:
                 tok_parent = register_group_acl(
                     cur,
-                    world_id=wid_a,
+                    company_id=wid_a,
                     group_id="grp:parent",
                     group_kind="space",
                     display_name="Parent",
                 )
                 tok_child = register_group_acl(
                     cur,
-                    world_id=wid_a,
+                    company_id=wid_a,
                     group_id="grp:child",
                     group_kind="team",
                     display_name="Child",
@@ -710,7 +711,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid_a,
+                    company_id=wid_a,
                     command_id=f"orc-{seq}",
                     worker_epoch=1,
                     actor_id="actor:helena",
@@ -751,7 +752,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
                     commit_command(
                         conn,
                         KernelCommand(
-                            world_id=wid_a,
+                            company_id=wid_a,
                             command_id=f"orc-{seq}",
                             worker_epoch=1,
                             actor_id="actor:helena",
@@ -778,7 +779,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
                     commit_command(
                         conn,
                         KernelCommand(
-                            world_id=wid_a,
+                            company_id=wid_a,
                             command_id=f"orc-{seq}",
                             worker_epoch=1,
                             actor_id="actor:helena",
@@ -810,7 +811,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
                     )
 
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid_a)
+            EmbedWorker(emb).run_once(conn, company_id=wid_a)
             retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
 
             def _oracle_expected(principal: str, snap_s: int, as_of_t: datetime) -> dict[str, int]:
@@ -867,7 +868,7 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
                 expected = _oracle_expected(principal, snap_s, as_of_t)
                 obs = observe(
                     conn,
-                    world_id=wid_a,
+                    company_id=wid_a,
                     principal_id=principal,
                     snapshot_seq=snap_s,
                     as_of=as_of_t,
@@ -886,22 +887,22 @@ def test_same_hash_partition_co_tenancy_and_randomized_bitemporal_acl_oracle(
                         enable_vector=True,
                     ),
                 )
-                # Zero cross-world bleed from same-partition World B AND exact oracle parity!
+                # Zero cross-company bleed from same-partition Company B AND exact oracle parity!
                 assert {h.entity_id: h.version for h in sres.hits} == expected
     finally:
-        world_purger(wid_b)
-        world_purger(wid_a)
+        company_purger(wid_b)
+        company_purger(wid_a)
 
 
 @pytest.mark.pg_integration
 def test_paradedb_adversarial_cjk_unclosed_quotes_metacharacters_and_utf8_char_spans(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Adversarial ParadeDB queries (CJK, unclosed quotes, metachars, long query, UTF-8 spans)."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             utf8_body = (
@@ -912,7 +913,7 @@ def test_paradedb_adversarial_cjk_unclosed_quotes_metacharacters_and_utf8_char_s
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="utf8-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -937,7 +938,7 @@ def test_paradedb_adversarial_cjk_unclosed_quotes_metacharacters_and_utf8_char_s
                 ),
             )
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
             retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
 
             # 1. CJK + hyphenated code recalls doc:cjk with exact Python char_start:char_end span!
@@ -970,4 +971,4 @@ def test_paradedb_adversarial_cjk_unclosed_quotes_metacharacters_and_utf8_char_s
             res_long = retriever.search(conn, RetrievalQuery(wid, "actor:maya", 1, T1300, long_q))
             assert [h.entity_id for h in res_long.hits] == ["doc:cjk"]
     finally:
-        world_purger(wid)
+        company_purger(wid)

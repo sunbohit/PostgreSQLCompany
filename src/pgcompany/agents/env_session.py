@@ -27,9 +27,9 @@ from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.hashing import canonical_json_bytes, canonical_sha256
 from pgcompany.contracts.kernel import (
     CommandConflictError,
+    CompanyNotWritableError,
     StaleEpochError,
     UnsupportedBranchError,
-    WorldNotWritableError,
 )
 from pgcompany.contracts.observation import (
     AuthorizationUnavailableError,
@@ -78,7 +78,7 @@ _INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (
     OSError,
     TimeoutError,
     StaleEpochError,
-    WorldNotWritableError,
+    CompanyNotWritableError,
     CommandConflictError,
     AuthorizationUnavailableError,
     UnsupportedBranchError,
@@ -96,7 +96,7 @@ class EnvSession(Protocol):
         self,
         anchor: TaskAnchor,
         branch: BranchScope | None = None,
-        step_mode: StepMode = "frozen_world",
+        step_mode: StepMode = "frozen_company",
     ) -> ObservationEnvelope: ...
 
     async def step(self, proposal: ActionProposal) -> StepOutcome: ...
@@ -165,7 +165,7 @@ def _format_tool_receipt_text(receipt: ToolExecutionReceipt) -> str:
 
 
 class LocalEnvSession:
-    """Single-machine ``EnvSession`` supporting ``frozen_world`` mode on PostgreSQL 17.
+    """Single-machine ``EnvSession`` supporting ``frozen_company`` mode on PostgreSQL 17.
 
     Async note (TC-P1/TC-P2): Phase 1 executes synchronous ``psycopg`` queries directly inside
     ``async def`` methods for minimal single-machine overhead. High-concurrency Path A rollouts
@@ -256,10 +256,10 @@ class LocalEnvSession:
                 f"anchor.step_mode={anchor.step_mode!r} conflicts with "
                 f"reset(..., step_mode={step_mode!r})"
             )
-        if effective_mode != "frozen_world":
+        if effective_mode != "frozen_company":
             raise NotImplementedError(
                 f"step_mode={effective_mode!r} requires the M3 discrete-event scheduler (TC-14); "
-                "Phase 1 LocalEnvSession supports step_mode='frozen_world'."
+                "Phase 1 LocalEnvSession supports step_mode='frozen_company'."
             )
         if branch is not None and branch.is_isolated:
             raise UnsupportedBranchError(
@@ -271,14 +271,14 @@ class LocalEnvSession:
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 domain_pack_id, actor = load_session_bootstrap_cur(
-                    cur, world_id=anchor.world_id, principal_id=anchor.principal_id
+                    cur, company_id=anchor.company_id, principal_id=anchor.principal_id
                 )
                 visible_tools = self._registry.list_visible_tools(
                     domain_pack_id, actor, shell_profile=self._shell_profile
                 )
                 obs = observe(
                     conn,
-                    world_id=anchor.world_id,
+                    company_id=anchor.company_id,
                     principal_id=anchor.principal_id,
                     snapshot_seq=anchor.snapshot_seq,
                     as_of=anchor.as_of,
@@ -289,7 +289,7 @@ class LocalEnvSession:
                 for rec in obs.records:
                     record_shown_visibility_receipt(
                         conn,
-                        world_id=anchor.world_id,
+                        company_id=anchor.company_id,
                         principal_id=anchor.principal_id,
                         entity_id=rec.entity_id,
                         version=rec.version,
@@ -394,7 +394,7 @@ class LocalEnvSession:
             raise ValueError("tool_call proposal requires tool_name")
         cmd_id = proposal.command_id or f"{self._session_id}:step-{step_idx}"
         req = ToolCallRequest(
-            world_id=anchor.world_id,
+            company_id=anchor.company_id,
             command_id=cmd_id,
             worker_epoch=anchor.worker_epoch,
             actor_id=anchor.principal_id,
@@ -433,7 +433,7 @@ class LocalEnvSession:
                 ):
                     record_shown_visibility_receipt(
                         conn,
-                        world_id=anchor.world_id,
+                        company_id=anchor.company_id,
                         principal_id=anchor.principal_id,
                         entity_id=receipt.result["entity_id"],
                         version=receipt.result["version"],
@@ -447,7 +447,7 @@ class LocalEnvSession:
                         conn.execute("SET LOCAL TRANSACTION READ ONLY")
                         obs = observe(
                             conn,
-                            world_id=anchor.world_id,
+                            company_id=anchor.company_id,
                             principal_id=anchor.principal_id,
                             snapshot_seq=self._current_seq,
                             as_of=anchor.as_of,
@@ -455,7 +455,7 @@ class LocalEnvSession:
                             branch=self._branch,
                         )
                 else:
-                    # Strictly valid in frozen_world (pure read/rejected write leaves slice
+                    # Strictly valid in frozen_company (pure read/rejected write leaves slice
                     # unchanged); must be bypassed once TC-14 enables reactive_sim clock advance.
                     obs = self._last_observation
         except _INFRA_EXCEPTIONS as exc:
@@ -533,13 +533,13 @@ class LocalEnvSession:
     async def verify(self, contract: TaskContract) -> VerificationResult:
         anchor = self._require_active()
         if (
-            contract.anchor.world_id != anchor.world_id
+            contract.anchor.company_id != anchor.company_id
             or contract.anchor.principal_id != anchor.principal_id
             or contract.anchor.snapshot_seq != anchor.snapshot_seq
             or contract.anchor.as_of != anchor.as_of
         ):
             raise ValueError(
-                "TaskContract anchor (world_id, principal_id, snapshot_seq, as_of) "
+                "TaskContract anchor (company_id, principal_id, snapshot_seq, as_of) "
                 "does not match active session anchor"
             )
         state = self.snapshot_state()
@@ -594,7 +594,7 @@ class LocalEnvSession:
         anchor = self._require_active()
         return TrajectoryRecord(
             trajectory_id=trajectory_id or f"traj-{self._session_id}-{task_id}",
-            world_id=anchor.world_id,
+            company_id=anchor.company_id,
             domain_pack=self._domain_pack,
             split_tag=anchor.split_tag,
             data_provenance=anchor.data_provenance,

@@ -145,9 +145,9 @@ def test_deterministic_hash_embeddings_and_rerank_client_guards() -> None:
         model_id = "bad"
 
         def rerank(
-            self, query: str, documents: object, *, top_k: int, world_id: object = None
+            self, query: str, documents: object, *, top_k: int, company_id: object = None
         ) -> tuple[RerankScore, ...]:
-            del query, documents, top_k, world_id
+            del query, documents, top_k, company_id
             return (RerankScore(index=99, score=1.0),)
 
     with pytest.raises(ValueError, match="out-of-range"):
@@ -233,7 +233,7 @@ def test_adversarial_query_compiler_cjk_unclosed_quotes_metacharacters_and_lru_e
     assert matches_exact_phrases("合同审批", "已签署 HP 设备 2601 批次", p_cjk) is False
 
     # 3. Tantivy / SQL metacharacters stay 100% inside bind params (zero SQL interpolation)
-    p_meta = parse_search_query("foo:bar AND (baz OR *) [1 TO 9] \\ ' DROP TABLE worlds;")
+    p_meta = parse_search_query("foo:bar AND (baz OR *) [1 TO 9] \\ ' DROP TABLE companies;")
     sql_m, params_m = build_paradedb_query_sql(p_meta)
     assert "DROP" not in sql_m
     assert "'" not in sql_m.replace("'title_text'", "").replace("'chunk_text'", "")

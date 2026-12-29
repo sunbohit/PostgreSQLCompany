@@ -110,9 +110,9 @@ class DeterministicHashEmbeddingProvider:
         self,
         texts: Sequence[str],
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[tuple[float, ...], ...]:
-        del world_id
+        del company_id
         return tuple(self._embed_one(t) for t in texts)
 
 
@@ -166,9 +166,9 @@ class LocalONNXEmbeddingProvider:
         self,
         texts: Sequence[str],
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[tuple[float, ...], ...]:
-        del world_id
+        del company_id
         if not texts:
             return ()
         encodings = self._tokenizer.encode_batch(list(texts))
@@ -306,13 +306,13 @@ class QueryEmbeddingCache:
         conn: psycopg.Connection[Any],
         normalized_query: str,
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
         allow_pg_write: bool = True,
     ) -> str:
         """Tier 3: invoke ``EmbeddingProvider`` outside retrieval txn and persist to PG cache."""
         model_id = self._provider.model_id
         q_sha = _sha256_hex(normalized_query)
-        vectors = self._provider.embed_batch([normalized_query], world_id=world_id)
+        vectors = self._provider.embed_batch([normalized_query], company_id=company_id)
         if len(vectors) != 1:
             raise EmbeddingDimensionError(
                 f"EmbeddingProvider returned {len(vectors)} vectors for 1 query"
@@ -350,7 +350,7 @@ class QueryEmbeddingCache:
         conn: psycopg.Connection[Any],
         normalized_query: str,
         *,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
         allow_pg_write: bool = True,
     ) -> tuple[str, QueryCacheLayer]:
         """Resolve a query's ``HALFVEC(384)`` literal via L1 LRU -> L2 PG -> provider."""
@@ -371,7 +371,7 @@ class QueryEmbeddingCache:
         lit = self.compute_and_store(
             conn,
             normalized_query,
-            world_id=world_id,
+            company_id=company_id,
             allow_pg_write=allow_pg_write,
         )
         return lit, "computed"
@@ -390,9 +390,9 @@ class DisabledRerankProvider:
         documents: Sequence[str],
         *,
         top_k: int,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[RerankScore, ...]:
-        del query, world_id
+        del query, company_id
         limit = max(0, min(top_k, len(documents)))
         return tuple(RerankScore(index=i, score=float(limit - i)) for i in range(limit))
 
@@ -417,9 +417,9 @@ class LexicalCrossRerankProvider:
         documents: Sequence[str],
         *,
         top_k: int,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[RerankScore, ...]:
-        del world_id
+        del company_id
         if not documents or top_k <= 0:
             return ()
         parsed = parse_search_query(query)
@@ -469,11 +469,11 @@ class RerankClient:
         documents: Sequence[str],
         *,
         top_k: int,
-        world_id: UUID | None = None,
+        company_id: UUID | None = None,
     ) -> tuple[RerankScore, ...]:
         if not self._enabled or self._provider is None or not documents or top_k <= 0:
             return ()
-        raw = self._provider.rerank(query, documents, top_k=top_k, world_id=world_id)
+        raw = self._provider.rerank(query, documents, top_k=top_k, company_id=company_id)
         seen: set[int] = set()
         validated: list[RerankScore] = []
         for item in raw:

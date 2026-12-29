@@ -27,13 +27,13 @@ from pgcompany.kernel.acl import INTERNAL_TOKEN_ID
 from pgcompany.kernel.commit import commit_command
 from pgcompany.simulation.observe import observe, read_entity_as
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
 def _publish(
     conn: psycopg.Connection[Any],
     *,
-    world_id: uuid.UUID,
+    company_id: uuid.UUID,
     cmd_id: str,
     actor_id: str,
     observed_seq: int,
@@ -45,7 +45,7 @@ def _publish(
     commit_command(
         conn,
         KernelCommand(
-            world_id=world_id,
+            company_id=company_id,
             command_id=cmd_id,
             worker_epoch=1,
             actor_id=actor_id,
@@ -65,7 +65,7 @@ def _publish(
 @pytest.mark.pg_integration
 def test_historical_bitemporal_revocation_never_falls_back_to_v1(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Force BITEMPORAL_OBSERVE_SQL (seq=2 < current_commit_seq=3) after revocation."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -74,12 +74,12 @@ def test_historical_bitemporal_revocation_never_falls_back_to_v1(
     t1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         # seq=1: v1 public (@internal)
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="c1",
             actor_id="actor:priya",
             observed_seq=0,
@@ -94,7 +94,7 @@ def test_historical_bitemporal_revocation_never_falls_back_to_v1(
         # seq=2: v2 restricted to priya + helena
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="c2",
             actor_id="actor:priya",
             observed_seq=1,
@@ -114,7 +114,7 @@ def test_historical_bitemporal_revocation_never_falls_back_to_v1(
         # seq=3: unrelated commit so querying seq=2 MUST execute BITEMPORAL_OBSERVE_SQL!
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="c3",
             actor_id="actor:daniel",
             observed_seq=2,
@@ -127,13 +127,13 @@ def test_historical_bitemporal_revocation_never_falls_back_to_v1(
 
         # Historical slice (seq=2, 14:30): Maya MUST NOT see v1 fallback or v2!
         maya_hist = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
         )
         assert maya_hist.records == ()
         with pytest.raises(AccessDeniedError) as exc:
             read_entity_as(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="doc:cap",
                 snapshot_seq=2,
@@ -143,7 +143,7 @@ def test_historical_bitemporal_revocation_never_falls_back_to_v1(
 
         # Priya at same historical slice sees exactly v2 (not v1)
         priya_hist = observe(
-            conn, world_id=wid, principal_id="actor:priya", snapshot_seq=2, as_of=t1430
+            conn, company_id=wid, principal_id="actor:priya", snapshot_seq=2, as_of=t1430
         )
         assert [(r.entity_id, r.version) for r in priya_hist.records] == [("doc:cap", 2)]
 
@@ -151,7 +151,7 @@ def test_historical_bitemporal_revocation_never_falls_back_to_v1(
 @pytest.mark.pg_integration
 def test_historical_bitemporal_deduplicates_multi_version_entities(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Force BITEMPORAL_OBSERVE_SQL with public v1 & v2: must return ONLY v2, never both."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -160,11 +160,11 @@ def test_historical_bitemporal_deduplicates_multi_version_entities(
     t1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="p1",
             actor_id="actor:maya",
             observed_seq=0,
@@ -178,7 +178,7 @@ def test_historical_bitemporal_deduplicates_multi_version_entities(
         )
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="p2",
             actor_id="actor:maya",
             observed_seq=1,
@@ -192,7 +192,7 @@ def test_historical_bitemporal_deduplicates_multi_version_entities(
         )
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="p3",
             actor_id="actor:daniel",
             observed_seq=2,
@@ -204,7 +204,7 @@ def test_historical_bitemporal_deduplicates_multi_version_entities(
         )
 
         # Historical seq=2 must yield ONLY doc:plan v2 (never v1 + v2 duplicates)
-        env = observe(conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430)
+        env = observe(conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430)
         assert [(r.entity_id, r.version, r.body_text) for r in env.records] == [
             ("doc:plan", 2, "2026-09-28")
         ]
@@ -213,7 +213,7 @@ def test_historical_bitemporal_deduplicates_multi_version_entities(
 @pytest.mark.pg_integration
 def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memory(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """seq=1 v1@13:00 -> seq=2 v2@15:00 (revoked): 14:30 sees v1+mem; 15:30 sees neither."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -223,11 +223,11 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
     t1530 = datetime(2026, 9, 15, 15, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, tok = meridian_world_factory(conn)
+        wid, tok = meridian_company_factory(conn)
 
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="ts-v1",
             actor_id="actor:priya",
             observed_seq=0,
@@ -243,7 +243,7 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     confidence, observed_seq, observed_at, source_entity_refs
                 ) VALUES (
                     %s, %s, 'actor:maya', 'episodic', 'Read open policy draft',
@@ -256,7 +256,7 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
         # seq=2 commits a scheduled restriction taking effect at available_at=15:00
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="ts-v2",
             actor_id="actor:priya",
             observed_seq=1,
@@ -276,14 +276,14 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
 
         # At (seq=2, as_of=14:30): v2 is NOT yet available -> must return v1 AND Maya's memory!
         env_1430 = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
         )
         assert [(r.entity_id, r.version) for r in env_1430.records] == [("doc:policy", 1)]
         assert len(env_1430.memories) == 1
 
         # At (seq=2, as_of=15:30): v2 is now active & revoked -> Maya sees neither record nor memory
         env_1530 = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1530
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1530
         )
         assert env_1530.records == ()
         assert env_1530.memories == ()
@@ -291,7 +291,7 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
         # Priya at (seq=2, 15:30) sees v2 (live frontier)
         priya_1530 = read_entity_as(
             conn,
-            world_id=wid,
+            company_id=wid,
             principal_id="actor:priya",
             entity_id="doc:policy",
             snapshot_seq=2,
@@ -303,7 +303,7 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
         t1600 = datetime(2026, 9, 15, 16, 0, tzinfo=UTC)
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="ts-v3",
             actor_id="actor:daniel",
             observed_seq=2,
@@ -314,19 +314,19 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
             ),
         )
         env_hist_1430 = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
         )
         assert [(r.entity_id, r.version) for r in env_hist_1430.records] == [("doc:policy", 1)]
         assert len(env_hist_1430.memories) == 1
 
         env_hist_1530 = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1530
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1530
         )
         assert env_hist_1530.records == ()
         assert env_hist_1530.memories == ()
 
         priya_hist_1530 = observe(
-            conn, world_id=wid, principal_id="actor:priya", snapshot_seq=2, as_of=t1530
+            conn, company_id=wid, principal_id="actor:priya", snapshot_seq=2, as_of=t1530
         )
         assert [(r.entity_id, r.version) for r in priya_hist_1530.records] == [("doc:policy", 2)]
 
@@ -334,7 +334,7 @@ def test_bitemporal_time_split_selects_v1_before_v2_available_at_and_aligns_memo
 @pytest.mark.pg_integration
 def test_future_available_at_and_logical_delete_boundaries(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Future transcript (15:45) hidden at 14:30; deleted entity hidden live, visible at seq=1."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -343,12 +343,12 @@ def test_future_available_at_and_logical_delete_boundaries(
     t1545 = datetime(2026, 9, 15, 15, 45, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         # seq=1: meeting transcript with future available_at=15:45 + ephemeral doc at 13:00
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="fut-1",
             actor_id="actor:kenji",
             observed_seq=0,
@@ -376,7 +376,7 @@ def test_future_available_at_and_logical_delete_boundaries(
         # seq=2: logically delete doc:ephemeral at 14:00
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="del-2",
             actor_id="actor:maya",
             observed_seq=1,
@@ -397,14 +397,14 @@ def test_future_available_at_and_logical_delete_boundaries(
 
         # At (seq=2, 14:30): future transcript AND deleted doc are BOTH invisible
         env_1430 = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1430
         )
         assert env_1430.records == ()
         for hidden_id in ("transcript:1500", "doc:ephemeral"):
             with pytest.raises(AccessDeniedError) as exc:
                 read_entity_as(
                     conn,
-                    world_id=wid,
+                    company_id=wid,
                     principal_id="actor:maya",
                     entity_id=hidden_id,
                     snapshot_seq=2,
@@ -414,14 +414,14 @@ def test_future_available_at_and_logical_delete_boundaries(
 
         # At (seq=2, 15:45): transcript becomes visible while deleted doc stays invisible
         env_1545 = observe(
-            conn, world_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1545
+            conn, company_id=wid, principal_id="actor:maya", snapshot_seq=2, as_of=t1545
         )
         assert [r.entity_id for r in env_1545.records] == ["transcript:1500"]
 
         # Historical slice (seq=1, 13:30): pre-deletion doc:ephemeral v1 is still visible!
         env_hist = observe(
             conn,
-            world_id=wid,
+            company_id=wid,
             principal_id="actor:maya",
             snapshot_seq=1,
             as_of=t1300 + timedelta(minutes=30),
@@ -432,7 +432,7 @@ def test_future_available_at_and_logical_delete_boundaries(
 @pytest.mark.pg_integration
 def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Cover entity_types (live+hist), truncated boundary, include_memories=False, and READ ONLY."""
     t1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -440,11 +440,11 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="mix-1",
             actor_id="actor:maya",
             observed_seq=0,
@@ -458,7 +458,7 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
         )
         _publish(
             conn,
-            world_id=wid,
+            company_id=wid,
             cmd_id="mix-2",
             actor_id="actor:daniel",
             observed_seq=1,
@@ -470,7 +470,7 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     observed_seq, observed_at, source_entity_refs
                 ) VALUES (%s, %s, 'actor:maya', 'belief', 'Memo', 1, %s, '{}')
                 """,
@@ -485,7 +485,7 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
             # Live path entity_types filter + exact limit (truncated=False) vs limit-1 (True)
             live_emails_exact = observe(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=2,
                 as_of=t1430,
@@ -499,7 +499,7 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
 
             live_emails_trunc = observe(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=2,
                 as_of=t1430,
@@ -513,7 +513,7 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
             # Historical path entity_types filter (seq=1 < 2)
             hist_docs = observe(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=1,
                 as_of=t1430,
@@ -524,7 +524,7 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
             # Point read also works inside READ ONLY transaction
             rec = read_entity_as(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="email:1",
                 snapshot_seq=2,
@@ -536,28 +536,32 @@ def test_entity_types_truncation_memories_flag_and_pg_read_only_guarantee(
 @pytest.mark.pg_integration
 def test_observe_and_read_entity_as_error_and_fail_closed_branches(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
-    missing_world = uuid.uuid4()
+    missing_company = uuid.uuid4()
 
     def _broken_auth(*_args: Any, **_kwargs: Any) -> tuple[int, ...]:
         raise RuntimeError("Auth backend down: secret=$145,000")
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
-        # Missing world raises neutral AccessDeniedError on both observe() and read_entity_as()
+        # Missing company raises neutral AccessDeniedError on both observe() and read_entity_as()
         with pytest.raises(AccessDeniedError) as e_obs:
             observe(
-                conn, world_id=missing_world, principal_id="actor:maya", snapshot_seq=0, as_of=t1430
+                conn,
+                company_id=missing_company,
+                principal_id="actor:maya",
+                snapshot_seq=0,
+                as_of=t1430,
             )
         assert str(e_obs.value) == NEUTRAL_UNAVAILABLE_MESSAGE
 
         with pytest.raises(AccessDeniedError) as e_read:
             read_entity_as(
                 conn,
-                world_id=missing_world,
+                company_id=missing_company,
                 principal_id="actor:maya",
                 entity_id="doc:x",
                 snapshot_seq=0,
@@ -570,7 +574,7 @@ def test_observe_and_read_entity_as_error_and_fail_closed_branches(
         with pytest.raises(UnsupportedBranchError):
             observe(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=0,
                 as_of=t1430,
@@ -579,7 +583,7 @@ def test_observe_and_read_entity_as_error_and_fail_closed_branches(
         with pytest.raises(UnsupportedBranchError):
             read_entity_as(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="doc:x",
                 snapshot_seq=0,
@@ -591,7 +595,7 @@ def test_observe_and_read_entity_as_error_and_fail_closed_branches(
         with pytest.raises(AuthorizationUnavailableError) as a1:
             observe(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 snapshot_seq=0,
                 as_of=t1430,
@@ -603,7 +607,7 @@ def test_observe_and_read_entity_as_error_and_fail_closed_branches(
         with pytest.raises(AuthorizationUnavailableError) as a2:
             read_entity_as(
                 conn,
-                world_id=wid,
+                company_id=wid,
                 principal_id="actor:maya",
                 entity_id="doc:x",
                 snapshot_seq=0,

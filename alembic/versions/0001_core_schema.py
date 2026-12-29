@@ -44,10 +44,10 @@ def upgrade() -> None:
     op.execute("CREATE EXTENSION IF NOT EXISTS vector")
     op.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
 
-    # 1. Control plane: worlds
+    # 1. Control plane: companies
     op.execute("""
-    CREATE TABLE worlds (
-        world_id           UUID PRIMARY KEY,
+    CREATE TABLE companies (
+        company_id           UUID PRIMARY KEY,
         org_name           TEXT NOT NULL,
         domain_pack        TEXT NOT NULL,
         domain_pack_ver    TEXT NOT NULL,
@@ -63,7 +63,7 @@ def upgrade() -> None:
         current_commit_seq BIGINT NOT NULL DEFAULT 0,
         sim_clock          TIMESTAMPTZ NOT NULL,
         horizon_end        TIMESTAMPTZ NOT NULL,
-        parent_world_id    UUID REFERENCES worlds(world_id),
+        parent_company_id    UUID REFERENCES companies(company_id),
         fork_snapshot_seq  BIGINT,
         schema_version     TEXT NOT NULL,
         policy_version     TEXT NOT NULL,
@@ -76,7 +76,7 @@ def upgrade() -> None:
     # 2. Actors, Org/Groups, bitemporal Group Memberships, and INT4 ACL dictionaries
     op.execute("""
     CREATE TABLE actors (
-        world_id           UUID NOT NULL REFERENCES worlds(world_id),
+        company_id           UUID NOT NULL REFERENCES companies(company_id),
         actor_id           TEXT NOT NULL,
         actor_kind         TEXT NOT NULL CHECK (actor_kind IN ('internal', 'external', 'system')),
         display_name       TEXT NOT NULL,
@@ -85,13 +85,13 @@ def upgrade() -> None:
         work_schedule_json JSONB NOT NULL DEFAULT '{}'::jsonb,
         profile_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
         is_active          BOOLEAN NOT NULL DEFAULT TRUE,
-        PRIMARY KEY (world_id, actor_id)
+        PRIMARY KEY (company_id, actor_id)
     )
     """)
 
     op.execute("""
     CREATE TABLE org_groups (
-        world_id      UUID NOT NULL REFERENCES worlds(world_id),
+        company_id      UUID NOT NULL REFERENCES companies(company_id),
         group_id      TEXT NOT NULL,
         group_kind    TEXT NOT NULL CHECK (
             group_kind IN ('org_unit', 'team', 'mail_group', 'channel', 'space')
@@ -99,13 +99,13 @@ def upgrade() -> None:
         display_name  TEXT NOT NULL,
         acl_token_id  INT4,
         rules_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
-        PRIMARY KEY (world_id, group_id)
+        PRIMARY KEY (company_id, group_id)
     )
     """)
 
     op.execute("""
     CREATE TABLE group_memberships (
-        world_id                UUID NOT NULL,
+        company_id                UUID NOT NULL,
         group_id                TEXT NOT NULL,
         member_id               TEXT NOT NULL,
         member_kind             TEXT NOT NULL CHECK (member_kind IN ('actor', 'group')),
@@ -115,38 +115,38 @@ def upgrade() -> None:
         superseded_seq          BIGINT,
         superseded_available_at TIMESTAMPTZ,
         is_active               BOOLEAN NOT NULL DEFAULT TRUE,
-        PRIMARY KEY (world_id, group_id, member_id, commit_seq),
+        PRIMARY KEY (company_id, group_id, member_id, commit_seq),
         CHECK (superseded_seq IS NULL OR superseded_seq > commit_seq),
         CHECK (superseded_available_at IS NULL OR superseded_available_at >= available_at)
-    ) PARTITION BY HASH (world_id)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
     CREATE TABLE acl_token_dict (
-        world_id    UUID NOT NULL REFERENCES worlds(world_id),
+        company_id    UUID NOT NULL REFERENCES companies(company_id),
         token_id    INT4 NOT NULL,
         token_kind  TEXT NOT NULL CHECK (token_kind IN ('internal', 'principal', 'container')),
         token_key   TEXT NOT NULL,
-        PRIMARY KEY (world_id, token_id),
-        UNIQUE (world_id, token_key)
+        PRIMARY KEY (company_id, token_id),
+        UNIQUE (company_id, token_key)
     )
     """)
 
     op.execute("""
     CREATE TABLE principal_token_sets (
-        world_id     UUID NOT NULL REFERENCES worlds(world_id),
+        company_id     UUID NOT NULL REFERENCES companies(company_id),
         principal_id TEXT NOT NULL,
         token_ids    INT4[] NOT NULL,
         policy_seq   BIGINT NOT NULL,
         updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (world_id, principal_id)
+        PRIMARY KEY (company_id, principal_id)
     ) WITH (fillfactor = 70)
     """)
 
     # 3. Immutable multi-version business entities
     op.execute("""
     CREATE TABLE entity_versions (
-        world_id                UUID NOT NULL,
+        company_id                UUID NOT NULL,
         entity_id               TEXT NOT NULL,
         version                 INT4 NOT NULL CHECK (version >= 1),
         entity_type             TEXT NOT NULL,
@@ -174,17 +174,17 @@ def upgrade() -> None:
         content_sha256          CHAR(64) NOT NULL,
         command_id              TEXT NOT NULL,
         is_deleted              BOOLEAN NOT NULL DEFAULT FALSE,
-        PRIMARY KEY (world_id, entity_id, version),
-        UNIQUE (world_id, commit_seq, entity_id),
+        PRIMARY KEY (company_id, entity_id, version),
+        UNIQUE (company_id, commit_seq, entity_id),
         CHECK (superseded_seq IS NULL OR superseded_seq > commit_seq),
         CHECK (superseded_available_at IS NULL OR superseded_available_at >= available_at)
-    ) PARTITION BY HASH (world_id)
+    ) PARTITION BY HASH (company_id)
     """)
 
     # 4. Immutable events, idempotent command receipts, visibility receipts, and range outbox
     op.execute("""
     CREATE TABLE events (
-        world_id      UUID NOT NULL,
+        company_id      UUID NOT NULL,
         commit_seq    BIGINT NOT NULL,
         event_ordinal INT2 NOT NULL DEFAULT 0,
         event_type    TEXT NOT NULL,
@@ -196,14 +196,14 @@ def upgrade() -> None:
         payload_json  JSONB NOT NULL,
         occurred_at   TIMESTAMPTZ NOT NULL,
         committed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (world_id, commit_seq, event_ordinal),
-        UNIQUE (world_id, command_id, event_ordinal)
-    ) PARTITION BY HASH (world_id)
+        PRIMARY KEY (company_id, commit_seq, event_ordinal),
+        UNIQUE (company_id, command_id, event_ordinal)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
     CREATE TABLE command_receipts (
-        world_id       UUID NOT NULL,
+        company_id       UUID NOT NULL,
         command_id     TEXT NOT NULL,
         payload_sha256 CHAR(64) NOT NULL,
         status         TEXT NOT NULL CHECK (status IN ('committed', 'scheduled', 'rejected')),
@@ -211,13 +211,13 @@ def upgrade() -> None:
         error_code     TEXT,
         result_json    JSONB NOT NULL,
         created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (world_id, command_id)
-    ) PARTITION BY HASH (world_id)
+        PRIMARY KEY (company_id, command_id)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
     CREATE TABLE visibility_receipts (
-        world_id     UUID NOT NULL,
+        company_id     UUID NOT NULL,
         principal_id TEXT NOT NULL,
         entity_id    TEXT NOT NULL,
         version      INT4 NOT NULL,
@@ -226,14 +226,14 @@ def upgrade() -> None:
         ),
         at_sim_time  TIMESTAMPTZ NOT NULL,
         commit_seq   BIGINT NOT NULL,
-        PRIMARY KEY (world_id, principal_id, entity_id, version, receipt_kind)
-    ) PARTITION BY HASH (world_id)
+        PRIMARY KEY (company_id, principal_id, entity_id, version, receipt_kind)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
     CREATE TABLE outbox (
         outbox_id       BIGINT GENERATED ALWAYS AS IDENTITY,
-        world_id        UUID NOT NULL,
+        company_id        UUID NOT NULL,
         commit_seq      BIGINT NOT NULL,
         topic           TEXT NOT NULL,
         dedup_key       TEXT NOT NULL,
@@ -245,7 +245,7 @@ def upgrade() -> None:
         available_after TIMESTAMPTZ NOT NULL DEFAULT now(),
         created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
         PRIMARY KEY (created_at, outbox_id),
-        UNIQUE (created_at, world_id, dedup_key)
+        UNIQUE (created_at, company_id, dedup_key)
     ) PARTITION BY RANGE (created_at)
     """)
 
@@ -253,7 +253,7 @@ def upgrade() -> None:
     op.execute("""
     CREATE TABLE resource_reservations (
         reservation_id UUID PRIMARY KEY,
-        world_id       UUID NOT NULL,
+        company_id       UUID NOT NULL,
         resource_id    TEXT NOT NULL,
         occupied_range TSTZRANGE NOT NULL CHECK (
             lower_inc(occupied_range) AND NOT upper_inc(occupied_range)
@@ -264,7 +264,7 @@ def upgrade() -> None:
         owner_event_id TEXT NOT NULL,
         is_active      BOOLEAN NOT NULL DEFAULT TRUE,
         EXCLUDE USING gist (
-            world_id WITH =,
+            company_id WITH =,
             resource_id WITH =,
             occupied_range WITH &&
         ) WHERE (is_active)
@@ -273,7 +273,7 @@ def upgrade() -> None:
 
     op.execute("""
     CREATE TABLE sim_event_queue (
-        world_id       UUID NOT NULL,
+        company_id       UUID NOT NULL,
         scheduled_time TIMESTAMPTZ NOT NULL,
         phase          INT2 NOT NULL,
         reserved_seq   BIGINT NOT NULL,
@@ -284,15 +284,15 @@ def upgrade() -> None:
         status         TEXT NOT NULL DEFAULT 'pending' CHECK (
             status IN ('pending', 'in_flight', 'done', 'missed')
         ),
-        PRIMARY KEY (world_id, scheduled_time, phase, reserved_seq),
-        UNIQUE (world_id, dedup_token)
+        PRIMARY KEY (company_id, scheduled_time, phase, reserved_seq),
+        UNIQUE (company_id, dedup_token)
     ) WITH (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.01)
     """)
 
     # 6. Obligations, bitemporal edges, memories, interventions, action ledger, capacity
     op.execute("""
     CREATE TABLE obligations (
-        world_id           UUID NOT NULL,
+        company_id           UUID NOT NULL,
         obligation_id      TEXT NOT NULL,
         owner_id           TEXT NOT NULL,
         requester_id       TEXT NOT NULL,
@@ -308,13 +308,13 @@ def upgrade() -> None:
         witness_commit_seq BIGINT,
         cadence_json       JSONB,
         updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (world_id, obligation_id)
+        PRIMARY KEY (company_id, obligation_id)
     ) WITH (fillfactor = 70)
     """)
 
     op.execute("""
     CREATE TABLE entity_edges (
-        world_id                UUID NOT NULL,
+        company_id                UUID NOT NULL,
         src_entity_id           TEXT NOT NULL,
         edge_kind               TEXT NOT NULL,
         dst_entity_id           TEXT NOT NULL,
@@ -324,16 +324,16 @@ def upgrade() -> None:
         superseded_available_at TIMESTAMPTZ,
         is_active               BOOLEAN NOT NULL DEFAULT TRUE,
         metadata_json           JSONB NOT NULL DEFAULT '{}'::jsonb,
-        PRIMARY KEY (world_id, src_entity_id, edge_kind, dst_entity_id, commit_seq),
+        PRIMARY KEY (company_id, src_entity_id, edge_kind, dst_entity_id, commit_seq),
         CHECK (superseded_seq IS NULL OR superseded_seq > commit_seq),
         CHECK (superseded_available_at IS NULL OR superseded_available_at >= available_at)
-    ) PARTITION BY HASH (world_id)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
     CREATE TABLE actor_memories (
         memory_id          UUID NOT NULL,
-        world_id           UUID NOT NULL,
+        company_id           UUID NOT NULL,
         actor_id           TEXT NOT NULL,
         memory_kind        TEXT NOT NULL CHECK (
             memory_kind IN ('episodic', 'belief', 'procedural', 'summary')
@@ -347,14 +347,14 @@ def upgrade() -> None:
         source_entity_refs TEXT[] NOT NULL DEFAULT '{}',
         invalidated_at_seq BIGINT,
         metadata_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
-        PRIMARY KEY (world_id, actor_id, memory_id)
-    ) PARTITION BY HASH (world_id)
+        PRIMARY KEY (company_id, actor_id, memory_id)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
     CREATE TABLE control_interventions (
         intervention_id   UUID PRIMARY KEY,
-        world_id          UUID NOT NULL REFERENCES worlds(world_id),
+        company_id          UUID NOT NULL REFERENCES companies(company_id),
         operator_or_rule  TEXT NOT NULL,
         lifecycle_phase   TEXT NOT NULL CHECK (
             lifecycle_phase IN ('design', 'running', 'repair')
@@ -372,7 +372,7 @@ def upgrade() -> None:
     op.execute("""
     CREATE TABLE action_ledger (
         action_id         BIGINT GENERATED ALWAYS AS IDENTITY,
-        world_id          UUID NOT NULL,
+        company_id          UUID NOT NULL,
         actor_id          TEXT NOT NULL,
         actor_kind        TEXT NOT NULL CHECK (actor_kind IN ('internal', 'external', 'system')),
         tool_name         TEXT NOT NULL,
@@ -394,7 +394,7 @@ def upgrade() -> None:
     CREATE TABLE capacity_reservations (
         reservation_id UUID PRIMARY KEY,
         owner_id       TEXT NOT NULL,
-        world_id       UUID,
+        company_id       UUID,
         resource_pool  TEXT NOT NULL,
         reserved_slots INT4 NOT NULL CHECK (reserved_slots > 0),
         expires_at     TIMESTAMPTZ NOT NULL,
@@ -406,7 +406,7 @@ def upgrade() -> None:
     op.execute("""
     CREATE TABLE search_chunks (
         chunk_id                BIGINT GENERATED ALWAYS AS IDENTITY,
-        world_id                UUID NOT NULL,
+        company_id                UUID NOT NULL,
         entity_id               TEXT NOT NULL,
         version                 INT4 NOT NULL,
         chunk_ordinal           INT4 NOT NULL,
@@ -424,16 +424,16 @@ def upgrade() -> None:
         title_text              TEXT NOT NULL DEFAULT '',
         chunk_text              TEXT NOT NULL,
         embedding               HALFVEC(384),
-        PRIMARY KEY (world_id, chunk_id),
-        UNIQUE (world_id, entity_id, version, chunk_ordinal),
+        PRIMARY KEY (company_id, chunk_id),
+        UNIQUE (company_id, entity_id, version, chunk_ordinal),
         CHECK (superseded_seq IS NULL OR superseded_seq > commit_seq),
         CHECK (superseded_available_at IS NULL OR superseded_available_at >= available_at)
-    ) PARTITION BY HASH (world_id)
+    ) PARTITION BY HASH (company_id)
     """)
 
     op.execute("""
-    CREATE TABLE world_index_watermarks (
-        world_id   UUID PRIMARY KEY REFERENCES worlds(world_id),
+    CREATE TABLE company_index_watermarks (
+        company_id   UUID PRIMARY KEY REFERENCES companies(company_id),
         bm25_seq   BIGINT NOT NULL DEFAULT 0,
         embed_seq  BIGINT NOT NULL DEFAULT 0,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -454,7 +454,7 @@ def upgrade() -> None:
     op.execute("""
     CREATE TABLE jobs (
         job_id          UUID PRIMARY KEY,
-        world_id        UUID,
+        company_id        UUID,
         owner_id        TEXT NOT NULL,
         queue_lane      TEXT NOT NULL CHECK (queue_lane IN ('interactive', 'batch')),
         job_kind        TEXT NOT NULL,
@@ -479,7 +479,7 @@ def upgrade() -> None:
     CREATE TABLE task_cases (
         suite_id        UUID NOT NULL,
         case_index      INT4 NOT NULL,
-        world_id        UUID NOT NULL,
+        company_id        UUID NOT NULL,
         input_sha256    CHAR(64) NOT NULL,
         stage           TEXT NOT NULL CHECK (
             stage IN ('pending', 'built', 'verified', 'failed', 'dropped')
@@ -519,9 +519,9 @@ def upgrade() -> None:
     """)
 
     op.execute("""
-    CREATE TABLE world_snapshots (
+    CREATE TABLE company_snapshots (
         snapshot_id   UUID PRIMARY KEY,
-        world_id      UUID NOT NULL REFERENCES worlds(world_id),
+        company_id      UUID NOT NULL REFERENCES companies(company_id),
         snapshot_kind TEXT NOT NULL CHECK (
             snapshot_kind IN ('tick_0', 'daily', 'pre_fork', 'manual')
         ),
@@ -535,7 +535,7 @@ def upgrade() -> None:
     CREATE TABLE llm_usage_buckets (
         bucket_minute   TIMESTAMPTZ NOT NULL,
         source_id       TEXT NOT NULL,
-        world_id        UUID,
+        company_id        UUID,
         served_model    TEXT NOT NULL,
         caller_family   TEXT NOT NULL,
         ok_200          INT4 NOT NULL DEFAULT 0,
@@ -601,13 +601,13 @@ def upgrade() -> None:
     # Core indexes (verified live on ParadeDB 0.28.4 + PostgreSQL 17.12 + pgvector 0.8.7)
     op.execute("""
     CREATE INDEX idx_ev_live_type_avail
-        ON entity_versions (world_id, entity_type, available_at DESC)
+        ON entity_versions (company_id, entity_type, available_at DESC)
         INCLUDE (entity_id, version, title, actor_id, parent_entity_id, acl_tokens)
         WHERE superseded_seq IS NULL AND is_deleted = FALSE
     """)
     op.execute("""
     CREATE INDEX idx_ev_bitemporal
-        ON entity_versions (world_id, commit_seq, available_at)
+        ON entity_versions (company_id, commit_seq, available_at)
         INCLUDE (entity_id, superseded_seq, superseded_available_at, acl_tokens)
     """)
     op.execute("""
@@ -617,7 +617,7 @@ def upgrade() -> None:
     """)
     op.execute("""
     CREATE INDEX idx_ev_live_parent
-        ON entity_versions (world_id, parent_entity_id, available_at)
+        ON entity_versions (company_id, parent_entity_id, available_at)
         WHERE superseded_seq IS NULL AND parent_entity_id IS NOT NULL
     """)
     op.execute("""
@@ -627,12 +627,12 @@ def upgrade() -> None:
     """)
     op.execute("""
     CREATE INDEX idx_edges_dst
-        ON entity_edges (world_id, dst_entity_id, edge_kind, available_at)
+        ON entity_edges (company_id, dst_entity_id, edge_kind, available_at)
         WHERE superseded_seq IS NULL AND is_active = TRUE
     """)
     op.execute("""
     CREATE INDEX idx_memories_active
-        ON actor_memories (world_id, actor_id, memory_kind, observed_seq DESC)
+        ON actor_memories (company_id, actor_id, memory_kind, observed_seq DESC)
         WHERE invalidated_at_seq IS NULL
     """)
     op.execute("""
@@ -700,7 +700,7 @@ def upgrade() -> None:
             RAISE EXCEPTION
                 'entity_versions update must populate superseded_seq and superseded_available_at';
         END IF;
-        IF NEW.world_id IS DISTINCT FROM OLD.world_id
+        IF NEW.company_id IS DISTINCT FROM OLD.company_id
             OR NEW.entity_id IS DISTINCT FROM OLD.entity_id
             OR NEW.version IS DISTINCT FROM OLD.version
             OR NEW.entity_type IS DISTINCT FROM OLD.entity_type
@@ -747,7 +747,7 @@ def upgrade() -> None:
             SELECT commit_seq, available_at
               INTO prev_commit_seq, prev_available_at
               FROM entity_versions
-             WHERE world_id = NEW.world_id
+             WHERE company_id = NEW.company_id
                AND entity_id = NEW.entity_id
                AND version = NEW.version - 1;
             IF NOT FOUND THEN
@@ -802,13 +802,13 @@ def upgrade() -> None:
 def downgrade() -> None:
     tables_in_drop_order = (
         "llm_usage_buckets",
-        "world_snapshots",
+        "company_snapshots",
         "parsed_artifact_cache",
         "blob_objects",
         "task_cases",
         "jobs",
         "query_embedding_cache",
-        "world_index_watermarks",
+        "company_index_watermarks",
         "search_chunks",
         "capacity_reservations",
         "action_ledger",
@@ -828,7 +828,7 @@ def downgrade() -> None:
         "group_memberships",
         "org_groups",
         "actors",
-        "worlds",
+        "companies",
     )
     for tbl in tables_in_drop_order:
         op.execute(f"DROP TABLE IF EXISTS {tbl} CASCADE")

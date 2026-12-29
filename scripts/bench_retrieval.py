@@ -6,7 +6,7 @@ Usage:
 
 Outputs per-stage latency breakdowns (embed_ms / sql_ms / rerank_ms / render_ms / total_ms)
 for cold, L2 PG cache, L1 LRU, historical slice, and reranked queries, then purges the
-synthetic benchmark world cleanly unless ``--keep`` is specified.
+synthetic benchmark company cleanly unless ``--keep`` is specified.
 """
 
 from __future__ import annotations
@@ -46,17 +46,17 @@ _TOPICS: tuple[str, ...] = (
 )
 
 
-def _purge_world(conn: psycopg.Connection[Any], world_id: uuid.UUID, model_id: str) -> None:
+def _purge_company(conn: psycopg.Connection[Any], company_id: uuid.UUID, model_id: str) -> None:
     with conn.transaction(), conn.cursor() as cur:
         for table in (
             "search_chunks",
-            "world_index_watermarks",
+            "company_index_watermarks",
             "principal_token_sets",
             "acl_token_dict",
             "actors",
-            "worlds",
+            "companies",
         ):
-            cur.execute(f"DELETE FROM {table} WHERE world_id = %s", (world_id,))  # noqa: S608
+            cur.execute(f"DELETE FROM {table} WHERE company_id = %s", (company_id,))  # noqa: S608
         cur.execute("DELETE FROM query_embedding_cache WHERE model_id = %s", (model_id,))
 
 
@@ -65,10 +65,10 @@ def run_benchmark(
     config_path: str,
     num_docs: int,
     batch_size: int,
-    keep_world: bool,
+    keep_company: bool,
 ) -> dict[str, Any]:
     cfg = load_config(config_path)
-    world_id = uuid.uuid4()
+    company_id = uuid.uuid4()
     model_id = f"pgcompany-bench-{uuid.uuid4().hex[:8]}"
     provider = DeterministicHashEmbeddingProvider(model_id=model_id)
 
@@ -85,8 +85,8 @@ def run_benchmark(
     ):
         cur.execute(
             """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, current_commit_seq, sim_clock, horizon_end,
                     schema_version, policy_version, config_json
                 ) VALUES (
@@ -94,27 +94,27 @@ def run_benchmark(
                     1, 2, %s, %s, 'v1', 'v1', '{}'::jsonb
                 )
                 """,
-            (world_id, f"Bench-{num_docs}", T1430, T1430 + timedelta(days=7)),
+            (company_id, f"Bench-{num_docs}", T1430, T1430 + timedelta(days=7)),
         )
         for actor_id, display_name in (("actor:maya", "Maya"), ("actor:priya", "Priya")):
             cur.execute(
                 """
                     INSERT INTO actors (
-                        world_id, actor_id, actor_kind, display_name, role_title, profile_json
+                        company_id, actor_id, actor_kind, display_name, role_title, profile_json
                     ) VALUES (%s, %s, 'internal', %s, 'Analyst', %s)
                     """,
-                (world_id, actor_id, display_name, Jsonb({})),
+                (company_id, actor_id, display_name, Jsonb({})),
             )
         register_actor_acl(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             actor_id="actor:maya",
             actor_kind="internal",
             policy_seq=0,
         )
         priya_tok = register_actor_acl(
             cur,
-            world_id=world_id,
+            company_id=company_id,
             actor_id="actor:priya",
             actor_kind="internal",
             policy_seq=0,
@@ -123,7 +123,7 @@ def run_benchmark(
         with cur.copy(
             """
                 COPY search_chunks (
-                    world_id, entity_id, version, chunk_ordinal, entity_type,
+                    company_id, entity_id, version, chunk_ordinal, entity_type,
                     parent_entity_id, parent_title, owner_actor_id, commit_seq,
                     available_at, superseded_seq, superseded_available_at,
                     acl_tokens, char_start, char_end, title_text, chunk_text, embedding
@@ -140,7 +140,7 @@ def run_benchmark(
                 body = f"Record #{idx}: {_TOPICS[topic_idx]} batch reference {idx % 500}."
                 cp.write_row(
                     (
-                        str(world_id),
+                        str(company_id),
                         f"doc:synth_{idx:06d}",
                         1,
                         0,
@@ -163,7 +163,7 @@ def run_benchmark(
             # Insert 1 exact visible needle matching HP-2601 & meridian budget
             cp.write_row(
                 (
-                    str(world_id),
+                    str(company_id),
                     "doc:bench_needle",
                     1,
                     0,
@@ -186,10 +186,10 @@ def run_benchmark(
 
         cur.execute(
             """
-                INSERT INTO world_index_watermarks (world_id, bm25_seq, embed_seq, updated_at)
+                INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
                 VALUES (%s, 2, 2, now())
                 """,
-            (world_id,),
+            (company_id,),
         )
     seed_ms = (time.perf_counter() - t_seed_start) * 1000.0
 
@@ -218,7 +218,7 @@ def run_benchmark(
                     cur.execute(
                         """
                         INSERT INTO search_chunks (
-                            world_id, entity_id, version, chunk_ordinal, entity_type,
+                            company_id, entity_id, version, chunk_ordinal, entity_type,
                             parent_entity_id, parent_title, owner_actor_id, commit_seq,
                             available_at, acl_tokens, char_start, char_end,
                             title_text, chunk_text
@@ -229,7 +229,7 @@ def run_benchmark(
                         )
                         """,
                         (
-                            world_id,
+                            company_id,
                             f"doc:embed_sample_{i:04d}",
                             T1300,
                             INTERNAL_TOKEN_ID,
@@ -239,13 +239,13 @@ def run_benchmark(
                         ),
                     )
             t_emb_w = time.perf_counter()
-            EmbedWorker(provider, batch_size=batch_size).backfill_world_embeddings(
-                pconn, world_id=world_id
+            EmbedWorker(provider, batch_size=batch_size).backfill_company_embeddings(
+                pconn, company_id=company_id
             )
             embed_sample_ms = (time.perf_counter() - t_emb_w) * 1000.0
 
             q_live = RetrievalQuery(
-                world_id,
+                company_id,
                 "actor:maya",
                 2,
                 T1430,
@@ -260,7 +260,7 @@ def run_benchmark(
             results.append(("3. Hot Live Hybrid (L1 LRU)", retriever.search(pconn, q_live)))
 
             q_rerank = RetrievalQuery(
-                world_id,
+                company_id,
                 "actor:maya",
                 2,
                 T1430,
@@ -272,7 +272,7 @@ def run_benchmark(
             results.append(("4. Code Phrase + Rerank", retriever.search(pconn, q_rerank)))
 
             q_hist = RetrievalQuery(
-                world_id,
+                company_id,
                 "actor:maya",
                 1,
                 T1200,
@@ -283,11 +283,11 @@ def run_benchmark(
             )
             results.append(("5. Historical Slice (seq=1)", retriever.search(pconn, q_hist)))
     finally:
-        if not keep_world:
+        if not keep_company:
             with psycopg.connect(
                 cfg.database.direct_dsn, connect_timeout=15, autocommit=False
             ) as cleanup_conn:
-                _purge_world(cleanup_conn, world_id, model_id)
+                _purge_company(cleanup_conn, company_id, model_id)
 
     embed_rate = (embed_sample_n / (embed_sample_ms / 1000.0)) if embed_sample_ms > 0 else 0.0
     print(f"=== PostgreSQLCompany Hybrid Retrieval Benchmark ({num_docs:,} docs) ===")
@@ -326,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="configs/local.example.yaml")
     parser.add_argument("--docs", type=int, default=10_000, help="Synthetic doc count (e.g. 10000)")
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--keep", action="store_true", help="Do not delete synthetic world")
+    parser.add_argument("--keep", action="store_true", help="Do not delete synthetic company")
     args = parser.parse_args(argv)
     if args.docs < 10:
         raise SystemExit("--docs must be >= 10")
@@ -334,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         config_path=args.config,
         num_docs=args.docs,
         batch_size=args.batch_size,
-        keep_world=args.keep,
+        keep_company=args.keep,
     )
     return 0
 

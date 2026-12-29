@@ -14,7 +14,7 @@ from typing import Literal
 
 StoreKind = Literal[
     "record_binary",
-    "world_state",
+    "company_state",
     "audit_log",
     "job_artifact",
     "node_local",
@@ -48,7 +48,7 @@ STORE_MAP: tuple[StoreEntry, ...] = (
     ),
     StoreEntry(
         prefix="snapshots/",
-        kind="world_state",
+        kind="company_state",
         writers=frozenset({"snapshotter"}),
         readers=frozenset({"snapshotter", "restorer", "exporter"}),
         include_in_snapshot=True,
@@ -110,7 +110,7 @@ def classify_store_path(rel_path: str) -> StoreEntry:
 
 
 def filter_snapshot_paths(rel_paths: Iterable[str]) -> list[str]:
-    """Return only registered paths allowed in world snapshots (excludes logs, artifacts, local)."""
+    """Return registered paths allowed in company snapshots (excludes logs, artifacts, local)."""
     allowed: list[str] = []
     for raw in rel_paths:
         normalized = _normalize_store_path(raw)

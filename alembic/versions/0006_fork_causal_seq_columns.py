@@ -1,6 +1,6 @@
 """Add causal commit_seq tracking columns to resource_reservations & sim_event_queue (TC-17).
 
-Eliminates domain-metadata heuristics during historical ``fork_world()`` by giving the
+Eliminates domain-metadata heuristics during historical ``fork_company()`` by giving the
 universal kernel exact causal creation/cancellation/completion sequence numbers on
 ``resource_reservations`` and ``sim_event_queue``.
 

@@ -195,7 +195,7 @@ def compile_open_pull_request(ctx: ToolCompileContext, args: dict[str, Any]) -> 
         )
 
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -342,7 +342,7 @@ def compile_submit_code_review(ctx: ToolCompileContext, args: dict[str, Any]) ->
         expected_versions[pr_id] = expected_pr_ver
 
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,
@@ -518,7 +518,7 @@ def compile_merge_pull_request(ctx: ToolCompileContext, args: dict[str, Any]) ->
         )
 
     cmd = KernelCommand(
-        world_id=ctx.world_id,
+        company_id=ctx.company_id,
         command_id=ctx.command_id,
         worker_epoch=ctx.worker_epoch,
         actor_id=ctx.actor.actor_id,

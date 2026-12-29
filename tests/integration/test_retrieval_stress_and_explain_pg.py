@@ -29,7 +29,7 @@ from pgcompany.retrieval._pg_sql import (
 )
 from pgcompany.retrieval._query_compiler import parse_search_query
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T1200 = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 T1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -39,12 +39,12 @@ T1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 @pytest.mark.pg_integration
 def test_high_distractor_200_private_and_superseded_plus_1_visible_limit_10_recall(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #5: 220 high-relevance private/superseded distractors + 1 visible doc -> found!"""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, toks = meridian_world_factory(conn)
+        wid, toks = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             priya_tok = toks["actor:priya"]
@@ -93,7 +93,7 @@ def test_high_distractor_200_private_and_superseded_plus_1_visible_limit_10_reca
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="dist-1",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -127,7 +127,7 @@ def test_high_distractor_200_private_and_superseded_plus_1_visible_limit_10_reca
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="dist-2",
                     worker_epoch=1,
                     actor_id="actor:priya",
@@ -143,7 +143,7 @@ def test_high_distractor_200_private_and_superseded_plus_1_visible_limit_10_reca
             )
 
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb, batch_size=128).run_once(conn, world_id=wid)
+            EmbedWorker(emb, batch_size=128).run_once(conn, company_id=wid)
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
                 config=RetrievalConfig(bm25_live_limit=10, vec_live_limit=10),
@@ -182,18 +182,18 @@ def test_high_distractor_200_private_and_superseded_plus_1_visible_limit_10_reca
             assert hybrid.hits[0].bm25_score > 0.0
             assert hybrid.hits[0].vec_score > 0.0
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Acceptance #5 EXPLAIN proof: BM25, Partial HNSW Iterative Scan, & pending-embed indexes."""
     with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, toks = meridian_world_factory(conn)
+        wid, toks = meridian_company_factory(conn)
     try:
         emb = DeterministicHashEmbeddingProvider()
         target_vec = emb.embed_batch(["meridian budget approval"])[0]
@@ -208,7 +208,7 @@ def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
                 with cur.copy(
                     """
                     COPY search_chunks (
-                        world_id, entity_id, version, chunk_ordinal, entity_type,
+                        company_id, entity_id, version, chunk_ordinal, entity_type,
                         parent_entity_id, parent_title, owner_actor_id, commit_seq,
                         available_at, acl_tokens, char_start, char_end,
                         title_text, chunk_text, embedding
@@ -287,7 +287,9 @@ def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
                             None,
                         )
                     )
-                cur.execute("UPDATE worlds SET current_commit_seq = 2 WHERE world_id = %s", (wid,))
+                cur.execute(
+                    "UPDATE companies SET current_commit_seq = 2 WHERE company_id = %s", (wid,)
+                )
             conn.commit()
 
         with (
@@ -304,7 +306,7 @@ def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
             # 1. Exact production BM25 hot path EXPLAIN -> must use ParadeDB Base Scan
             parsed = parse_search_query("meridian budget approval")
             bm25_stmt, bm25_params = build_live_bm25_query(
-                world_id=wid,
+                company_id=wid,
                 parsed=parsed,
                 as_of=T1300,
                 tokens=[INTERNAL_TOKEN_ID],
@@ -325,7 +327,7 @@ def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
             cur.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
             cur.execute("SET LOCAL hnsw.max_scan_tuples = 20000")
             vec_stmt, vec_params = build_live_vec_query(
-                world_id=wid,
+                company_id=wid,
                 as_of=T1300,
                 tokens=[INTERNAL_TOKEN_ID],
                 query_vec_lit=target_lit,
@@ -352,18 +354,18 @@ def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
             assert "pending_embed" in pending_plan or "commit_seq_chunk_id_idx" in pending_plan
             assert "Seq Scan" not in pending_plan
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backoff(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Verify multi-chunk micro-batching, honest partial embed_seq, and failure dead-lettering."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             # seq=1: 3-chunk long document; seq=2: second doc
@@ -371,7 +373,7 @@ def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backof
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="emb-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -398,7 +400,7 @@ def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backof
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="emb-2",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -428,7 +430,7 @@ def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backof
                     """
                     SELECT count(*)
                       FROM search_chunks
-                     WHERE world_id = %s AND entity_id = 'doc:long'
+                     WHERE company_id = %s AND entity_id = 'doc:long'
                     """,
                     (wid,),
                 )
@@ -438,31 +440,34 @@ def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backof
 
             # Micro-batch of 2 chunks, max_batches=1 -> doc:long partially embedded -> embed_seq=0!
             worker = EmbedWorker(emb, batch_size=2)
-            r1 = worker.run_once(conn, world_id=wid, max_batches=1)
+            r1 = worker.run_once(conn, company_id=wid, max_batches=1)
             assert r1.chunks_embedded == 2
             assert r1.outbox_rows_completed == 0  # doc:long still has remaining NULL chunks!
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
+                    "SELECT bm25_seq, embed_seq FROM company_index_watermarks "
+                    "WHERE company_id = %s",
                     (wid,),
                 )
                 assert cur.fetchone() == (2, 0)
 
             # Second micro-batch still leaves tail chunk of doc:long -> embed_seq stays honestly 0!
-            r2 = worker.run_once(conn, world_id=wid, max_batches=1)
+            r2 = worker.run_once(conn, company_id=wid, max_batches=1)
             assert r2.chunks_embedded == 2
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
+                    "SELECT bm25_seq, embed_seq FROM company_index_watermarks "
+                    "WHERE company_id = %s",
                     (wid,),
                 )
                 assert cur.fetchone() == (2, 0)
 
             # Drain remaining -> fully caught up at embed_seq == 2
-            worker.run_once(conn, world_id=wid, max_batches=10)
+            worker.run_once(conn, company_id=wid, max_batches=10)
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
+                    "SELECT bm25_seq, embed_seq FROM company_index_watermarks "
+                    "WHERE company_id = %s",
                     (wid,),
                 )
                 assert cur.fetchone() == (2, 2)
@@ -471,7 +476,7 @@ def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backof
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="emb-3",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -500,23 +505,23 @@ def test_embed_worker_microbatch_multichunk_partial_watermark_and_failure_backof
                 dimensions = EMBEDDING_DIMENSIONS
 
                 def embed_batch(
-                    self, texts: Sequence[str], *, world_id: uuid.UUID | None = None
+                    self, texts: Sequence[str], *, company_id: uuid.UUID | None = None
                 ) -> tuple[tuple[float, ...], ...]:
-                    del texts, world_id
+                    del texts, company_id
                     raise RuntimeError("simulated embedding backend outage")
 
             broken_worker = EmbedWorker(_BrokenProvider(), max_attempts=1)
             with pytest.raises(RuntimeError, match="simulated embedding backend outage"):
-                broken_worker.run_once(conn, world_id=wid)
+                broken_worker.run_once(conn, company_id=wid)
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT status, attempts
                       FROM outbox
-                     WHERE world_id = %s AND commit_seq = 3 AND topic = 'search_embed'
+                     WHERE company_id = %s AND commit_seq = 3 AND topic = 'search_embed'
                     """,
                     (wid,),
                 )
                 assert cur.fetchone() == ("dead", 1)
     finally:
-        world_purger(wid)
+        company_purger(wid)

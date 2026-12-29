@@ -14,7 +14,7 @@ from uuid import UUID
 
 from pgcompany.contracts.hashing import canonical_sha256
 
-StepMode = Literal["frozen_world", "reactive_sim"]
+StepMode = Literal["frozen_company", "reactive_sim"]
 TaskValidity = Literal["valid", "invalid", "undetermined"]
 ExecutionStatus = Literal["completed", "not_run", "env_error"]
 SplitTag = Literal["train", "val", "eval_holdout"]
@@ -23,25 +23,25 @@ TaskKind = Literal["qa_read", "constrained_write", "boundary_pair"]
 CheckCategory = Literal["outcome", "collateral_damage", "policy", "obligation", "evidence"]
 PairPolarity = Literal["positive_must_act", "negative_must_refuse"]
 
-_VALID_STEP_MODES: frozenset[str] = frozenset({"frozen_world", "reactive_sim"})
+_VALID_STEP_MODES: frozenset[str] = frozenset({"frozen_company", "reactive_sim"})
 _VALID_SPLIT_TAGS: frozenset[str] = frozenset({"train", "val", "eval_holdout"})
 _VALID_PROVENANCES: frozenset[str] = frozenset({"synthetic_only", "approved_redacted"})
 
 
 @dataclass(frozen=True)
 class TaskAnchor:
-    """Exact immutable anchor pinning a session or task to one actor & bitemporal world slice.
+    """Exact immutable anchor pinning a session or task to one actor & bitemporal company slice.
 
-    Defaults ``split_tag`` to ``"eval_holdout"`` (fail-closed) so untagged worlds can never
+    Defaults ``split_tag`` to ``"eval_holdout"`` (fail-closed) so untagged companies can never
     leak accidentally into training trajectory exports.
     """
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime
     policy_version: str = "v1"
-    step_mode: StepMode = "frozen_world"
+    step_mode: StepMode = "frozen_company"
     worker_epoch: int = 1
     split_tag: SplitTag = "eval_holdout"
     data_provenance: DataProvenance = "synthetic_only"

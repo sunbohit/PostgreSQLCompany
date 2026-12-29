@@ -197,7 +197,7 @@ class ReadCoverage:
 class RecordPage:
     """Single paginated/positioned read returned by ``read_record_page()``."""
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime
@@ -470,7 +470,7 @@ class ScopeCompletenessReceipt:
     - ``non_exhaustive_reasons == ()``.
     """
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime
@@ -529,7 +529,7 @@ class ScopeCompletenessReceipt:
 
     def _hashable_payload(self) -> dict[str, Any]:
         return {
-            "world_id": str(self.world_id),
+            "company_id": str(self.company_id),
             "principal_id": self.principal_id,
             "snapshot_seq": self.snapshot_seq,
             "as_of": self.as_of.isoformat(),
@@ -575,7 +575,7 @@ class ScopeCompletenessReceipt:
         twe = data.get("time_window_end")
         etypes = data.get("entity_types")
         return cls(
-            world_id=UUID(str(data["world_id"])),
+            company_id=UUID(str(data["company_id"])),
             principal_id=str(data["principal_id"]),
             snapshot_seq=int(data["snapshot_seq"]),
             as_of=_parse_aware_dt(data["as_of"], "as_of"),
@@ -608,7 +608,7 @@ class ScopeCompletenessReceipt:
 class EvidenceBundle:
     """Frozen, cryptographically hash-bound evidence snapshot anchored to ``(W, P, S, T, PV)``."""
 
-    world_id: UUID
+    company_id: UUID
     principal_id: str
     snapshot_seq: int
     as_of: datetime
@@ -660,7 +660,7 @@ class EvidenceBundle:
 
     def _hashable_payload(self) -> dict[str, Any]:
         return {
-            "world_id": str(self.world_id),
+            "company_id": str(self.company_id),
             "principal_id": self.principal_id,
             "snapshot_seq": self.snapshot_seq,
             "as_of": self.as_of.isoformat(),
@@ -716,7 +716,7 @@ class EvidenceBundle:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EvidenceBundle:
         return cls(
-            world_id=UUID(str(data["world_id"])),
+            company_id=UUID(str(data["company_id"])),
             principal_id=str(data["principal_id"]),
             snapshot_seq=int(data["snapshot_seq"]),
             as_of=_parse_aware_dt(data["as_of"], "as_of"),

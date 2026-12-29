@@ -8,9 +8,9 @@ from uuid import UUID
 
 @dataclass(frozen=True)
 class BranchScope:
-    """Optional isolated branch scope; ``None`` targets the primary world tables directly."""
+    """Optional isolated branch scope; ``None`` targets the primary company tables directly."""
 
-    base_world_id: UUID
+    base_company_id: UUID
     base_snapshot_seq: int
     branch_id: str | None = None
 

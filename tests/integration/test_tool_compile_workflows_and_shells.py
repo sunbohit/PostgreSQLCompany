@@ -29,13 +29,13 @@ from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe
 from pgcompany.store import tool_queries
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 
 @pytest.mark.pg_integration
 def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Contract 4: long action returns status='scheduled'; due event delivers 'committed'."""
     reg = build_default_registry()
@@ -49,13 +49,13 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
     t1600 = datetime(2026, 9, 15, 16, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         # 1. Kenji schedules [15:00, 15:30) Meridian review meeting -> status='scheduled'
         sched = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mtg-sched-1",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -85,7 +85,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
                 """
                 SELECT scheduled_time, phase, event_kind, status
                   FROM sim_event_queue
-                 WHERE world_id = %s AND dedup_token = %s
+                 WHERE company_id = %s AND dedup_token = %s
                 """,
                 (wid, sched.result["scheduled_event_token"]),
             )
@@ -95,7 +95,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
         overlap = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mtg-overlap",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -119,7 +119,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
         adjacent = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mtg-adjacent",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -143,7 +143,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
         early = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mtg-early",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -164,7 +164,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
         done = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mtg-complete",
                 worker_epoch=1,
                 actor_id="actor:kenji",
@@ -188,7 +188,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
             cur.execute(
                 """
                 SELECT status FROM sim_event_queue
-                 WHERE world_id = %s AND dedup_token = %s
+                 WHERE company_id = %s AND dedup_token = %s
                 """,
                 (wid, sched.result["scheduled_event_token"]),
             )
@@ -198,7 +198,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
         too_soon = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="read-min-1535",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -216,7 +216,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
         on_time = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="read-min-1545",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -234,7 +234,7 @@ def test_long_action_schedule_meeting_overlap_and_due_completion_lifecycle(
 @pytest.mark.pg_integration
 def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Contract 2: group membership tools commit via KernelCommand (fenced, idempotent, audited)."""
     reg = build_default_registry()
@@ -244,11 +244,11 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
     t1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
         with conn.transaction(), conn.cursor() as cur:
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="channel:meridian-warroom",
                 group_kind="channel",
                 display_name="Meridian Warroom",
@@ -258,7 +258,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         maya_try = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="grp-maya-denied",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -280,7 +280,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         ext_try = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="grp-ext-denied",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -302,7 +302,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         add_helena = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="grp-add-helena",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -320,7 +320,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         add_lucas = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="grp-add-lucas",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -342,7 +342,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         replay_lucas = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="grp-add-lucas",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -364,7 +364,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         ch_msg = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="ch-post-1",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -387,7 +387,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
             cur.execute(
                 """
                 INSERT INTO actor_memories (
-                    memory_id, world_id, actor_id, memory_kind, content_text,
+                    memory_id, company_id, actor_id, memory_kind, content_text,
                     confidence, observed_seq, observed_at, source_entity_refs
                 ) VALUES (
                     %s, %s, 'actor:lucas', 'episodic', 'Read warroom escalation',
@@ -402,7 +402,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
             execute_tool(
                 conn,
                 ToolCallRequest(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="grp-rm-stale",
                     worker_epoch=2,
                     actor_id="actor:helena",
@@ -422,7 +422,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         rm_lucas = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="grp-rm-lucas",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -441,7 +441,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         assert rm_lucas.status == "committed" and rm_lucas.commit_seq == 4
 
         lucas_after = observe(
-            conn, world_id=wid, principal_id="actor:lucas", snapshot_seq=4, as_of=t1500
+            conn, company_id=wid, principal_id="actor:lucas", snapshot_seq=4, as_of=t1500
         )
         assert lucas_after.records == ()
         assert lucas_after.memories == ()
@@ -449,7 +449,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
         # Confirm event ledger recorded group_membership_changed events
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT count(*) FROM events WHERE world_id = %s AND event_type = %s",
+                "SELECT count(*) FROM events WHERE company_id = %s AND event_type = %s",
                 (wid, "group_membership_changed"),
             )
             assert cur.fetchone() == (3,)
@@ -458,7 +458,7 @@ def test_manage_group_membership_via_fenced_kernel_command_and_strict_revoke(
 @pytest.mark.pg_integration
 def test_mail_group_snapshot_delegation_and_obligation_witness_close(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
+    meridian_company_factory: CompanyFactory,
 ) -> None:
     """Mail-group send-time snapshot + delegated task + witness-bound obligation closure."""
     reg = build_default_registry()
@@ -468,11 +468,11 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
     t1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
         with conn.transaction(), conn.cursor() as cur:
             register_group_acl(
                 cur,
-                world_id=wid,
+                company_id=wid,
                 group_id="mail:meridian_team",
                 group_kind="mail_group",
                 display_name="Meridian Mailing List",
@@ -482,7 +482,7 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
         execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mail-add-maya",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -502,7 +502,7 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
         sent = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mail-send-deleg",
                 worker_epoch=1,
                 actor_id="actor:daniel",
@@ -530,7 +530,7 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
         pub = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="maya-fulfill",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -552,7 +552,7 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
                 """
                 SELECT state, witness_commit_seq
                   FROM obligations
-                 WHERE world_id = %s AND obligation_id = %s
+                 WHERE company_id = %s AND obligation_id = %s
                 """,
                 (wid, "ob:maya_update_plan"),
             )
@@ -562,7 +562,7 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
         execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="mail-add-lucas-late",
                 worker_epoch=1,
                 actor_id="actor:helena",
@@ -580,7 +580,7 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
         lucas_read = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="lucas-read-old-mail",
                 worker_epoch=1,
                 actor_id="actor:lucas",
@@ -599,8 +599,8 @@ def test_mail_group_snapshot_delegation_and_obligation_witness_close(
 @pytest.mark.pg_integration
 def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """Contract 5 + <1ms path index: randomized shell commits identical canonical command."""
     reg = build_default_registry()
@@ -634,12 +634,12 @@ def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
     )
 
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
         res = execute_tool(
             conn,
             ToolCallRequest(
-                world_id=wid,
+                company_id=wid,
                 command_id="shell-cmd-1",
                 worker_epoch=1,
                 actor_id="actor:maya",
@@ -668,7 +668,7 @@ def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
                 """
                 SELECT actor_id, title, metadata_json->>'path'
                   FROM entity_versions
-                 WHERE world_id = %s AND entity_id = 'doc:wiki_plan'
+                 WHERE company_id = %s AND entity_id = 'doc:wiki_plan'
                 """,
                 (wid,),
             )
@@ -683,8 +683,8 @@ def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
         ):
             cur.execute(
                 """
-                INSERT INTO worlds (
-                    world_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
+                INSERT INTO companies (
+                    company_id, org_name, domain_pack, domain_pack_ver, lifecycle_state,
                     current_epoch, current_commit_seq, sim_clock, horizon_end,
                     schema_version, policy_version, config_json
                 ) VALUES (
@@ -697,7 +697,7 @@ def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
             cur.execute(
                 """
                 INSERT INTO entity_versions (
-                    world_id, entity_id, version, entity_type, commit_seq,
+                    company_id, entity_id, version, entity_type, commit_seq,
                     occurred_at, available_at, acl_tokens, origin_kind,
                     actor_id, actor_kind, title, body_text, metadata_json,
                     content_sha256, command_id
@@ -734,4 +734,4 @@ def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
             )
             assert "Seq Scan" not in plan, f"Unexpected Seq Scan in path check:\n{plan}"
     finally:
-        world_purger(bench_wid)
+        company_purger(bench_wid)

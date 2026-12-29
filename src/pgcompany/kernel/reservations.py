@@ -19,20 +19,22 @@ from pgcompany.store import kernel_repo
 def reserve_resources(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     reservations: Sequence[ReservationSpec],
     commit_seq: int = 0,
 ) -> None:
     """Insert active resource reservations in deterministic resource order."""
     ordered = sorted(reservations, key=lambda r: (r.resource_id, r.start_at, str(r.reservation_id)))
     for spec in ordered:
-        kernel_repo.insert_reservation_row(cur, world_id=world_id, spec=spec, commit_seq=commit_seq)
+        kernel_repo.insert_reservation_row(
+            cur, company_id=company_id, spec=spec, commit_seq=commit_seq
+        )
 
 
 def cancel_reservations(
     cur: psycopg.Cursor[Any],
     *,
-    world_id: UUID,
+    company_id: UUID,
     reservation_ids: Sequence[UUID],
     commit_seq: int | None = None,
 ) -> int:
@@ -40,7 +42,7 @@ def cancel_reservations(
     cancelled = 0
     for res_id in reservation_ids:
         if kernel_repo.deactivate_reservation_row(
-            cur, world_id=world_id, reservation_id=res_id, commit_seq=commit_seq
+            cur, company_id=company_id, reservation_id=res_id, commit_seq=commit_seq
         ):
             cancelled += 1
     return cancelled

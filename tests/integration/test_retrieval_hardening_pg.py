@@ -24,7 +24,7 @@ from pgcompany.retrieval import (
     RetrievalConfig,
 )
 
-WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
+CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
 T1200 = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 T1300 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
@@ -34,12 +34,12 @@ T1400 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
 @pytest.mark.pg_integration
 def test_concurrent_embed_workers_and_commits_zero_dup_and_honest_watermark(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """P1 #2A: 2 SKIP LOCKED EmbedWorkers + concurrent commits -> 0 duplicate embed & honest seq."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
     try:
         base_provider = DeterministicHashEmbeddingProvider()
@@ -55,13 +55,13 @@ def test_concurrent_embed_workers_and_commits_zero_dup_and_honest_watermark(
             dimensions = EMBEDDING_DIMENSIONS
 
             def embed_batch(
-                self, texts: Sequence[str], *, world_id: uuid.UUID | None = None
+                self, texts: Sequence[str], *, company_id: uuid.UUID | None = None
             ) -> tuple[tuple[float, ...], ...]:
                 # Tiny sleep increases concurrency overlap between writer & workers
                 time.sleep(0.005)
                 with lock:
                     seen_texts.extend(texts)
-                return base_provider.embed_batch(texts, world_id=world_id)
+                return base_provider.embed_batch(texts, company_id=company_id)
 
         tracker = _TrackingProvider()
         total_commits = 18
@@ -76,7 +76,7 @@ def test_concurrent_embed_workers_and_commits_zero_dup_and_honest_watermark(
                         commit_command(
                             wconn,
                             KernelCommand(
-                                world_id=wid,
+                                company_id=wid,
                                 command_id=f"conc-cmd-{i}",
                                 worker_epoch=1,
                                 actor_id="actor:maya",
@@ -113,11 +113,11 @@ def test_concurrent_embed_workers_and_commits_zero_dup_and_honest_watermark(
                     db_cfg.pooled_dsn, connect_timeout=10, autocommit=False
                 ) as econn:
                     while True:
-                        rep = worker.run_once(econn, world_id=wid, max_batches=4)
+                        rep = worker.run_once(econn, company_id=wid, max_batches=4)
                         if rep.chunks_embedded == 0:
                             if writer_done.is_set():
                                 # Final pass to ensure zero trailing rows left behind
-                                worker.run_once(econn, world_id=wid, max_batches=10)
+                                worker.run_once(econn, company_id=wid, max_batches=10)
                                 break
                             time.sleep(0.004)
             except BaseException as exc:  # pragma: no cover
@@ -140,11 +140,11 @@ def test_concurrent_embed_workers_and_commits_zero_dup_and_honest_watermark(
                                        (
                                            SELECT MIN(sc.commit_seq)
                                              FROM search_chunks sc
-                                            WHERE sc.world_id = w.world_id
+                                            WHERE sc.company_id = w.company_id
                                               AND sc.embedding IS NULL
                                        ) AS min_null_seq
-                                  FROM world_index_watermarks w
-                                 WHERE w.world_id = %s
+                                  FROM company_index_watermarks w
+                                 WHERE w.company_id = %s
                                 """,
                                 (wid,),
                             )
@@ -188,23 +188,23 @@ def test_concurrent_embed_workers_and_commits_zero_dup_and_honest_watermark(
             vconn.cursor() as cur,
         ):
             cur.execute(
-                "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
+                "SELECT bm25_seq, embed_seq FROM company_index_watermarks WHERE company_id = %s",
                 (wid,),
             )
             assert cur.fetchone() == (total_commits, total_commits)
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_long_multibatch_document_completes_without_exhausting_max_attempts(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """P1 #2B: 16-chunk doc needing 8 normal micro-batches succeeds cleanly with max_attempts=3."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
@@ -213,7 +213,7 @@ def test_long_multibatch_document_completes_without_exhausting_max_attempts(
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="long-doc-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -239,7 +239,7 @@ def test_long_multibatch_document_completes_without_exhausting_max_attempts(
             )
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "SELECT count(*) FROM search_chunks WHERE world_id = %s",
+                    "SELECT count(*) FROM search_chunks WHERE company_id = %s",
                     (wid,),
                 )
                 row = cur.fetchone()
@@ -248,7 +248,7 @@ def test_long_multibatch_document_completes_without_exhausting_max_attempts(
 
             emb = DeterministicHashEmbeddingProvider()
             worker = EmbedWorker(emb, batch_size=2, max_attempts=3)
-            rep = worker.run_once(conn, world_id=wid, max_batches=30)
+            rep = worker.run_once(conn, company_id=wid, max_batches=30)
             assert rep.chunks_embedded == chunk_total
             assert rep.batches_processed >= 7
             assert rep.outbox_rows_completed == 1
@@ -259,7 +259,7 @@ def test_long_multibatch_document_completes_without_exhausting_max_attempts(
                     """
                     SELECT status, attempts
                       FROM outbox
-                     WHERE world_id = %s AND topic = 'search_embed'
+                     WHERE company_id = %s AND topic = 'search_embed'
                     """,
                     (wid,),
                 )
@@ -269,23 +269,24 @@ def test_long_multibatch_document_completes_without_exhausting_max_attempts(
                 # Normal multi-batch progress refunded attempts so only the final batch counted
                 assert int(row[1]) <= 1
                 cur.execute(
-                    "SELECT bm25_seq, embed_seq FROM world_index_watermarks WHERE world_id = %s",
+                    "SELECT bm25_seq, embed_seq FROM company_index_watermarks "
+                    "WHERE company_id = %s",
                     (wid,),
                 )
                 assert cur.fetchone() == (1, 1)
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
-def test_historical_slice_large_world_degradation_and_bidirectional_truncated_flags(
+def test_historical_slice_large_company_degradation_and_bidirectional_truncated_flags(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """P1 #4 & P2 #1/#4: BM25 cap, vector cap, full-candidate BM25, & large historical fallback."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
 
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
@@ -307,7 +308,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="cap-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -325,7 +326,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="cap-2",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -349,7 +350,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
                 ),
             )
             emb = DeterministicHashEmbeddingProvider()
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
 
             # 1. BM25 capped (bm25_live_limit=2, limit=10, enable_vector=False) -> truncated=True!
             bm25_capped = PgHybridRetriever(
@@ -413,7 +414,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             assert len(mixed.hits) >= 4
             assert all(h.bm25_score > 0.0 for h in mixed.hits)
 
-            # 4. Large-world historical slice degradation (slice has 6 rows > max_rows=3):
+            # 4. Large-company historical slice degradation (slice has 6 rows > max_rows=3):
             #    skips full exact vector scan, returns BM25 Top-200 with exact vec_score > 0,
             #    and honestly sets truncated=True!
             hist_degraded = PgHybridRetriever(
@@ -436,25 +437,25 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             assert all(h.vec_score > 0.0 for h in hist_degraded.hits)
             assert hist_degraded.truncated is True
     finally:
-        world_purger(wid)
+        company_purger(wid)
 
 
 @pytest.mark.pg_integration
 def test_outer_transaction_cold_miss_fails_closed_and_warm_query_embedding_succeeds(
     db_cfg: DatabaseConfig,
-    meridian_world_factory: WorldFactory,
-    world_purger: Callable[[uuid.UUID], None],
+    meridian_company_factory: CompanyFactory,
+    company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     """P1 #3: cold cache miss inside active outer txn fails closed; warm_query_embedding works."""
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-        wid, _ = meridian_world_factory(conn)
+        wid, _ = meridian_company_factory(conn)
     unique_model_id = f"pgcompany-outer-tx-{uuid.uuid4().hex[:8]}"
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             commit_command(
                 conn,
                 KernelCommand(
-                    world_id=wid,
+                    company_id=wid,
                     command_id="otx-1",
                     worker_epoch=1,
                     actor_id="actor:maya",
@@ -478,7 +479,7 @@ def test_outer_transaction_cold_miss_fails_closed_and_warm_query_embedding_succe
                 ),
             )
             emb = DeterministicHashEmbeddingProvider(model_id=unique_model_id)
-            EmbedWorker(emb).run_once(conn, world_id=wid)
+            EmbedWorker(emb).run_once(conn, company_id=wid)
             retriever = PgHybridRetriever(embedding_provider=emb)
 
             cold_q = RetrievalQuery(
@@ -497,11 +498,11 @@ def test_outer_transaction_cold_miss_fails_closed_and_warm_query_embedding_succe
                 with pytest.raises(RetrievalError, match="active database transaction"):
                     retriever.search(conn, cold_q)
                 with pytest.raises(RetrievalError, match="active database transaction"):
-                    retriever.warm_query_embedding(conn, cold_q.query_text, world_id=wid)
+                    retriever.warm_query_embedding(conn, cold_q.query_text, company_id=wid)
             assert retriever.query_cache.stats.provider_calls == 0
 
             # 2. Warm BEFORE opening the outer READ ONLY txn -> succeeds cleanly!
-            _lit, layer = retriever.warm_query_embedding(conn, cold_q.query_text, world_id=wid)
+            _lit, layer = retriever.warm_query_embedding(conn, cold_q.query_text, company_id=wid)
             assert layer == "computed"
             assert retriever.query_cache.stats.provider_calls == 1
 
@@ -531,4 +532,4 @@ def test_outer_transaction_cold_miss_fails_closed_and_warm_query_embedding_succe
                 "DELETE FROM query_embedding_cache WHERE model_id = %s",
                 (unique_model_id,),
             )
-        world_purger(wid)
+        company_purger(wid)
