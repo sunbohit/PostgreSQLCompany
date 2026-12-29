@@ -50,6 +50,14 @@ def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
         wid, _ = meridian_world_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                register_group_acl(
+                    cur,
+                    world_id=wid,
+                    group_id="space:proj-meridian",
+                    group_kind="space",
+                    display_name="Project Meridian",
+                )
             commit_command(
                 conn,
                 KernelCommand(
@@ -63,6 +71,15 @@ def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
                     occurred_at=T1200,
                     tool_name="seed",
                     expected_versions={"doc:exact": 0, "doc:scattered": 0, "doc:fy_only": 0},
+                    group_membership_writes=(
+                        GroupMembershipWrite(
+                            "space:proj-meridian",
+                            "actor:maya",
+                            "actor",
+                            is_active=True,
+                            available_at=T1200,
+                        ),
+                    ),
                     entity_writes=(
                         EntityWrite(
                             "doc:exact",
@@ -102,6 +119,7 @@ def test_code_phrase_hp2601_and_fy2027_exact_adjacency_rejects_scattered_tokens(
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
                 rerank_provider=LexicalCrossRerankProvider(),
+                allow_cache_write=False,
             )
             # Hybrid + Rerank search for HP-2601 MUST return ONLY doc:exact, NEVER doc:scattered
             res_hp = retriever.search(
@@ -193,6 +211,7 @@ def test_private_doc_mutation_preserves_byte_identical_hybrid_scores_and_order(
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
                 rerank_provider=LexicalCrossRerankProvider(),
+                allow_cache_write=False,
             )
             res_before = retriever.search(
                 conn,
@@ -323,7 +342,7 @@ def test_acl_revocation_takes_effect_immediately_even_while_embed_outbox_lags(
             emb = DeterministicHashEmbeddingProvider()
             EmbedWorker(emb).run_once(conn, world_id=wid)
 
-            retriever = PgHybridRetriever(embedding_provider=emb)
+            retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
             before = retriever.search(
                 conn, RetrievalQuery(wid, "actor:maya", 1, T1300, "acquisition policy")
             )
@@ -486,7 +505,7 @@ def test_bitemporal_historical_slice_blocks_future_and_recalls_historical_versio
 
             emb = DeterministicHashEmbeddingProvider()
             EmbedWorker(emb).run_once(conn, world_id=wid)
-            retriever = PgHybridRetriever(embedding_provider=emb)
+            retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
 
             # At (seq=2, as_of=14:30): MUST NOT see minutes:late (15:45); MUST recall doc:spec v1
             # AND msg:vault_note (Maya was STILL in channel:vault at 14:30 before 15:45 removal!)
@@ -605,6 +624,21 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
         wid, _ = meridian_world_factory(conn)
     try:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                register_group_acl(
+                    cur,
+                    world_id=wid,
+                    group_id="space:a",
+                    group_kind="space",
+                    display_name="Space A",
+                )
+                register_group_acl(
+                    cur,
+                    world_id=wid,
+                    group_id="space:b",
+                    group_kind="space",
+                    display_name="Space B",
+                )
             # seq=1: two identical-text docs -> guaranteed tie broken strictly by chunk_id ASC
             commit_command(
                 conn,
@@ -619,6 +653,14 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
                     occurred_at=T1200,
                     tool_name="seed",
                     expected_versions={"doc:tie_1": 0, "doc:tie_2": 0, "msg:note": 0},
+                    group_membership_writes=(
+                        GroupMembershipWrite(
+                            "space:a", "actor:maya", "actor", is_active=True, available_at=T1200
+                        ),
+                        GroupMembershipWrite(
+                            "space:b", "actor:maya", "actor", is_active=True, available_at=T1200
+                        ),
+                    ),
                     entity_writes=(
                         EntityWrite(
                             "doc:tie_1",
@@ -680,7 +722,7 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
             )
             emb = DeterministicHashEmbeddingProvider()
             EmbedWorker(emb).run_once(conn, world_id=wid)
-            retriever = PgHybridRetriever(embedding_provider=emb)
+            retriever = PgHybridRetriever(embedding_provider=emb, allow_cache_write=False)
 
             # Tie-breaking: chunk_id ASC & logically deleted msg:note absent at seq=2
             res = retriever.search(

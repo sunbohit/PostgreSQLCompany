@@ -147,6 +147,7 @@ def test_high_distractor_200_private_and_superseded_plus_1_visible_limit_10_reca
             retriever = PgHybridRetriever(
                 embedding_provider=emb,
                 config=RetrievalConfig(bm25_live_limit=10, vec_live_limit=10),
+                allow_cache_write=False,
             )
 
             # BM25-only path with LIMIT 10 MUST still recall doc:needle past 220 distractors!

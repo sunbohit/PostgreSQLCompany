@@ -84,13 +84,31 @@ def commit_command(
             worker_epoch=command.worker_epoch,
         )
 
-        # 5. Atomic multi-table writes (entity_versions + search_chunks + edges + reservations +
-        #    obligations + events + action_ledger + outbox + command_receipts)
+        # 5. Atomic multi-table writes (entity_versions + search_chunks + group_memberships +
+        #    write-time memory invalidation + reservations + edges + obligations + events +
+        #    action_ledger + outbox + command_receipts)
         written_versions, auto_outbox = kernel_repo.apply_entity_writes(
             cur,
             command=command,
             commit_seq=commit_seq,
         )
+        # Apply group_membership_writes BEFORE entity-level memory invalidation (and additions
+        # before removals) so principal_token_sets reflects the post-command membership before
+        # strict_revoke checks whether an actor lost access to any updated entity.
+        ordered_gmws = sorted(command.group_membership_writes, key=lambda g: not g.is_active)
+        for gmw in ordered_gmws:
+            record_group_membership(
+                cur,
+                world_id=command.world_id,
+                group_id=gmw.group_id,
+                member_id=gmw.member_id,
+                member_kind=gmw.member_kind,
+                commit_seq=commit_seq,
+                available_at=gmw.available_at,
+                is_active=gmw.is_active,
+                role_in_group=gmw.role_in_group,
+                memory_revocation_mode=memory_revocation_mode,
+            )
         # OQ-01 write-time invalidation: in strict_revoke mode, atomically invalidate
         # subjective memories of actors who lost access to an updated/deleted entity.
         if memory_revocation_mode == "strict_revoke":
@@ -118,19 +136,6 @@ def commit_command(
                 world_id=command.world_id,
                 reservations=command.reservations,
                 commit_seq=commit_seq,
-            )
-        for gmw in command.group_membership_writes:
-            record_group_membership(
-                cur,
-                world_id=command.world_id,
-                group_id=gmw.group_id,
-                member_id=gmw.member_id,
-                member_kind=gmw.member_kind,
-                commit_seq=commit_seq,
-                available_at=gmw.available_at,
-                is_active=gmw.is_active,
-                role_in_group=gmw.role_in_group,
-                memory_revocation_mode=memory_revocation_mode,
             )
 
         # Pipeline pure-append tail writes into a single protocol round-trip

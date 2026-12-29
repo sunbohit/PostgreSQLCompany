@@ -97,12 +97,19 @@ def test_four_required_extensions_installed_and_operational() -> None:
 
 @pytest.mark.pg_integration
 def test_app_role_cannot_create_tables_in_public_schema() -> None:
-    with (
-        psycopg.connect(_pooled_dsn(), connect_timeout=5, autocommit=False) as conn,
-        pytest.raises(pg_errors.InsufficientPrivilege),
-        conn.cursor() as cur,
-    ):
-        cur.execute("CREATE TABLE public._unauthorized_app_ddl (id INT)")
+    """Least-privilege pgcompany_app must be denied DDL and trigger-bypass commands."""
+    with psycopg.connect(_pooled_dsn(), connect_timeout=5, autocommit=False) as conn:
+        for forbidden_sql in (
+            "CREATE TABLE public._unauthorized_app_ddl (id INT)",
+            "DROP TABLE public.worlds",
+            "SET LOCAL session_replication_role = 'replica'",
+        ):
+            with (
+                pytest.raises(pg_errors.InsufficientPrivilege),
+                conn.transaction(),
+                conn.cursor() as cur,
+            ):
+                cur.execute(forbidden_sql)
 
 
 @pytest.mark.pg_integration

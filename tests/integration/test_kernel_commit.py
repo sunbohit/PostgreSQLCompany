@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import threading
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
 from psycopg import sql
+from tests.integration.conftest import purge_test_world
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.config import DatabaseConfig
@@ -30,6 +32,21 @@ from pgcompany.contracts.kernel import (
     WorldNotWritableError,
 )
 from pgcompany.kernel.commit import commit_command
+
+_CREATED_WORLDS: list[uuid.UUID] = []
+
+
+@pytest.fixture(autouse=True)
+def _purge_kernel_commit_worlds() -> Iterator[None]:
+    """Guarantee every world created in test_kernel_commit.py is purged on teardown."""
+    _CREATED_WORLDS.clear()
+    try:
+        yield
+    finally:
+        cfg = _db_config()
+        for wid in list(_CREATED_WORLDS):
+            purge_test_world(cfg, wid)
+        _CREATED_WORLDS.clear()
 
 
 def _db_config() -> DatabaseConfig:
@@ -61,6 +78,7 @@ def _create_world(
             """,
             (world_id, lifecycle_state, epoch, now, now + timedelta(days=7)),
         )
+    _CREATED_WORLDS.append(world_id)
     return world_id
 
 

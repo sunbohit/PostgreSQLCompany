@@ -201,6 +201,100 @@ def _build_observed_records(
     return tuple(records)
 
 
+def _observe_on_cursor(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+    policy_version: str,
+    entity_types: Sequence[str] | None,
+    include_memories: bool,
+    limit: int,
+    token_resolver: TokenResolver,
+) -> ObservationEnvelope:
+    try:
+        frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
+    except Exception as exc:
+        raise AuthorizationUnavailableError(
+            audit_reason=f"Failed reading world frontier state for {world_id}: {exc}"
+        ) from exc
+
+    if frontier is None:
+        raise AccessDeniedError(audit_reason=f"World {world_id} not found")
+
+    current_commit_seq, has_future_superseded = frontier
+    is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
+
+    tokens = _resolve_authorized_tokens_fail_closed(
+        cur,
+        world_id=world_id,
+        principal_id=principal_id,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        is_live_frontier=is_live_frontier,
+        token_resolver=token_resolver,
+    )
+
+    # Fetch limit + 1 to report exact truncation honestly
+    raw_rows = readonly.query_visible_entity_rows(
+        cur,
+        world_id=world_id,
+        principal_tokens=tokens,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        use_live_fast_path=is_live_frontier,
+        limit=limit + 1,
+        entity_types=entity_types,
+    )
+    truncated = len(raw_rows) > limit
+    page_rows = raw_rows[:limit]
+
+    records = _build_observed_records(
+        cur,
+        world_id=world_id,
+        raw_rows=page_rows,
+        principal_tokens=tokens,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        use_live_fast_path=is_live_frontier,
+    )
+
+    memories: tuple[ObservedMemory, ...] = ()
+    if include_memories:
+        mem_rows = readonly.fetch_visible_actor_memories(
+            cur,
+            world_id=world_id,
+            actor_id=principal_id,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+        )
+        memories = tuple(
+            ObservedMemory(
+                memory_id=r[0],
+                memory_kind=str(r[1]),
+                content_text=str(r[2]),
+                confidence=float(r[3]) if r[3] is not None else None,
+                observed_seq=int(r[4]),
+                observed_at=r[5],
+                source_entity_refs=tuple(str(x) for x in (r[6] or ())),
+            )
+            for r in mem_rows
+        )
+
+    return ObservationEnvelope(
+        world_id=world_id,
+        principal_id=principal_id,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        policy_version=policy_version,
+        records=records,
+        memories=memories,
+        truncated=truncated,
+    )
+
+
 def observe(
     conn: psycopg.Connection[Any],
     *,
@@ -215,7 +309,12 @@ def observe(
     limit: int = DEFAULT_OBSERVE_LIMIT,
     _token_resolver: TokenResolver = _default_token_resolver,
 ) -> ObservationEnvelope:
-    """Strictly read-only unified observation gate for ``principal_id`` at ``(S, T)``."""
+    """Strictly read-only unified observation gate for ``principal_id`` at ``(S, T)``.
+
+    Automatically wraps execution in a short ``SET LOCAL TRANSACTION READ ONLY`` transaction
+    when called on an idle connection (preventing ``idle in transaction`` leaks), while
+    cooperating cleanly with an already-active outer transaction.
+    """
     if branch is not None and branch.branch_id is not None:
         raise UnsupportedBranchError(
             f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
@@ -225,86 +324,98 @@ def observe(
     if snapshot_seq < 0:
         raise ValueError("snapshot_seq must be >= 0")
 
-    with conn.cursor() as cur:
-        try:
-            frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
-        except Exception as exc:
-            raise AuthorizationUnavailableError(
-                audit_reason=f"Failed reading world frontier state for {world_id}: {exc}"
-            ) from exc
+    in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+    if in_outer_tx:
+        with conn.cursor() as cur:
+            return _observe_on_cursor(
+                cur,
+                world_id=world_id,
+                principal_id=principal_id,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+                policy_version=policy_version,
+                entity_types=entity_types,
+                include_memories=include_memories,
+                limit=limit,
+                token_resolver=_token_resolver,
+            )
 
-        if frontier is None:
-            raise AccessDeniedError(audit_reason=f"World {world_id} not found")
-
-        current_commit_seq, has_future_superseded = frontier
-        is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
-
-        tokens = _resolve_authorized_tokens_fail_closed(
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        return _observe_on_cursor(
             cur,
             world_id=world_id,
             principal_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
-            is_live_frontier=is_live_frontier,
+            policy_version=policy_version,
+            entity_types=entity_types,
+            include_memories=include_memories,
+            limit=limit,
             token_resolver=_token_resolver,
         )
 
-        # Fetch limit + 1 to report exact truncation honestly
-        raw_rows = readonly.query_visible_entity_rows(
-            cur,
-            world_id=world_id,
-            principal_tokens=tokens,
-            snapshot_seq=snapshot_seq,
-            as_of=as_of,
-            use_live_fast_path=is_live_frontier,
-            limit=limit + 1,
-            entity_types=entity_types,
-        )
-        truncated = len(raw_rows) > limit
-        page_rows = raw_rows[:limit]
 
-        records = _build_observed_records(
-            cur,
-            world_id=world_id,
-            raw_rows=page_rows,
-            principal_tokens=tokens,
-            snapshot_seq=snapshot_seq,
-            as_of=as_of,
-            use_live_fast_path=is_live_frontier,
-        )
+def _read_entity_on_cursor(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+    entity_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+    token_resolver: TokenResolver,
+) -> ObservedRecord:
+    try:
+        frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
+    except Exception as exc:
+        raise AuthorizationUnavailableError(
+            audit_reason=f"Failed reading world frontier for {world_id}: {exc}"
+        ) from exc
 
-        memories: tuple[ObservedMemory, ...] = ()
-        if include_memories:
-            mem_rows = readonly.fetch_visible_actor_memories(
-                cur,
-                world_id=world_id,
-                actor_id=principal_id,
-                snapshot_seq=snapshot_seq,
-                as_of=as_of,
-            )
-            memories = tuple(
-                ObservedMemory(
-                    memory_id=r[0],
-                    memory_kind=str(r[1]),
-                    content_text=str(r[2]),
-                    confidence=float(r[3]) if r[3] is not None else None,
-                    observed_seq=int(r[4]),
-                    observed_at=r[5],
-                    source_entity_refs=tuple(str(x) for x in (r[6] or ())),
-                )
-                for r in mem_rows
-            )
+    if frontier is None:
+        raise AccessDeniedError(audit_reason=f"World {world_id} not found")
 
-    return ObservationEnvelope(
+    current_commit_seq, has_future_superseded = frontier
+    is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
+
+    tokens = _resolve_authorized_tokens_fail_closed(
+        cur,
         world_id=world_id,
         principal_id=principal_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
-        policy_version=policy_version,
-        records=records,
-        memories=memories,
-        truncated=truncated,
+        is_live_frontier=is_live_frontier,
+        token_resolver=token_resolver,
     )
+
+    row = readonly.query_single_visible_entity_row(
+        cur,
+        world_id=world_id,
+        entity_id=entity_id,
+        principal_tokens=tokens,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        use_live_fast_path=is_live_frontier,
+    )
+    if row is None:
+        raise AccessDeniedError(
+            audit_reason=(
+                f"Principal {principal_id!r} denied or missing entity {entity_id!r} "
+                f"at (seq={snapshot_seq}, as_of={as_of.isoformat()})"
+            )
+        )
+
+    records = _build_observed_records(
+        cur,
+        world_id=world_id,
+        raw_rows=(row,),
+        principal_tokens=tokens,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        use_live_fast_path=is_live_frontier,
+    )
+    return records[0]
 
 
 def read_entity_as(
@@ -322,7 +433,8 @@ def read_entity_as(
     """Point-read a single entity through the exact same bitemporal ACL gate.
 
     Raises ``AccessDeniedError`` with neutral message ``"Resource unavailable"`` whether the
-    record is missing, deleted, in the future, or unauthorized.
+    record is missing, deleted, in the future, or unauthorized. Closes its own short read-only
+    transaction automatically when called on an idle connection.
     """
     if branch is not None and branch.branch_id is not None:
         raise UnsupportedBranchError(
@@ -332,54 +444,27 @@ def read_entity_as(
         raise ValueError("read_entity_as() requires timezone-aware as_of datetime")
     _ = policy_version
 
-    with conn.cursor() as cur:
-        try:
-            frontier = readonly.fetch_world_frontier_state(cur, world_id=world_id, as_of=as_of)
-        except Exception as exc:
-            raise AuthorizationUnavailableError(
-                audit_reason=f"Failed reading world frontier for {world_id}: {exc}"
-            ) from exc
+    in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+    if in_outer_tx:
+        with conn.cursor() as cur:
+            return _read_entity_on_cursor(
+                cur,
+                world_id=world_id,
+                principal_id=principal_id,
+                entity_id=entity_id,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+                token_resolver=_token_resolver,
+            )
 
-        if frontier is None:
-            raise AccessDeniedError(audit_reason=f"World {world_id} not found")
-
-        current_commit_seq, has_future_superseded = frontier
-        is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
-
-        tokens = _resolve_authorized_tokens_fail_closed(
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        return _read_entity_on_cursor(
             cur,
             world_id=world_id,
             principal_id=principal_id,
+            entity_id=entity_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
-            is_live_frontier=is_live_frontier,
             token_resolver=_token_resolver,
         )
-
-        row = readonly.query_single_visible_entity_row(
-            cur,
-            world_id=world_id,
-            entity_id=entity_id,
-            principal_tokens=tokens,
-            snapshot_seq=snapshot_seq,
-            as_of=as_of,
-            use_live_fast_path=is_live_frontier,
-        )
-        if row is None:
-            raise AccessDeniedError(
-                audit_reason=(
-                    f"Principal {principal_id!r} denied or missing entity {entity_id!r} "
-                    f"at (seq={snapshot_seq}, as_of={as_of.isoformat()})"
-                )
-            )
-
-        records = _build_observed_records(
-            cur,
-            world_id=world_id,
-            raw_rows=(row,),
-            principal_tokens=tokens,
-            snapshot_seq=snapshot_seq,
-            as_of=as_of,
-            use_live_fast_path=is_live_frontier,
-        )
-        return records[0]

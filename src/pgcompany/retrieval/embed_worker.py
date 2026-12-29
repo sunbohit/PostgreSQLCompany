@@ -304,7 +304,12 @@ class EmbedWorker:
             if chunks:
                 texts = [_compose_embed_text(c.title_text, c.chunk_text) for c in chunks]
                 try:
-                    embed_wid = world_id if world_id is not None else claimed[0].world_id
+                    chunk_wids = {c.world_id for c in chunks}
+                    embed_wid = (
+                        world_id
+                        if world_id is not None
+                        else (next(iter(chunk_wids)) if len(chunk_wids) == 1 else None)
+                    )
                     vectors = self._provider.embed_batch(texts, world_id=embed_wid)
                     if len(vectors) != len(chunks):
                         raise EmbeddingDimensionError(

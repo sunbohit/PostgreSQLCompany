@@ -8,10 +8,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import psycopg
+
+from pgcompany.contracts.config import DatabaseConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,6 +62,75 @@ def run_fast() -> int:
     return 0
 
 
+def _verify_clean_downgrade_base() -> int:
+    """Assert ``alembic downgrade base`` leaves 0 user tables, functions, or triggers in public."""
+    direct_dsn = os.environ.get("PGCOMPANY_TEST_DIRECT_DSN", DatabaseConfig().direct_dsn)
+    with (
+        psycopg.connect(direct_dsn, connect_timeout=10, autocommit=True) as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            """
+            SELECT c.relname
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+               AND c.relkind IN ('r', 'p')
+               AND c.relname <> 'alembic_version'
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_depend d
+                    WHERE d.classid = 'pg_class'::regclass
+                      AND d.objid = c.oid
+                      AND d.deptype = 'e'
+               )
+             ORDER BY c.relname
+            """
+        )
+        leftover_tables = [r[0] for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT p.proname
+              FROM pg_proc p
+              JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = 'public'
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_depend d
+                    WHERE d.classid = 'pg_proc'::regclass
+                      AND d.objid = p.oid
+                      AND d.deptype = 'e'
+               )
+             ORDER BY p.proname
+            """
+        )
+        leftover_funcs = [r[0] for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT t.tgname
+              FROM pg_trigger t
+              JOIN pg_class c ON c.oid = t.tgrelid
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+               AND NOT t.tgisinternal
+             ORDER BY t.tgname
+            """
+        )
+        leftover_triggers = [r[0] for r in cur.fetchall()]
+
+    if leftover_tables or leftover_funcs or leftover_triggers:
+        print(
+            "ERROR: alembic downgrade base left residual objects in public schema: "
+            f"tables={leftover_tables}, functions={leftover_funcs}, triggers={leftover_triggers}",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "==> Verified clean downgrade base (0 residual user tables/functions/triggers in public)."
+    )
+    return 0
+
+
 def run_pg(*, skip_compose: bool, tear_down: bool) -> int:
     started_compose = False
     if not skip_compose:
@@ -74,15 +148,21 @@ def run_pg(*, skip_compose: bool, tear_down: bool) -> int:
         started_compose = True
 
     try:
-        alembic_steps: list[list[str]] = [
+        for step in (
             [*_tool_cmd("alembic"), "upgrade", "head"],
             [*_tool_cmd("alembic"), "downgrade", "base"],
-            [*_tool_cmd("alembic"), "upgrade", "head"],
-        ]
-        for step in alembic_steps:
+        ):
             rc = _run(step)
             if rc != 0:
                 return rc
+
+        rc = _verify_clean_downgrade_base()
+        if rc != 0:
+            return rc
+
+        rc = _run([*_tool_cmd("alembic"), "upgrade", "head"])
+        if rc != 0:
+            return rc
 
         rc = _run(
             [

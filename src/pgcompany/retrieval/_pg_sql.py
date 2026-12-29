@@ -55,10 +55,17 @@ HISTORICAL_SLICE_COUNT_PROBE_SQL = """
 SELECT count(*)
   FROM (
       SELECT 1
-        FROM search_chunks
-       WHERE world_id = %s
-         AND commit_seq <= %s
-         AND available_at <= %s
+        FROM search_chunks c
+       WHERE c.world_id = %s
+         AND c.commit_seq <= %s
+         AND c.available_at <= %s
+         AND (
+             c.superseded_seq IS NULL
+             OR c.superseded_seq > %s
+             OR c.superseded_available_at > %s
+         )
+         AND c.embedding IS NOT NULL
+         AND c.acl_tokens && %s::int4[]
        LIMIT %s
   ) probe
 """

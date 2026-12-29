@@ -34,6 +34,7 @@ from pgcompany.retrieval.rerank_client import (
     DeterministicHashEmbeddingProvider,
     DisabledRerankProvider,
     LexicalCrossRerankProvider,
+    QueryEmbeddingCache,
     RerankClient,
 )
 
@@ -213,3 +214,46 @@ def test_contract_validation_snippet_and_digest_excludes_wall_clock_timings() ->
         SearchTimings(9.9, 45.0, 2.0, 0.9, 57.8, "computed"),
     )
     assert r1.canonical_digest() == r2.canonical_digest()
+
+
+def test_adversarial_query_compiler_cjk_unclosed_quotes_metacharacters_and_lru_eviction() -> None:
+    """Fuzz-like offline checks for CJK, unclosed quotes, Tantivy/SQL metachars, & LRU eviction."""
+    # 1. Unclosed quote does not crash and still extracts code HP-2601 cleanly
+    p_unclosed = parse_search_query('check "HP-2601')
+    assert "HP-2601" in p_unclosed.exact_phrases
+    sql_u, params_u = build_paradedb_query_sql(p_unclosed)
+    assert "HP-2601" not in sql_u
+    assert "HP-2601" in params_u
+
+    # 2. CJK mixed with hyphenated code tokenizes CJK chars + preserves HP-2601 phrase
+    p_cjk = parse_search_query("查询合同 HP-2601 的审批")
+    assert p_cjk.exact_phrases == ("HP-2601",)
+    assert "合" in p_cjk.free_terms and "同" in p_cjk.free_terms
+    assert matches_exact_phrases("合同审批", "已签署 HP-2601 合同", p_cjk) is True
+    assert matches_exact_phrases("合同审批", "已签署 HP 设备 2601 批次", p_cjk) is False
+
+    # 3. Tantivy / SQL metacharacters stay 100% inside bind params (zero SQL interpolation)
+    p_meta = parse_search_query("foo:bar AND (baz OR *) [1 TO 9] \\ ' DROP TABLE worlds;")
+    sql_m, params_m = build_paradedb_query_sql(p_meta)
+    assert "DROP" not in sql_m
+    assert "'" not in sql_m.replace("'title_text'", "").replace("'chunk_text'", "")
+    assert len(params_m) >= 2
+
+    # 4. Multi-byte UTF-8 + emoji snippet rendering never slices mid-codepoint
+    utf8_text = (
+        ("中文前缀说明 " * 15) + "合同 HP-2601 审批通过 🚀 金额 ¥145,000 " + ("尾部说明 " * 15)
+    )
+    snip = build_focused_snippet(utf8_text, p_cjk, max_chars=48)
+    assert "HP-2601" in snip
+    assert isinstance(snip.encode("utf-8"), bytes)
+
+    # 5. L1 LRU eviction when lru_maxsize=2 drops least-recently-used key
+    cache = QueryEmbeddingCache(DeterministicHashEmbeddingProvider(), lru_maxsize=2)
+    cache._lru_put(("m", "k1"), "[0]")
+    cache._lru_put(("m", "k2"), "[1]")
+    # Touch k1 so k2 becomes least-recently-used
+    assert cache._lru_get(("m", "k1")) == "[0]"
+    cache._lru_put(("m", "k3"), "[2]")
+    assert cache._lru_get(("m", "k2")) is None
+    assert cache._lru_get(("m", "k1")) == "[0]"
+    assert cache._lru_get(("m", "k3")) == "[2]"

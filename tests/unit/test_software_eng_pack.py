@@ -8,7 +8,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pgcompany.contracts.kernel import OriginKind
-from pgcompany.contracts.observation import NEUTRAL_UNAVAILABLE_MESSAGE, ObservedRecord
+from pgcompany.contracts.observation import (
+    NEUTRAL_UNAVAILABLE_MESSAGE,
+    ObservedAttachment,
+    ObservedRecord,
+)
 from pgcompany.contracts.tools import (
     ERR_AMBIGUOUS_RECIPIENT,
     ERR_EMPTY_EDIT_REFUSED,
@@ -709,3 +713,61 @@ def test_release_gate_and_oncall_shift_schedule_cancel_rules() -> None:
         pack.compile_tool(carol, "cancel_oncall_shift", {"shift_id": "oncall:s1"}).error_code
         == ERR_IMMUTABLE_ENTITY
     )
+
+
+def test_software_eng_read_record_returns_effective_time_and_attachments_symmetry() -> None:
+    """Cover software_eng compile_read_record including effective_time and attachments fields."""
+    pack = SoftwareEngPack()
+    alice = _ctx("actor:alice")
+
+    # Empty / missing entity_id -> INVALID_ARGUMENTS
+    assert pack.compile_tool(alice, "read_record", {}).error_code == ERR_INVALID_ARGUMENTS
+    assert (
+        pack.compile_tool(alice, "read_record", {"entity_id": "  "}).error_code
+        == ERR_INVALID_ARGUMENTS
+    )
+
+    # Unauthorized or missing -> neutral RESOURCE_UNAVAILABLE and non-measurable
+    missing = pack.compile_tool(alice, "read_record", {"entity_id": "issue:secret"})
+    assert missing.error_code == ERR_RESOURCE_UNAVAILABLE
+    assert missing.error_message == NEUTRAL_UNAVAILABLE_MESSAGE
+    assert missing.is_measurable_act is False
+
+    # Authorized record returns symmetric effective_time & attachments matching knowledge_collab
+    alice.readable_records["issue:42"] = ObservedRecord(
+        entity_id="issue:42",
+        version=1,
+        entity_type="issue",
+        title="Race condition",
+        body_text="Details",
+        summary_snippet="Details",
+        parent_entity_id="team:core",
+        parent_title="Core Eng",
+        occurred_at=T0800,
+        available_at=T0800,
+        effective_time=T1000,
+        commit_seq=3,
+        actor_id="actor:bob",
+        binary_sha256=None,
+        metadata={"severity": "high"},
+        attachments=(
+            ObservedAttachment(
+                entity_id="att:trace",
+                version=1,
+                entity_type="attachment",
+                title="stacktrace.log",
+                binary_sha256="b" * 64,
+            ),
+        ),
+    )
+    hit = pack.compile_tool(alice, "read_record", {"entity_id": "issue:42"})
+    assert hit.kind == "read_result" and hit.read_result is not None
+    assert hit.read_result["effective_time"] == T1000.isoformat()
+    assert hit.read_result["attachments"] == [
+        {
+            "entity_id": "att:trace",
+            "title": "stacktrace.log",
+            "entity_type": "attachment",
+            "binary_sha256": "b" * 64,
+        }
+    ]

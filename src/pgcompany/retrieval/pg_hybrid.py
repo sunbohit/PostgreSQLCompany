@@ -131,6 +131,43 @@ def _resolve_tokens_fail_closed(
         ) from exc
 
 
+def _resolve_authorized_parent_titles(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    parent_ids: Sequence[str],
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    is_live_frontier: bool,
+) -> dict[str, str]:
+    """Resolve ``parent_entity_id -> title`` strictly through the same ACL gate as ``observe()``."""
+    if not parent_ids or not principal_tokens:
+        return {}
+    visible_entities = readonly.fetch_authorized_entity_heads(
+        cur,
+        world_id=world_id,
+        entity_ids=parent_ids,
+        principal_tokens=principal_tokens,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
+        use_live_fast_path=is_live_frontier,
+    )
+    visible_groups = readonly.fetch_authorized_group_titles(
+        cur,
+        world_id=world_id,
+        group_ids=parent_ids,
+        principal_tokens=principal_tokens,
+    )
+    resolved: dict[str, str] = {}
+    for pid in set(parent_ids):
+        if pid in visible_entities:
+            resolved[pid] = visible_entities[pid][3]
+        elif pid in visible_groups:
+            resolved[pid] = visible_groups[pid]
+    return resolved
+
+
 def _fetch_clamped_watermarks(
     cur: psycopg.Cursor[Any],
     *,
@@ -336,6 +373,9 @@ class PgHybridRetriever:
                         query.world_id,
                         query.snapshot_seq,
                         query.as_of,
+                        query.snapshot_seq,
+                        query.as_of,
+                        list(tokens),
                         self._config.historical_exact_vec_max_rows + 1,
                     ),
                 )
@@ -448,11 +488,13 @@ class PgHybridRetriever:
         candidates: dict[int, _RawCandidate] = {}
         vec_scores: dict[int, float] = {}
         recall_truncated = False
+        authorized_parents: dict[str, str] = {}
 
         in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
 
         def _execute_stage2(cur: psycopg.Cursor[Any], vec_lit: str | None) -> None:
             nonlocal bm25_seq, embed_seq, candidates, vec_scores, recall_truncated
+            nonlocal authorized_parents
             frontier = readonly.fetch_world_frontier_state(
                 cur,
                 world_id=query.world_id,
@@ -479,6 +521,20 @@ class PgHybridRetriever:
             )
             if not tokens:
                 return
+            # Close parent-container existence oracle on SearchFilters.parent_entity_id
+            if query.filters.parent_entity_id is not None:
+                allowed_filter_parents = _resolve_authorized_parent_titles(
+                    cur,
+                    world_id=query.world_id,
+                    parent_ids=(query.filters.parent_entity_id,),
+                    principal_tokens=tokens,
+                    snapshot_seq=query.snapshot_seq,
+                    as_of=query.as_of,
+                    is_live_frontier=is_live_frontier,
+                )
+                if query.filters.parent_entity_id not in allowed_filter_parents:
+                    return
+
             if is_live_frontier:
                 candidates, vec_scores, recall_truncated = self._run_live_frontier_recall(
                     cur,
@@ -494,6 +550,22 @@ class PgHybridRetriever:
                     parsed=parsed,
                     tokens=tokens,
                     query_vec_lit=vec_lit,
+                )
+
+            # Whole-envelope parent pruning (same ACL rule as observe.py): never leak
+            # unauthorized parent_entity_id or parent_title from denormalized search_chunks.
+            cand_parent_ids = [
+                c.parent_entity_id for c in candidates.values() if c.parent_entity_id is not None
+            ]
+            if cand_parent_ids:
+                authorized_parents = _resolve_authorized_parent_titles(
+                    cur,
+                    world_id=query.world_id,
+                    parent_ids=cand_parent_ids,
+                    principal_tokens=tokens,
+                    snapshot_seq=query.snapshot_seq,
+                    as_of=query.as_of,
+                    is_live_frontier=is_live_frontier,
                 )
 
         needs_compute = False
@@ -587,8 +659,22 @@ class PgHybridRetriever:
                 entity_id=item.row.entity_id,
                 version=item.row.version,
                 entity_type=item.row.entity_type,
-                parent_entity_id=item.row.parent_entity_id,
-                parent_title=item.row.parent_title,
+                parent_entity_id=(
+                    item.row.parent_entity_id
+                    if (
+                        item.row.parent_entity_id is not None
+                        and item.row.parent_entity_id in authorized_parents
+                    )
+                    else None
+                ),
+                parent_title=(
+                    authorized_parents[item.row.parent_entity_id]
+                    if (
+                        item.row.parent_entity_id is not None
+                        and item.row.parent_entity_id in authorized_parents
+                    )
+                    else ""
+                ),
                 owner_actor_id=item.row.owner_actor_id,
                 commit_seq=item.row.commit_seq,
                 available_at=item.row.available_at,

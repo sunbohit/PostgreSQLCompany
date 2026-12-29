@@ -37,7 +37,12 @@ def create_async_pool(
     *,
     use_direct: bool = False,
 ) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
-    """Create an async psycopg3 connection pool (caller should ``await pool.open()``)."""
+    """Create an async psycopg3 connection pool (caller should ``await pool.open()``).
+
+    On Windows, psycopg3 async mode requires ``asyncio.SelectorEventLoop`` (e.g.
+    ``asyncio.run(..., loop_factory=asyncio.SelectorEventLoop)``) rather than the default
+    ``ProactorEventLoop``.
+    """
     dsn = cfg.direct_dsn if use_direct else cfg.pooled_dsn
     return AsyncConnectionPool(
         conninfo=dsn,

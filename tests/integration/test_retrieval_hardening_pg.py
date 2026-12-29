@@ -355,6 +355,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             bm25_capped = PgHybridRetriever(
                 embedding_provider=emb,
                 config=RetrievalConfig(bm25_live_limit=2, vec_live_limit=60),
+                allow_cache_write=False,
             ).search(
                 conn,
                 RetrievalQuery(
@@ -375,6 +376,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             vec_capped = PgHybridRetriever(
                 embedding_provider=emb,
                 config=RetrievalConfig(bm25_live_limit=60, vec_live_limit=2),
+                allow_cache_write=False,
             ).search(
                 conn,
                 RetrievalQuery(
@@ -395,6 +397,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             mixed = PgHybridRetriever(
                 embedding_provider=emb,
                 config=RetrievalConfig(bm25_live_limit=1, vec_live_limit=6),
+                allow_cache_write=False,
             ).search(
                 conn,
                 RetrievalQuery(
@@ -416,6 +419,7 @@ def test_historical_slice_large_world_degradation_and_bidirectional_truncated_fl
             hist_degraded = PgHybridRetriever(
                 embedding_provider=emb,
                 config=RetrievalConfig(historical_exact_vec_max_rows=3),
+                allow_cache_write=False,
             ).search(
                 conn,
                 RetrievalQuery(

@@ -44,6 +44,44 @@ _WORLD_SCOPED_TABLES: tuple[str, ...] = (
     "worlds",
 )
 
+_ALL_28_CORE_TABLES: tuple[str, ...] = (
+    *_WORLD_SCOPED_TABLES,
+    "query_embedding_cache",
+    "blob_objects",
+    "parsed_artifact_cache",
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _enforce_zero_zombie_rows_and_zero_idle_in_txn() -> Iterator[None]:
+    """Session-end hard gate: all 28 core tables must have 0 rows & 0 idle-in-transaction."""
+    yield
+    cfg = get_test_db_config()
+    with (
+        psycopg.connect(cfg.direct_dsn, connect_timeout=10, autocommit=True) as conn,
+        conn.cursor() as cur,
+    ):
+        leftovers: dict[str, int] = {}
+        for tbl in _ALL_28_CORE_TABLES:
+            cur.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(tbl)))
+            row = cur.fetchone()
+            cnt = int(row[0]) if row is not None else 0
+            if cnt > 0:
+                leftovers[tbl] = cnt
+        assert not leftovers, f"Zombie rows leaked across core tables after tests: {leftovers}"
+
+        cur.execute(
+            """
+            SELECT pid, usename, application_name, state, left(query, 120)
+              FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> pg_backend_pid()
+               AND state = 'idle in transaction'
+            """
+        )
+        idle_txns = cur.fetchall()
+        assert not idle_txns, f"Leaked 'idle in transaction' sessions after tests: {idle_txns}"
+
 
 def get_test_db_config() -> DatabaseConfig:
     defaults = DatabaseConfig()

@@ -60,10 +60,20 @@ def compile_read_record(ctx: ToolCompileContext, args: dict[str, Any]) -> Compil
             "parent_title": rec.parent_title,
             "occurred_at": rec.occurred_at.isoformat(),
             "available_at": rec.available_at.isoformat(),
+            "effective_time": rec.effective_time.isoformat() if rec.effective_time else None,
             "commit_seq": rec.commit_seq,
             "actor_id": rec.actor_id,
             "binary_sha256": rec.binary_sha256,
             "metadata": rec.metadata,
+            "attachments": [
+                {
+                    "entity_id": att.entity_id,
+                    "title": att.title,
+                    "entity_type": att.entity_type,
+                    "binary_sha256": att.binary_sha256,
+                }
+                for att in rec.attachments
+            ],
         }
     )
 
