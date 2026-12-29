@@ -26,7 +26,7 @@ from pgcompany.contracts.kernel import (
     UnsupportedBranchError,
 )
 from pgcompany.contracts.observation import MemoryRevocationMode
-from pgcompany.kernel.acl import invalidate_revoked_entity_memories
+from pgcompany.kernel.acl import invalidate_revoked_entity_memories, record_group_membership
 from pgcompany.kernel.reservations import cancel_reservations, reserve_resources
 from pgcompany.store import kernel_repo
 
@@ -128,6 +128,32 @@ def commit_command(
             commit_seq=commit_seq,
             obligations=command.obligation_writes,
         )
+        for gmw in command.group_membership_writes:
+            record_group_membership(
+                cur,
+                world_id=command.world_id,
+                group_id=gmw.group_id,
+                member_id=gmw.member_id,
+                member_kind=gmw.member_kind,
+                commit_seq=commit_seq,
+                available_at=gmw.available_at,
+                is_active=gmw.is_active,
+                role_in_group=gmw.role_in_group,
+                memory_revocation_mode=memory_revocation_mode,
+            )
+        if command.scheduled_events:
+            kernel_repo.insert_scheduled_events(
+                cur,
+                world_id=command.world_id,
+                commit_seq=commit_seq,
+                scheduled_events=command.scheduled_events,
+            )
+        if command.complete_scheduled_dedup_tokens:
+            kernel_repo.complete_scheduled_events(
+                cur,
+                world_id=command.world_id,
+                dedup_tokens=command.complete_scheduled_dedup_tokens,
+            )
         event_ordinals = kernel_repo.insert_events(
             cur,
             command=command,

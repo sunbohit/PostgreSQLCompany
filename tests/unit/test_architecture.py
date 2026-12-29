@@ -90,6 +90,16 @@ def test_real_repository_passes_under_two_seconds() -> None:
             "R5-DOMAINS-ISOLATED",
         ),
         (
+            "src/pgcompany/domains/knowledge_collab/bad_sibling.py",
+            "from pgcompany.domains.software_eng import pack\n",
+            "R5-DOMAINS-ISOLATED",
+        ),
+        (
+            "src/pgcompany/domains/knowledge_collab/bad_readonly.py",
+            "from pgcompany.store import readonly\n",
+            "R5-DOMAINS-ISOLATED",
+        ),
+        (
             "src/pgcompany/env_adapters/bad_ops.py",
             "from pgcompany.operations import director\n",
             "R6-PACKAGE-DECOUPLING",

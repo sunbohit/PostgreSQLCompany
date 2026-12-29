@@ -11,6 +11,7 @@ from typing import Any
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.types.json import Jsonb
 
 from pgcompany.contracts.config import DatabaseConfig
 from pgcompany.kernel.acl import register_actor_acl
@@ -94,13 +95,32 @@ def meridian_world_factory(
     def _create(conn: psycopg.Connection[Any]) -> tuple[uuid.UUID, dict[str, int]]:
         world_id = uuid.uuid4()
         now = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
-        actors = [
-            ("actor:daniel", "internal", "Daniel Okafor"),
-            ("actor:maya", "internal", "Maya Patel"),
-            ("actor:priya", "internal", "Priya Nair"),
-            ("actor:helena", "internal", "Helena Lindqvist"),
-            ("actor:lucas", "internal", "Lucas Moreau"),
-            ("actor:ext_claire", "external", "Claire Bennett"),
+        actors: list[tuple[str, str, str, str, dict[str, Any]]] = [
+            ("actor:daniel", "internal", "Daniel Okafor", "Account Manager", {}),
+            ("actor:maya", "internal", "Maya Patel", "Project Analyst", {}),
+            ("actor:priya", "internal", "Priya Nair", "Finance Specialist", {}),
+            (
+                "actor:helena",
+                "internal",
+                "Helena Lindqvist",
+                "Project Director",
+                {"capabilities": ["budget_approver", "group_admin", "acl_admin"]},
+            ),
+            (
+                "actor:lucas",
+                "internal",
+                "Lucas Moreau",
+                "Delivery Lead",
+                {"can_edit_docs": False},
+            ),
+            (
+                "actor:kenji",
+                "internal",
+                "Kenji Sato",
+                "Operations Coordinator",
+                {"capabilities": ["group_admin"]},
+            ),
+            ("actor:ext_claire", "external", "Claire Bennett", "External Client", {}),
         ]
         tokens: dict[str, int] = {}
         with conn.transaction(), conn.cursor() as cur:
@@ -117,13 +137,14 @@ def meridian_world_factory(
                 """,
                 (world_id, now, now + timedelta(days=7)),
             )
-            for actor_id, kind, name in actors:
+            for actor_id, kind, name, role_title, profile in actors:
                 cur.execute(
                     """
-                    INSERT INTO actors (world_id, actor_id, actor_kind, display_name)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO actors (
+                        world_id, actor_id, actor_kind, display_name, role_title, profile_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (world_id, actor_id, kind, name),
+                    (world_id, actor_id, kind, name, role_title, Jsonb(profile)),
                 )
                 tokens[actor_id] = register_actor_acl(
                     cur,

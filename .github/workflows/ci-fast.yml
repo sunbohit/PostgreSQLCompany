@@ -58,18 +58,25 @@ jobs:
               "pgcompany.contracts.hashing",
               "pgcompany.contracts.kernel",
               "pgcompany.contracts.observation",
+              "pgcompany.contracts.tools",
               "pgcompany.store",
               "pgcompany.store.pool",
               "pgcompany.store.cas",
               "pgcompany.store.store_map",
               "pgcompany.store.readonly",
+              "pgcompany.store.tool_queries",
               "pgcompany.store.kernel_repo",
               "pgcompany.kernel",
               "pgcompany.kernel.acl",
               "pgcompany.kernel.commit",
+              "pgcompany.kernel.domain_pack",
               "pgcompany.kernel.reservations",
+              "pgcompany.kernel.tool_compile",
               "pgcompany.simulation.observe",
               "pgcompany.domains",
+              "pgcompany.domains.knowledge_collab",
+              "pgcompany.domains.knowledge_collab.pack",
+              "pgcompany.domains.knowledge_collab.shells",
               "pgcompany.retrieval",
           ]
           if "${{ matrix.extra }}" == "env":
@@ -77,6 +84,17 @@ jobs:
 
           for mod in modules:
               importlib.import_module(mod)
+
+          # Verify built-in DomainPack registry boots cleanly with zero CRUD tools
+          from pgcompany.contracts.tools import is_forbidden_crud_tool_name
+          from pgcompany.domains import build_default_registry
+
+          reg = build_default_registry()
+          assert "knowledge_collab" in reg.list_packs()
+          kc = reg.get("knowledge_collab")
+          for spec in kc.canonical_tools():
+              assert not is_forbidden_crud_tool_name(spec.canonical_name)
+              assert not is_forbidden_crud_tool_name(spec.default_shell.exposed_name)
           print(f"Verified isolated import for pgcompany[${{ matrix.extra }}]: {len(modules)} modules OK")
           PY
 

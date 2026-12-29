@@ -39,6 +39,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
     {
         "pool",
         "readonly",
+        "tool_queries",
         "log_segments",
         "store_map",
     }
@@ -211,12 +212,18 @@ def _check_imports_for_module(
                     )
                 )
 
-            # Rule 5: domains/ may only depend on contracts/, kernel/, or its own domain pack
+            # Rule 5: domains/ may only depend on contracts/, kernel/, or its own domain pack.
+            # The top-level package facade ``pgcompany.domains`` (__init__.py) may register
+            # built-in subpacks, while each concrete pack remains isolated from sibling packs.
             if top_layer == "domains" and _matches_prefix(target, "pgcompany"):
                 allowed = (
                     target in {"pgcompany", "pgcompany.domains"}
                     or _matches_prefix(target, "pgcompany.contracts")
                     or _matches_prefix(target, "pgcompany.kernel")
+                    or (
+                        module_name == "pgcompany.domains"
+                        and _matches_prefix(target, "pgcompany.domains")
+                    )
                 )
                 if not allowed and len(parts) >= 3:
                     own_pack = f"pgcompany.domains.{parts[2]}"

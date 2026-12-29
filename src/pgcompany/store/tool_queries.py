@@ -1,0 +1,301 @@
+"""Pure read-only PostgreSQL queries supporting deterministic ``tool_compile`` pre-checks (TC-08).
+
+Every function in this module executes strictly ``SELECT`` queries and belongs to the
+``_STORE_READONLY_MODULES`` whitelist enforced by ``scripts/check_architecture.py``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+import psycopg
+
+PATH_CASE_CONFLICT_SQL = """
+SELECT 1
+  FROM entity_versions
+ WHERE world_id = %s
+   AND superseded_seq IS NULL
+   AND is_deleted = FALSE
+   AND (metadata_json ? 'path')
+   AND lower(metadata_json->>'path') = lower(%s)
+   AND (%s::text IS NULL OR entity_id <> %s)
+   AND (%s::text IS NULL OR parent_entity_id = %s)
+ LIMIT 1
+"""
+
+
+def fetch_world_tool_meta(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+) -> tuple[str, str, int, int] | None:
+    """Return ``(domain_pack, lifecycle_state, current_epoch, current_commit_seq)``."""
+    cur.execute(
+        """
+        SELECT domain_pack, lifecycle_state, current_epoch, current_commit_seq
+          FROM worlds
+         WHERE world_id = %s
+        """,
+        (world_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    return (str(row[0]), str(row[1]), int(row[2]), int(row[3]))
+
+
+def fetch_actor_identity_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    actor_id: str,
+) -> tuple[Any, ...] | None:
+    cur.execute(
+        """
+        SELECT actor_id, actor_kind, display_name, role_title, timezone, profile_json, is_active
+          FROM actors
+         WHERE world_id = %s
+           AND actor_id = %s
+        """,
+        (world_id, actor_id),
+    )
+    return cur.fetchone()
+
+
+def fetch_group_info_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    group_id: str,
+) -> tuple[Any, ...] | None:
+    cur.execute(
+        """
+        SELECT group_id, group_kind, display_name, acl_token_id, rules_json
+          FROM org_groups
+         WHERE world_id = %s
+           AND group_id = %s
+        """,
+        (world_id, group_id),
+    )
+    return cur.fetchone()
+
+
+def resolve_recipient_rows(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    ref: str,
+) -> list[tuple[str, str, str, str | None]]:
+    """Return matching ``(target_id, target_kind, display_name, actor_kind)`` candidates."""
+    cleaned = ref.strip()
+    if not cleaned:
+        return []
+
+    cur.execute(
+        """
+        SELECT actor_id, display_name, actor_kind
+          FROM actors
+         WHERE world_id = %s AND actor_id = %s AND is_active = TRUE
+        """,
+        (world_id, cleaned),
+    )
+    actor_row = cur.fetchone()
+    if actor_row is not None:
+        return [(str(actor_row[0]), "actor", str(actor_row[1]), str(actor_row[2]))]
+
+    cur.execute(
+        """
+        SELECT group_id, group_kind, display_name
+          FROM org_groups
+         WHERE world_id = %s AND group_id = %s
+        """,
+        (world_id, cleaned),
+    )
+    group_row = cur.fetchone()
+    if group_row is not None:
+        return [(str(group_row[0]), str(group_row[1]), str(group_row[2]), None)]
+
+    matches: list[tuple[str, str, str, str | None]] = []
+    cur.execute(
+        """
+        SELECT actor_id, display_name, actor_kind
+          FROM actors
+         WHERE world_id = %s
+           AND is_active = TRUE
+           AND lower(display_name) = lower(%s)
+         ORDER BY actor_id ASC
+        """,
+        (world_id, cleaned),
+    )
+    for r in cur.fetchall():
+        matches.append((str(r[0]), "actor", str(r[1]), str(r[2])))
+
+    cur.execute(
+        """
+        SELECT group_id, group_kind, display_name
+          FROM org_groups
+         WHERE world_id = %s
+           AND lower(display_name) = lower(%s)
+         ORDER BY group_id ASC
+        """,
+        (world_id, cleaned),
+    )
+    for r in cur.fetchall():
+        matches.append((str(r[0]), str(r[1]), str(r[2]), None))
+    return matches
+
+
+def fetch_live_entity_head_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    entity_id: str,
+) -> tuple[Any, ...] | None:
+    """Fetch live head row (caller MUST verify authorization via ``read_entity_as`` first)."""
+    cur.execute(
+        """
+        SELECT entity_id, version, entity_type, parent_entity_id, title, body_text,
+               metadata_json, acl_tokens, content_sha256, available_at, binary_sha256, actor_id
+          FROM entity_versions
+         WHERE world_id = %s
+           AND entity_id = %s
+           AND superseded_seq IS NULL
+           AND is_deleted = FALSE
+        """,
+        (world_id, entity_id),
+    )
+    return cur.fetchone()
+
+
+def entity_exists_any_version(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    entity_id: str,
+) -> bool:
+    cur.execute(
+        "SELECT 1 FROM entity_versions WHERE world_id = %s AND entity_id = %s LIMIT 1",
+        (world_id, entity_id),
+    )
+    return cur.fetchone() is not None
+
+
+def has_case_insensitive_path_conflict(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    normalized_path: str,
+    exclude_entity_id: str | None = None,
+    parent_entity_id: str | None = None,
+) -> bool:
+    cur.execute(
+        PATH_CASE_CONFLICT_SQL,
+        (
+            world_id,
+            normalized_path,
+            exclude_entity_id,
+            exclude_entity_id,
+            parent_entity_id,
+            parent_entity_id,
+        ),
+    )
+    return cur.fetchone() is not None
+
+
+def fetch_acl_token_by_key(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    token_key: str,
+) -> int | None:
+    cur.execute(
+        "SELECT token_id FROM acl_token_dict WHERE world_id = %s AND token_key = %s",
+        (world_id, token_key),
+    )
+    row = cur.fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def is_actor_in_group_bitemporal(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    actor_id: str,
+    group_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+) -> bool:
+    """Return True if ``actor_id`` is a direct or nested active member of ``group_id``."""
+    cur.execute(
+        """
+        WITH RECURSIVE member_groups(gid, path) AS (
+            SELECT gm.group_id, ARRAY[gm.group_id]::text[]
+              FROM group_memberships gm
+             WHERE gm.world_id = %s
+               AND gm.member_id = %s
+               AND gm.member_kind = 'actor'
+               AND gm.is_active = TRUE
+               AND gm.commit_seq <= %s
+               AND gm.available_at <= %s
+               AND (
+                   gm.superseded_seq IS NULL
+                   OR gm.superseded_seq > %s
+                   OR gm.superseded_available_at > %s
+               )
+            UNION ALL
+            SELECT p.group_id, mg.path || p.group_id
+              FROM member_groups mg
+              JOIN group_memberships p
+                ON p.world_id = %s
+               AND p.member_id = mg.gid
+               AND p.member_kind = 'group'
+               AND p.is_active = TRUE
+               AND p.commit_seq <= %s
+               AND p.available_at <= %s
+               AND (
+                   p.superseded_seq IS NULL
+                   OR p.superseded_seq > %s
+                   OR p.superseded_available_at > %s
+               )
+             WHERE NOT (p.group_id = ANY(mg.path))
+        )
+        SELECT 1 FROM member_groups WHERE gid = %s LIMIT 1
+        """,
+        (
+            world_id,
+            actor_id,
+            snapshot_seq,
+            as_of,
+            snapshot_seq,
+            as_of,
+            world_id,
+            snapshot_seq,
+            as_of,
+            snapshot_seq,
+            as_of,
+            group_id,
+        ),
+    )
+    return cur.fetchone() is not None
+
+
+def fetch_obligation_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    obligation_id: str,
+) -> tuple[Any, ...] | None:
+    cur.execute(
+        """
+        SELECT obligation_id, owner_id, requester_id, source_entity_id,
+               obligation_kind, state, due_at, required_artifact,
+               witness_commit_seq, cadence_json
+          FROM obligations
+         WHERE world_id = %s
+           AND obligation_id = %s
+        """,
+        (world_id, obligation_id),
+    )
+    return cur.fetchone()

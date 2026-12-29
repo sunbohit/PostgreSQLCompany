@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
 from pgcompany.contracts.kernel import (
+    ActorKind,
     CommandConflictError,
     CommandReceipt,
     EdgeWrite,
@@ -27,6 +28,7 @@ from pgcompany.contracts.kernel import (
     OutboxWrite,
     ReservationConflictError,
     ReservationSpec,
+    ScheduledEventWrite,
     StaleEpochError,
     VersionConflictError,
     WorldNotWritableError,
@@ -562,6 +564,92 @@ def insert_action_ledger_row(
             payload_sha256,
         ),
     )
+
+
+def insert_rejected_action_ledger_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    actor_id: str,
+    actor_kind: ActorKind,
+    tool_name: str,
+    command_id: str,
+    at_sim_time: datetime,
+    args_digest: str,
+    is_measurable_act: bool = True,
+) -> None:
+    """Record a rejected tool invocation with ``commit_seq = NULL`` (no world seq increment)."""
+    cur.execute(
+        """
+        INSERT INTO action_ledger (
+            world_id, actor_id, actor_kind, tool_name, action_status,
+            is_measurable_act, command_id, commit_seq, at_sim_time,
+            sim_cost_minutes, args_digest
+        ) VALUES (%s, %s, %s, %s, 'rejected', %s, %s, NULL, %s, 0.0, %s)
+        """,
+        (
+            world_id,
+            actor_id,
+            actor_kind,
+            tool_name,
+            is_measurable_act,
+            command_id,
+            at_sim_time,
+            args_digest,
+        ),
+    )
+
+
+def insert_scheduled_events(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    commit_seq: int,
+    scheduled_events: Sequence[ScheduledEventWrite],
+) -> None:
+    """Enqueue future discrete-event completions atomically with the scheduling commit."""
+    for ordinal, sev in enumerate(scheduled_events):
+        reserved_seq = commit_seq * 1_000 + ordinal
+        cur.execute(
+            """
+            INSERT INTO sim_event_queue (
+                world_id, scheduled_time, phase, reserved_seq,
+                event_kind, actor_id, dedup_token, payload_json, status
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+            """,
+            (
+                world_id,
+                sev.scheduled_time,
+                sev.phase,
+                reserved_seq,
+                sev.event_kind,
+                sev.actor_id,
+                sev.dedup_token,
+                Jsonb(sev.payload),
+            ),
+        )
+
+
+def complete_scheduled_events(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    dedup_tokens: Sequence[str],
+) -> int:
+    """Transition due ``sim_event_queue`` entries to ``done`` inside the delivery transaction."""
+    if not dedup_tokens:
+        return 0
+    cur.execute(
+        """
+        UPDATE sim_event_queue
+           SET status = 'done'
+         WHERE world_id = %s
+           AND dedup_token = ANY(%s)
+           AND status IN ('pending', 'in_flight')
+        """,
+        (world_id, list(dedup_tokens)),
+    )
+    return cur.rowcount
 
 
 def insert_outbox_rows(

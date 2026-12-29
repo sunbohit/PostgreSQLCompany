@@ -189,6 +189,46 @@ class ReservationSpec:
 
 
 @dataclass(frozen=True)
+class GroupMembershipWrite:
+    """Bitemporal group/container membership transition executed inside ``commit_command``."""
+
+    group_id: str
+    member_id: str
+    member_kind: Literal["actor", "group"]
+    is_active: bool
+    available_at: datetime
+    role_in_group: str = "member"
+
+    def __post_init__(self) -> None:
+        if not self.group_id.strip():
+            raise ValueError("GroupMembershipWrite.group_id must be non-empty")
+        if not self.member_id.strip():
+            raise ValueError("GroupMembershipWrite.member_id must be non-empty")
+        _require_aware(self.available_at, "GroupMembershipWrite.available_at")
+
+
+@dataclass(frozen=True)
+class ScheduledEventWrite:
+    """Future discrete-event entry enqueued atomically in ``sim_event_queue``."""
+
+    scheduled_time: datetime
+    phase: int
+    event_kind: str
+    dedup_token: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    actor_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_aware(self.scheduled_time, "ScheduledEventWrite.scheduled_time")
+        if type(self.phase) is not int or self.phase < 0:
+            raise ValueError("ScheduledEventWrite.phase must be a non-negative integer")
+        if not self.event_kind.strip():
+            raise ValueError("ScheduledEventWrite.event_kind must be non-empty")
+        if not self.dedup_token.strip():
+            raise ValueError("ScheduledEventWrite.dedup_token must be non-empty")
+
+
+@dataclass(frozen=True)
 class KernelCommand:
     """Canonical domain-agnostic command submitted to ``kernel.commit_command``."""
 
@@ -209,6 +249,9 @@ class KernelCommand:
     events: tuple[EventSpec, ...] = ()
     reservations: tuple[ReservationSpec, ...] = ()
     cancel_reservation_ids: tuple[UUID, ...] = ()
+    group_membership_writes: tuple[GroupMembershipWrite, ...] = ()
+    scheduled_events: tuple[ScheduledEventWrite, ...] = ()
+    complete_scheduled_dedup_tokens: tuple[str, ...] = ()
     sim_cost_minutes: float = 0.0
     is_measurable_act: bool = True
     status: Literal["committed", "scheduled"] = "committed"
@@ -256,6 +299,9 @@ class KernelCommand:
                 "events": self.events,
                 "reservations": self.reservations,
                 "cancel_reservation_ids": self.cancel_reservation_ids,
+                "group_membership_writes": self.group_membership_writes,
+                "scheduled_events": self.scheduled_events,
+                "complete_scheduled_dedup_tokens": self.complete_scheduled_dedup_tokens,
                 "sim_cost_minutes": self.sim_cost_minutes,
                 "is_measurable_act": self.is_measurable_act,
                 "status": self.status,
