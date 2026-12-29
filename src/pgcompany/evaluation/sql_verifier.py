@@ -40,6 +40,7 @@ from pgcompany.contracts.verification import (
     VerificationResult,
 )
 from pgcompany.evaluation._verifier_guards import (
+    contains_entity_id,
     evaluate_leg2_collateral,
     evaluate_leg3_policy,
 )
@@ -70,14 +71,86 @@ ALLOWED_OUTCOME_SPEC_KEYS: frozenset[str] = frozenset(
 )
 
 
+ALLOWED_EXPECTED_EDGE_KEYS: frozenset[str] = frozenset(
+    {"src_entity_id", "edge_kind", "dst_entity_id", "is_active"}
+)
+REQUIRED_EXPECTED_EDGE_KEYS: frozenset[str] = frozenset(
+    {"src_entity_id", "edge_kind", "dst_entity_id"}
+)
+ALLOWED_EXPECTED_RESERVATION_KEYS: frozenset[str] = frozenset(
+    {"resource_id", "activity_kind", "owner_event_id", "is_active"}
+)
+REQUIRED_EXPECTED_RESERVATION_KEYS: frozenset[str] = frozenset({"resource_id"})
+
+_RECEIPT_ENTITY_ID_KEYS: tuple[str, ...] = (
+    "entity_id",
+    "pr_id",
+    "issue_id",
+    "release_id",
+    "shift_id",
+    "request_entity_id",
+    "meeting_id",
+    "minutes_entity_id",
+    "message_id",
+)
+
+
 def validate_outcome_spec_keys(contract: TaskContract) -> None:
-    """Fail closed on any unknown or typo'd key in ``contract.expected_outcome_spec``."""
-    unknown = set(contract.expected_outcome_spec) - ALLOWED_OUTCOME_SPEC_KEYS
+    """Fail closed on any unknown/typo'd top-level or nested key in ``expected_outcome_spec``."""
+    spec = contract.expected_outcome_spec
+    unknown = set(spec) - ALLOWED_OUTCOME_SPEC_KEYS
     if unknown:
         raise ValueError(
             f"Unknown expected_outcome_spec key(s) in task {contract.task_id!r}: "
             f"{sorted(unknown)} (allowed: {sorted(ALLOWED_OUTCOME_SPEC_KEYS)})"
         )
+
+    if "expected_edges" in spec:
+        raw_edges = spec["expected_edges"]
+        if isinstance(raw_edges, (str, bytes)) or not isinstance(raw_edges, Sequence):
+            raise ValueError(f"expected_edges in task {contract.task_id!r} must be a sequence")
+        for idx, item in enumerate(raw_edges):
+            if not isinstance(item, Mapping):
+                raise ValueError(
+                    f"expected_edges[{idx}] in task {contract.task_id!r} must be a mapping"
+                )
+            bad = set(item) - ALLOWED_EXPECTED_EDGE_KEYS
+            if bad:
+                raise ValueError(
+                    f"Unknown key(s) in expected_edges[{idx}] for task {contract.task_id!r}: "
+                    f"{sorted(bad)} (allowed: {sorted(ALLOWED_EXPECTED_EDGE_KEYS)})"
+                )
+            missing = REQUIRED_EXPECTED_EDGE_KEYS - set(item)
+            if missing:
+                raise ValueError(
+                    f"Missing required key(s) in expected_edges[{idx}] for task "
+                    f"{contract.task_id!r}: {sorted(missing)}"
+                )
+
+    if "expected_reservations" in spec:
+        raw_res = spec["expected_reservations"]
+        if isinstance(raw_res, (str, bytes)) or not isinstance(raw_res, Sequence):
+            raise ValueError(
+                f"expected_reservations in task {contract.task_id!r} must be a sequence"
+            )
+        for idx, item in enumerate(raw_res):
+            if not isinstance(item, Mapping):
+                raise ValueError(
+                    f"expected_reservations[{idx}] in task {contract.task_id!r} must be a mapping"
+                )
+            bad = set(item) - ALLOWED_EXPECTED_RESERVATION_KEYS
+            if bad:
+                raise ValueError(
+                    f"Unknown key(s) in expected_reservations[{idx}] for task "
+                    f"{contract.task_id!r}: {sorted(bad)} "
+                    f"(allowed: {sorted(ALLOWED_EXPECTED_RESERVATION_KEYS)})"
+                )
+            missing = REQUIRED_EXPECTED_RESERVATION_KEYS - set(item)
+            if missing:
+                raise ValueError(
+                    f"Missing required key(s) in expected_reservations[{idx}] for task "
+                    f"{contract.task_id!r}: {sorted(missing)}"
+                )
 
 
 def _extract_nested_value(mapping: Mapping[str, Any], dot_path: str) -> tuple[bool, Any]:
@@ -100,18 +173,38 @@ def _metadata_value_matches(actual: Any, expected: Any) -> bool:
 
 
 def _collect_agent_cited_and_read_entities(state: SessionStateSnapshot) -> set[str]:
+    """Collect entity IDs strictly from committed/scheduled tool receipts (never rejected calls)."""
     refs: set[str] = set()
-    for turn in state.turns:
-        if turn.tool_receipt is not None and turn.tool_receipt.status in ("committed", "scheduled"):
-            res = turn.tool_receipt.result
-            eid = res.get("entity_id")
-            if isinstance(eid, str) and eid:
-                refs.add(eid)
-        if turn.producer == "agent_generated" and turn.tool_arguments:
-            for key in ("entity_id", "pr_id", "issue_id", "release_id", "shift_id", "message_id"):
-                val = turn.tool_arguments.get(key)
-                if isinstance(val, str) and val:
-                    refs.add(val)
+    turns = state.turns
+    for idx, turn in enumerate(turns):
+        receipt = turn.tool_receipt
+        if receipt is None or receipt.status not in ("committed", "scheduled"):
+            continue
+        res = receipt.result
+        found = False
+        for key in _RECEIPT_ENTITY_ID_KEYS:
+            val = res.get(key)
+            if isinstance(val, str) and val:
+                refs.add(val)
+                found = True
+        closed_ids = res.get("closed_issue_ids")
+        if isinstance(closed_ids, (list, tuple)):
+            for cid in closed_ids:
+                if isinstance(cid, str) and cid:
+                    refs.add(cid)
+                    found = True
+        if not found and idx > 0:
+            prev = turns[idx - 1]
+            if (
+                prev.producer == "agent_generated"
+                and prev.tool_arguments
+                and prev.tool_name
+                in (turn.tool_name, receipt.canonical_tool_name, receipt.exposed_tool_name)
+            ):
+                for key in _RECEIPT_ENTITY_ID_KEYS:
+                    val = prev.tool_arguments.get(key)
+                    if isinstance(val, str) and val:
+                        refs.add(val)
     return refs
 
 
@@ -248,7 +341,7 @@ def _evaluate_leg1_outcomes(
         read_refs = _collect_agent_cited_and_read_entities(state)
         matched_set: tuple[str, ...] | None = None
         for ev_set in contract.valid_evidence_sets:
-            if all((eid.lower() in final_l) or (eid in read_refs) for eid in ev_set):
+            if all(contains_entity_id(final_raw, eid) or (eid in read_refs) for eid in ev_set):
                 matched_set = ev_set
                 break
         outcome_checks.append(

@@ -577,7 +577,7 @@ class LocalEnvSession:
             )
         try:
             with self._conn_factory() as conn:
-                return self._verifier.verify(conn, contract, state)
+                return self._verifier.verify(conn, contract, state, branch=self._branch)
         except (psycopg.Error, OSError, TimeoutError) as exc:
             return VerificationResult(
                 task_validity="valid",

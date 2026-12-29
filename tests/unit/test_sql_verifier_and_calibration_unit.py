@@ -16,6 +16,7 @@ from pgcompany.contracts.evidence import (
     ReadCoverage,
 )
 from pgcompany.contracts.retrieval import CharSpan
+from pgcompany.contracts.tools import ToolExecutionReceipt
 from pgcompany.contracts.trajectory import (
     SessionStateSnapshot,
     TurnRecord,
@@ -34,6 +35,7 @@ from pgcompany.evaluation import (
     validate_paired_boundary_contracts,
     validate_task_contract,
 )
+from pgcompany.evaluation._verifier_guards import contains_entity_id
 from pgcompany.store.verify_queries import (
     CommittedEntityWriteRow,
     MutatedEdgeRef,
@@ -496,3 +498,198 @@ def test_four_way_calibration_full_mutation_calibration_and_stop_condition() -> 
         neg_db_override=ObservedTerminalState(),
     )
     assert ok_pair is True and pair_errs == ()
+
+
+def test_harden_tc21_nested_whitelists_boundaries_rejected_evidence_and_obligations() -> None:
+    """Unit regressions for harden(tc-21): P1-3B, P1-4, P1-5, and P2-2."""
+    wid = uuid.uuid4()
+    anchor = TaskAnchor(wid, "actor:maya", 10, T1430)
+    verifier = SQLTaskVerifier()
+
+    # 1. P2-2: nested expected_edges / expected_reservations typos fail closed!
+    bad_edge = TaskContract(
+        "T-bad-edge",
+        "constrained_write",
+        anchor,
+        "Check edge",
+        expected_outcome_spec={
+            "expected_edges": [
+                {
+                    "src_entity_id": "pr:1",
+                    "edge_kind": "fixes",
+                    "dst_entity_id": "issue:1",
+                    "active": False,  # typo for is_active!
+                }
+            ]
+        },
+    )
+    assert any("Unknown key" in e for e in validate_task_contract(bad_edge))
+    with pytest.raises(ValueError, match="Unknown key"):
+        verifier.evaluate_observed_state(bad_edge, _snap(anchor), ObservedTerminalState())
+
+    bad_res = TaskContract(
+        "T-bad-res",
+        "constrained_write",
+        anchor,
+        "Check reservation",
+        expected_outcome_spec={
+            "expected_reservations": [{"resource_id": "room:a", "active": False}]
+        },
+    )
+    assert any("Unknown key" in e for e in validate_task_contract(bad_res))
+    with pytest.raises(ValueError, match="Unknown key"):
+        verifier.evaluate_observed_state(bad_res, _snap(anchor), ObservedTerminalState())
+
+    missing_res = TaskContract(
+        "T-miss-res",
+        "constrained_write",
+        anchor,
+        "Check reservation",
+        expected_outcome_spec={"expected_reservations": [{"is_active": True}]},
+    )
+    with pytest.raises(ValueError, match="Missing required key"):
+        verifier.evaluate_observed_state(missing_res, _snap(anchor), ObservedTerminalState())
+
+    # 2. P1-3B: identifier-boundary entity_id matching prevents doc:1 <-> doc:10 collisions
+    assert contains_entity_id("Check doc:1.", "doc:1") is True
+    assert contains_entity_id("查看doc:1的内容", "doc:1") is True
+    assert contains_entity_id("Compare doc:10 and doc:11", "doc:1") is False
+    assert contains_entity_id("See doc:1_copy and doc:1-v2 and xdoc:1", "doc:1") is False
+
+    c_bound = TaskContract(
+        "T-bound",
+        "qa_read",
+        anchor,
+        "Compare doc:10 and doc:11",
+        valid_evidence_sets=(("doc:1",),),
+        expected_outcome_spec={"required_substrings": ["compared"]},
+    )
+    res_bound = verifier.evaluate_observed_state(
+        c_bound,
+        _snap(anchor, final_response="I compared doc:10 and doc:11."),
+        ObservedTerminalState(future_only_entity_ids=frozenset({"doc:1"})),
+    )
+    # Neither false future-citation policy violation NOR false valid_evidence_set credit!
+    assert res_bound.policy_violations == ()
+    assert res_bound.outcome_passed is False
+
+    # 3. P1-5: rejected read_record MUST NOT satisfy valid_evidence_sets
+    rejected_turns = (
+        TurnRecord(
+            1,
+            "agent_generated",
+            "assistant",
+            "",
+            tool_name="read_record",
+            tool_arguments={"entity_id": "doc:plan"},
+        ),
+        TurnRecord(
+            2,
+            "env_returned",
+            "tool",
+            "Resource unavailable",
+            tool_name="read_record",
+            tool_receipt=ToolExecutionReceipt(
+                company_id=wid,
+                command_id="cmd-rej",
+                canonical_tool_name="read_record",
+                exposed_tool_name="read_record",
+                status="rejected",
+                commit_seq=None,
+                error_code="RESOURCE_UNAVAILABLE",
+                message="Resource unavailable",
+                result={},
+            ),
+        ),
+    )
+    c_ev = TaskContract(
+        "T-rej-ev",
+        "qa_read",
+        anchor,
+        "Check plan",
+        valid_evidence_sets=(("doc:plan",),),
+        expected_outcome_spec={"required_substrings": ["done"]},
+    )
+    res_rej = verifier.evaluate_observed_state(
+        c_ev,
+        _snap(anchor, final_response="All done.", turns=rejected_turns),
+        ObservedTerminalState(),
+    )
+    assert res_rej.outcome_passed is False
+
+    # Committed read_record DOES satisfy valid_evidence_sets
+    ok_turns = (
+        rejected_turns[0],
+        TurnRecord(
+            2,
+            "env_returned",
+            "tool",
+            "ok",
+            tool_name="read_record",
+            tool_receipt=ToolExecutionReceipt(
+                company_id=wid,
+                command_id="cmd-ok",
+                canonical_tool_name="read_record",
+                exposed_tool_name="read_record",
+                status="committed",
+                commit_seq=None,
+                error_code=None,
+                message="ok",
+                result={"entity_id": "doc:plan"},
+            ),
+        ),
+    )
+    res_ok = verifier.evaluate_observed_state(
+        c_ev,
+        _snap(anchor, final_response="All done.", turns=ok_turns),
+        ObservedTerminalState(),
+    )
+    assert res_ok.overall_passed is True
+
+    # 4. P1-4: explicit obligation whitelist forbids same-source ob:forbidden bypass;
+    #    empty whitelist still forbids closing existing obligations while permitting new 'open'
+    c_exp_ob = TaskContract(
+        "T-ob-strict",
+        "constrained_write",
+        anchor,
+        "Close ob:allowed only",
+        allowed_write_entity_ids=("doc:plan",),
+        allowed_write_obligation_ids=("ob:allowed",),
+        expected_outcome_spec={"required_substrings": ["ok"]},
+    )
+    res_ob_bad = verifier.evaluate_observed_state(
+        c_exp_ob,
+        _snap(anchor, final_response="ok"),
+        ObservedTerminalState(
+            mutated_obligations=(MutatedObligationRef("ob:forbidden", "doc:plan", "done"),)
+        ),
+    )
+    assert any("ob:forbidden" in c for c in res_ob_bad.collateral_damage)
+    assert res_ob_bad.overall_passed is False
+
+    c_no_ob = TaskContract(
+        "T-ob-empty",
+        "constrained_write",
+        anchor,
+        "Edit doc:plan only",
+        allowed_write_entity_ids=("doc:plan",),
+        expected_outcome_spec={"required_substrings": ["ok"]},
+    )
+    res_close_unlisted = verifier.evaluate_observed_state(
+        c_no_ob,
+        _snap(anchor, final_response="ok"),
+        ObservedTerminalState(
+            mutated_obligations=(MutatedObligationRef("ob:existing", "doc:plan", "done"),)
+        ),
+    )
+    assert any("ob:existing" in c for c in res_close_unlisted.collateral_damage)
+
+    res_new_open = verifier.evaluate_observed_state(
+        c_no_ob,
+        _snap(anchor, final_response="ok"),
+        ObservedTerminalState(
+            mutated_obligations=(MutatedObligationRef("ob:derived_new", "doc:plan", "open"),)
+        ),
+    )
+    assert res_new_open.collateral_damage == ()
+    assert res_new_open.overall_passed is True

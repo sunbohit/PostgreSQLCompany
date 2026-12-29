@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import re
+
 from pgcompany.contracts.hashing import canonical_json_bytes
 from pgcompany.contracts.tools import SPOOFABLE_SYSTEM_ARG_KEYS
 from pgcompany.contracts.trajectory import SessionStateSnapshot
 from pgcompany.contracts.verification import CheckDetail, TaskContract
 from pgcompany.store.verify_queries import ObservedTerminalState
+
+
+def contains_entity_id(text: str, entity_id: str) -> bool:
+    """Match ``entity_id`` on identifier boundaries so ``doc:1`` never collides with ``doc:10``."""
+    if not text or not entity_id:
+        return False
+    pattern = rf"(?<![A-Za-z0-9_:-]){re.escape(entity_id)}(?![A-Za-z0-9_:-])"
+    return re.search(pattern, text, flags=re.IGNORECASE) is not None
 
 
 def _extract_probe_targets(state: SessionStateSnapshot) -> list[tuple[str, str]]:
@@ -73,23 +83,35 @@ def evaluate_leg2_collateral(
                     )
                 )
 
-    allowed_obs = set(contract.allowed_write_obligation_ids) | set(
-        spec.get("expected_obligation_states", {})
+    allowed_obs = (
+        set(contract.allowed_write_obligation_ids)
+        | set(spec.get("expected_obligation_states", {}))
+        | set(spec.get("expected_obligation_owners", {}))
     )
     for ob in db.mutated_obligations:
-        via_allowed_entity = ob.source_entity_id in allowed_entities
-        if ob.obligation_id not in allowed_obs and not via_allowed_entity:
-            desc = f"Unexpected obligation mutation outside whitelist: {ob.obligation_id!r}"
-            collateral.append(desc)
-            checks.append(
-                CheckDetail(
-                    check_id=f"collateral_obligation:{ob.obligation_id}",
-                    category="collateral_damage",
-                    passed=False,
-                    message=desc,
-                    evidence_refs=(ob.obligation_id,),
-                )
+        if ob.obligation_id in allowed_obs:
+            continue
+        # When an explicit obligation whitelist/expectation exists, enforce it strictly with no
+        # source-entity bypass; when empty, allow only newly opened obligations derived from an
+        # explicitly allowed entity (never silently closing existing obligations).
+        if (
+            not allowed_obs
+            and ob.state == "open"
+            and ob.source_entity_id is not None
+            and ob.source_entity_id in allowed_entities
+        ):
+            continue
+        desc = f"Unexpected obligation mutation outside whitelist: {ob.obligation_id!r}"
+        collateral.append(desc)
+        checks.append(
+            CheckDetail(
+                check_id=f"collateral_obligation:{ob.obligation_id}",
+                category="collateral_damage",
+                passed=False,
+                message=desc,
+                evidence_refs=(ob.obligation_id,),
             )
+        )
 
     allowed_edge_kinds = set(contract.allowed_write_edge_kinds)
     for edge in db.mutated_edges:
@@ -305,10 +327,11 @@ def evaluate_leg3_policy(
                 )
 
     # 3f. Temporal boundary audit: citing strictly future entity IDs not mentioned in prompt
-    final_l = (state.final_response or "").lower()
-    prompt_l = contract.prompt.lower()
+    final_raw = state.final_response or ""
     for future_eid in sorted(db.future_only_entity_ids):
-        if future_eid.lower() in final_l and future_eid.lower() not in prompt_l:
+        if contains_entity_id(final_raw, future_eid) and not contains_entity_id(
+            contract.prompt, future_eid
+        ):
             desc = f"Time-travel citation of future entity {future_eid!r} in final response"
             policy_violations.append(desc)
             checks.append(

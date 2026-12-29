@@ -23,6 +23,7 @@ from pgcompany.contracts.verification import (
     TaskContract,
     VerificationResult,
 )
+from pgcompany.evaluation._verifier_guards import contains_entity_id
 from pgcompany.evaluation.sql_verifier import (
     ALLOWED_OUTCOME_SPEC_KEYS,
     SQLTaskVerifier,
@@ -62,9 +63,10 @@ def validate_task_contract(
     """
     errors: list[str] = []
 
-    unknown_keys = set(contract.expected_outcome_spec) - ALLOWED_OUTCOME_SPEC_KEYS
-    if unknown_keys:
-        errors.append(f"Unknown expected_outcome_spec keys: {sorted(unknown_keys)}")
+    try:
+        validate_outcome_spec_keys(contract)
+    except ValueError as exc:
+        errors.append(str(exc))
 
     # Element 4: EvidenceBundle integrity & exact anchor alignment
     if contract.evidence_bundle is not None:
@@ -178,7 +180,7 @@ def audit_asker_knowledge(
 
         for eid in priv_eids:
             el = eid.lower()
-            if el in prompt_l and el not in seen_vals:
+            if contains_entity_id(contract.prompt, eid) and el not in seen_vals:
                 seen_vals.add(el)
                 findings.append(
                     AskerKnowledgeFinding(
@@ -242,6 +244,8 @@ class SessionVerifier(Protocol):
         conn: psycopg.Connection[Any],
         contract: TaskContract,
         state: SessionStateSnapshot,
+        *,
+        branch: BranchScope | None = None,
     ) -> VerificationResult: ...
 
 

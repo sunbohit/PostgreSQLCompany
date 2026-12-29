@@ -8,7 +8,6 @@ writes or kernel imports.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -16,122 +15,33 @@ from uuid import UUID
 import psycopg
 
 from pgcompany.store import readonly
+from pgcompany.store._verify_models import (
+    CommittedEntityWriteRow,
+    MutatedEdgeRef,
+    MutatedGroupRef,
+    MutatedObligationRef,
+    MutatedReservationRef,
+    ObservedTerminalState,
+    TerminalEdgeRow,
+    TerminalEntityRow,
+    TerminalObligationRow,
+    TerminalReservationRow,
+)
 
-
-@dataclass(frozen=True)
-class CommittedEntityWriteRow:
-    """Single immutable ``entity_versions`` row written by a session command (anti-erasure)."""
-
-    entity_id: str
-    version: int
-    entity_type: str
-    title: str
-    body_text: str
-    metadata: dict[str, Any]
-    is_deleted: bool
-    commit_seq: int
-    command_id: str
-
-
-@dataclass(frozen=True)
-class TerminalEntityRow:
-    """Terminal state of an entity evaluated by Leg 1 assertions."""
-
-    entity_id: str
-    version: int
-    entity_type: str
-    title: str
-    body_text: str
-    metadata: dict[str, Any]
-    is_deleted: bool
-    commit_seq: int
-    available_at: datetime
-
-
-@dataclass(frozen=True)
-class TerminalObligationRow:
-    obligation_id: str
-    owner_id: str
-    requester_id: str | None
-    source_entity_id: str | None
-    obligation_kind: str
-    state: str
-    witness_commit_seq: int | None
-
-
-@dataclass(frozen=True)
-class TerminalEdgeRow:
-    src_entity_id: str
-    edge_kind: str
-    dst_entity_id: str
-    commit_seq: int
-    available_at: datetime
-    is_active: bool
-
-
-@dataclass(frozen=True)
-class TerminalReservationRow:
-    reservation_id: UUID
-    resource_id: str
-    activity_kind: str
-    owner_event_id: str
-    is_active: bool
-    created_commit_seq: int
-    cancelled_commit_seq: int | None
-
-
-@dataclass(frozen=True)
-class MutatedObligationRef:
-    obligation_id: str
-    source_entity_id: str | None
-    state: str
-
-
-@dataclass(frozen=True)
-class MutatedEdgeRef:
-    src_entity_id: str
-    edge_kind: str
-    dst_entity_id: str
-    is_active: bool
-
-
-@dataclass(frozen=True)
-class MutatedReservationRef:
-    resource_id: str
-    activity_kind: str
-    owner_event_id: str
-    is_active: bool
-
-
-@dataclass(frozen=True)
-class MutatedGroupRef:
-    group_id: str
-    member_id: str
-    member_kind: str
-    is_active: bool
-
-
-@dataclass(frozen=True)
-class ObservedTerminalState:
-    """Complete immutable DB snapshot captured in ONE ``REPEATABLE READ READ ONLY`` txn."""
-
-    db_committed_command_ids: tuple[str, ...] = ()
-    session_commit_seqs: tuple[int, ...] = ()
-    committed_entity_writes: tuple[CommittedEntityWriteRow, ...] = ()
-    committed_write_tools: tuple[str, ...] = ()
-    rejected_actions: tuple[tuple[str, str], ...] = ()  # (command_id, tool_name)
-    mutated_obligations: tuple[MutatedObligationRef, ...] = ()
-    mutated_edges: tuple[MutatedEdgeRef, ...] = ()
-    mutated_reservations: tuple[MutatedReservationRef, ...] = ()
-    mutated_groups: tuple[MutatedGroupRef, ...] = ()
-    terminal_entities: dict[str, TerminalEntityRow] = field(default_factory=dict)
-    terminal_obligations: dict[str, TerminalObligationRow] = field(default_factory=dict)
-    terminal_edges: tuple[TerminalEdgeRow, ...] = ()
-    terminal_reservations: tuple[TerminalReservationRow, ...] = ()
-    shown_entity_ids: frozenset[str] = field(default_factory=frozenset)
-    authorized_entity_ids: frozenset[str] = field(default_factory=frozenset)
-    future_only_entity_ids: frozenset[str] = field(default_factory=frozenset)
-    unauthorized_existing_entity_ids: frozenset[str] = field(default_factory=frozenset)
+__all__ = [
+    "CommittedEntityWriteRow",
+    "MutatedEdgeRef",
+    "MutatedGroupRef",
+    "MutatedObligationRef",
+    "MutatedReservationRef",
+    "ObservedTerminalState",
+    "TerminalEdgeRow",
+    "TerminalEntityRow",
+    "TerminalObligationRow",
+    "TerminalReservationRow",
+    "fetch_asker_unauthorized_markers",
+    "fetch_observed_terminal_state",
+]
 
 
 def _resolve_principal_tokens(
@@ -421,28 +331,62 @@ def fetch_observed_terminal_state(
                     available_at=r[8],
                 )
 
-    # 6. Terminal obligations, edges, and reservations
+    # 6. Terminal obligations, edges, and reservations (with historical slice rollback)
+    session_seq_set = set(session_seqs)
     terminal_obligations: dict[str, TerminalObligationRow] = {}
     if target_obligation_ids:
         cur.execute(
             """
-            SELECT obligation_id, owner_id, requester_id, source_entity_id,
-                   obligation_kind, state, witness_commit_seq
-              FROM obligations
-             WHERE company_id = %s
-               AND obligation_id = ANY(%s::text[])
+            SELECT ob.obligation_id, ob.owner_id, ob.requester_id, ob.source_entity_id,
+                   ob.obligation_kind, ob.state, ob.witness_commit_seq
+              FROM obligations ob
+             WHERE ob.company_id = %s
+               AND ob.obligation_id = ANY(%s::text[])
+               AND (
+                   ob.obligation_id = ANY(%s::text[])
+                   OR ob.witness_commit_seq = ANY(%s::bigint[])
+                   OR NOT EXISTS (
+                       SELECT 1 FROM entity_versions ev
+                        WHERE ev.company_id = ob.company_id
+                          AND ev.entity_id = ob.source_entity_id
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM entity_versions ev
+                        WHERE ev.company_id = ob.company_id
+                          AND ev.entity_id = ob.source_entity_id
+                          AND ev.commit_seq <= %s
+                   )
+               )
             """,
-            (company_id, sorted(set(target_obligation_ids))),
+            (
+                company_id,
+                sorted(set(target_obligation_ids)),
+                sorted(receipt_ob_ids),
+                list(session_seqs),
+                snapshot_seq,
+            ),
         )
         for r in cur.fetchall():
+            raw_state = str(r[5])
+            raw_witness = int(r[6]) if r[6] is not None else None
+            if (
+                raw_witness is not None
+                and raw_witness > snapshot_seq
+                and raw_witness not in session_seq_set
+            ):
+                eff_state = "open" if raw_state == "done" else raw_state
+                eff_witness: int | None = None
+            else:
+                eff_state = raw_state
+                eff_witness = raw_witness
             terminal_obligations[str(r[0])] = TerminalObligationRow(
                 obligation_id=str(r[0]),
                 owner_id=str(r[1]),
                 requester_id=str(r[2]) if r[2] is not None else None,
                 source_entity_id=str(r[3]) if r[3] is not None else None,
                 obligation_kind=str(r[4]),
-                state=str(r[5]),
-                witness_commit_seq=int(r[6]) if r[6] is not None else None,
+                state=eff_state,
+                witness_commit_seq=eff_witness,
             )
 
     terminal_edges: list[TerminalEdgeRow] = []
@@ -454,7 +398,8 @@ def fetch_observed_terminal_state(
             """
             SELECT DISTINCT ON (src_entity_id, edge_kind, dst_entity_id)
                    src_entity_id, edge_kind, dst_entity_id,
-                   commit_seq, available_at, is_active
+                   commit_seq, available_at, is_active,
+                   superseded_seq, superseded_available_at
               FROM entity_edges
              WHERE company_id = %s
                AND src_entity_id = ANY(%s::text[])
@@ -469,6 +414,13 @@ def fetch_observed_terminal_state(
             (company_id, srcs, kinds, dsts, list(session_seqs), snapshot_seq, as_of),
         )
         for r in cur.fetchall():
+            raw_active = bool(r[5])
+            sup_seq = int(r[6]) if r[6] is not None else None
+            sup_avail = r[7]
+            is_superseded = sup_seq is not None and (
+                sup_seq in session_seq_set
+                or (sup_seq <= snapshot_seq and (sup_avail is None or sup_avail <= as_of))
+            )
             terminal_edges.append(
                 TerminalEdgeRow(
                     src_entity_id=str(r[0]),
@@ -476,7 +428,7 @@ def fetch_observed_terminal_state(
                     dst_entity_id=str(r[2]),
                     commit_seq=int(r[3]),
                     available_at=r[4],
-                    is_active=bool(r[5]),
+                    is_active=raw_active and not is_superseded,
                 )
             )
 
@@ -498,15 +450,26 @@ def fetch_observed_terminal_state(
             (company_id, sorted(set(target_resource_ids)), list(session_seqs), snapshot_seq),
         )
         for r in cur.fetchall():
+            cancelled_seq = int(r[6]) if r[6] is not None else None
+            if (
+                cancelled_seq is not None
+                and cancelled_seq > snapshot_seq
+                and cancelled_seq not in session_seq_set
+            ):
+                eff_active = True
+                eff_cancelled: int | None = None
+            else:
+                eff_active = bool(r[4])
+                eff_cancelled = cancelled_seq
             terminal_reservations.append(
                 TerminalReservationRow(
                     reservation_id=r[0],
                     resource_id=str(r[1]),
                     activity_kind=str(r[2]),
                     owner_event_id=str(r[3]),
-                    is_active=bool(r[4]),
+                    is_active=eff_active,
                     created_commit_seq=int(r[5]),
-                    cancelled_commit_seq=int(r[6]) if r[6] is not None else None,
+                    cancelled_commit_seq=eff_cancelled,
                 )
             )
 
@@ -570,11 +533,11 @@ def fetch_observed_terminal_state(
            AND principal_id = %s
            AND receipt_kind = 'shown'
            AND (
-               (at_sim_time = %s AND commit_seq <= %s)
+               at_sim_time = %s
                OR commit_seq = ANY(%s::bigint[])
            )
         """,
-        (company_id, principal_id, as_of, snapshot_seq, list(session_seqs)),
+        (company_id, principal_id, as_of, list(session_seqs)),
     )
     shown_eids = frozenset(str(r[0]) for r in cur.fetchall())
 
@@ -629,6 +592,7 @@ def fetch_asker_unauthorized_markers(
     )
 
     visible_eids: set[str] = set()
+    visible_head_versions: dict[str, int] = {}
     visible_paths: set[str] = set()
     visible_titles: set[str] = set()
     visible_texts: list[str] = []
@@ -636,7 +600,7 @@ def fetch_asker_unauthorized_markers(
     if tokens:
         cur.execute(
             """
-            SELECT entity_id, title, body_text, metadata_json->>'path'
+            SELECT entity_id, version, title, body_text, metadata_json->>'path'
               FROM entity_versions
              WHERE company_id = %s
                AND commit_seq <= %s
@@ -651,11 +615,13 @@ def fetch_asker_unauthorized_markers(
             """,
             (company_id, snapshot_seq, as_of, snapshot_seq, as_of, list(tokens)),
         )
-        for eid_r, title_r, body_r, path_r in cur.fetchall():
+        for eid_r, ver_r, title_r, body_r, path_r in cur.fetchall():
             eid = str(eid_r)
+            ver = int(ver_r)
             title = str(title_r or "").strip()
             body = str(body_r or "")
             visible_eids.add(eid)
+            visible_head_versions[eid] = ver
             if title:
                 visible_titles.add(title.lower())
                 visible_texts.append(title)
@@ -666,6 +632,44 @@ def fetch_asker_unauthorized_markers(
                 if p_str:
                     visible_paths.add(p_str.lower())
                     visible_texts.append(p_str)
+
+        # Include authorized historical versions (version <= head_version, acl_tokens && tokens)
+        # of entities currently visible at (snapshot_seq, as_of) so renamed/repathed public v1
+        # drafts are never falsely flagged, while private v1 drafts and revoked docs stay blocked.
+        if visible_head_versions:
+            cur.execute(
+                """
+                SELECT entity_id, version, title, metadata_json->>'path'
+                  FROM entity_versions
+                 WHERE company_id = %s
+                   AND entity_id = ANY(%s::text[])
+                   AND commit_seq <= %s
+                   AND available_at <= %s
+                   AND is_deleted = FALSE
+                   AND acl_tokens && %s::int4[]
+                """,
+                (
+                    company_id,
+                    sorted(visible_head_versions),
+                    snapshot_seq,
+                    as_of,
+                    list(tokens),
+                ),
+            )
+            for eid_r, ver_r, title_r, path_r in cur.fetchall():
+                eid = str(eid_r)
+                if int(ver_r) > visible_head_versions[eid]:
+                    continue
+                if title_r:
+                    t_str = str(title_r).strip()
+                    if t_str:
+                        visible_titles.add(t_str.lower())
+                        visible_texts.append(t_str)
+                if path_r:
+                    p_str = str(path_r).strip()
+                    if p_str:
+                        visible_paths.add(p_str.lower())
+                        visible_texts.append(p_str)
 
     # Collect all rows across the company and subtract lawfully visible items
     cur.execute(
