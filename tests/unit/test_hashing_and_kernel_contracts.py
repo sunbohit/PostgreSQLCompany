@@ -14,7 +14,13 @@ from pgcompany.contracts.kernel import (
     EntityWrite,
     EventSpec,
     KernelCommand,
+    ObligationWrite,
     ReservationSpec,
+)
+from pgcompany.contracts.observation import (
+    NEUTRAL_UNAVAILABLE_MESSAGE,
+    AccessDeniedError,
+    AuthorizationUnavailableError,
 )
 
 
@@ -117,3 +123,25 @@ def test_reservation_spec_rejects_non_positive_range_and_branch_scope_fields() -
 
     scope = BranchScope(base_world_id=uuid.uuid4(), base_snapshot_seq=10)
     assert scope.branch_id is None
+
+
+def test_obligation_done_requires_close_with_witness_and_neutral_acl_errors() -> None:
+    with pytest.raises(ValueError, match="close_with_witness"):
+        ObligationWrite(
+            obligation_id="ob:1",
+            owner_id="actor:maya",
+            requester_id="actor:daniel",
+            source_entity_id="doc:meridian_plan",
+            obligation_kind="task",
+            state="done",
+            close_with_witness=False,
+        )
+
+    denied = AccessDeniedError(audit_reason="Private doc $145,000 owned by priya")
+    assert str(denied) == NEUTRAL_UNAVAILABLE_MESSAGE
+    assert "$145,000" not in str(denied)
+    assert "priya" not in str(denied)
+
+    auth_err = AuthorizationUnavailableError(audit_reason="PG timeout reading acl_token_dict")
+    assert str(auth_err) == NEUTRAL_UNAVAILABLE_MESSAGE
+    assert "acl_token_dict" not in str(auth_err)

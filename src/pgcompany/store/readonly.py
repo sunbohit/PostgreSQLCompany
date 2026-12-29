@@ -1,0 +1,577 @@
+"""Pure read-only PostgreSQL query helpers for bitemporal observation and ACL slices (TC-07).
+
+This module is part of ``_STORE_READONLY_MODULES``: it executes strictly read-only SELECT
+statements with ZERO ``DISTINCT ON`` full-history scans, relying on the O(1) row-level
+bitemporal predicate + compact ``INT4[]`` GIN overlap (``&&``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+import psycopg
+
+LIVE_OBSERVE_SQL = """
+SELECT ev.entity_id,
+       ev.version,
+       ev.entity_type,
+       ev.parent_entity_id,
+       ev.commit_seq,
+       ev.occurred_at,
+       ev.available_at,
+       ev.effective_time,
+       ev.actor_id,
+       ev.title,
+       ev.body_text,
+       ev.metadata_json,
+       ev.binary_sha256
+  FROM entity_versions ev
+ WHERE ev.world_id = %s
+   AND ev.superseded_seq IS NULL
+   AND ev.is_deleted = FALSE
+   AND ev.available_at <= %s
+   AND ev.acl_tokens && %s::int4[]
+ ORDER BY ev.available_at ASC, ev.commit_seq ASC, ev.entity_id ASC
+ LIMIT %s
+"""
+
+BITEMPORAL_OBSERVE_SQL = """
+SELECT ev.entity_id,
+       ev.version,
+       ev.entity_type,
+       ev.parent_entity_id,
+       ev.commit_seq,
+       ev.occurred_at,
+       ev.available_at,
+       ev.effective_time,
+       ev.actor_id,
+       ev.title,
+       ev.body_text,
+       ev.metadata_json,
+       ev.binary_sha256
+  FROM entity_versions ev
+ WHERE ev.world_id = %s
+   AND ev.commit_seq <= %s
+   AND ev.available_at <= %s
+   AND (
+       ev.superseded_seq IS NULL
+       OR ev.superseded_seq > %s
+       OR ev.superseded_available_at > %s
+   )
+   AND ev.is_deleted = FALSE
+   AND ev.acl_tokens && %s::int4[]
+ ORDER BY ev.available_at ASC, ev.commit_seq ASC, ev.entity_id ASC
+ LIMIT %s
+"""
+
+
+def fetch_world_frontier_state(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    as_of: datetime,
+) -> tuple[int, bool] | None:
+    """Return ``(current_commit_seq, has_future_superseded)`` for a world, or None if missing."""
+    cur.execute(
+        "SELECT current_commit_seq FROM worlds WHERE world_id = %s",
+        (world_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    current_commit_seq = int(row[0])
+
+    # Live fast path (superseded_seq IS NULL + principal_token_sets) is exact iff
+    # snapshot_seq >= current_commit_seq AND neither entity_versions nor group_memberships
+    # contains any transition with available_at/superseded_available_at strictly after as_of.
+    cur.execute(
+        """
+        SELECT (
+            EXISTS (
+                SELECT 1
+                  FROM entity_versions
+                 WHERE world_id = %s
+                   AND superseded_available_at > %s
+                 LIMIT 1
+            )
+            OR EXISTS (
+                SELECT 1
+                  FROM group_memberships
+                 WHERE world_id = %s
+                   AND (available_at > %s OR superseded_available_at > %s)
+                 LIMIT 1
+            )
+        )
+        """,
+        (world_id, as_of, world_id, as_of, as_of),
+    )
+    exists_row = cur.fetchone()
+    has_future_transition = bool(exists_row[0]) if exists_row is not None else False
+    return current_commit_seq, has_future_transition
+
+
+def fetch_live_principal_tokens(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+) -> tuple[int, ...]:
+    """O(1) lookup of current live ``INT4[]`` tokens from ``principal_token_sets``."""
+    cur.execute(
+        """
+        SELECT token_ids
+          FROM principal_token_sets
+         WHERE world_id = %s AND principal_id = %s
+        """,
+        (world_id, principal_id),
+    )
+    row = cur.fetchone()
+    if row is None or not row[0]:
+        return ()
+    return tuple(sorted({int(t) for t in row[0]}))
+
+
+def fetch_historical_principal_tokens(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+) -> tuple[int, ...]:
+    """Reconstruct exact ``INT4[]`` ACL tokens for ``principal_id`` at historical ``(S, T)``.
+
+    Expands dynamic container ``group_memberships`` recursively (with cycle detection) at
+    ``(snapshot_seq, as_of)`` while excluding ``mail_group`` (which uses send-time frozen
+    recipient snapshots on each message).
+    """
+    cur.execute(
+        "SELECT actor_kind FROM actors WHERE world_id = %s AND actor_id = %s",
+        (world_id, principal_id),
+    )
+    actor_row = cur.fetchone()
+    if actor_row is None:
+        return ()
+    actor_kind = str(actor_row[0])
+
+    keys = [principal_id]
+    if actor_kind == "internal":
+        keys.append("@internal")
+
+    cur.execute(
+        """
+        SELECT token_id
+          FROM acl_token_dict
+         WHERE world_id = %s AND token_key = ANY(%s)
+        """,
+        (world_id, keys),
+    )
+    tokens: set[int] = {int(r[0]) for r in cur.fetchall()}
+
+    cur.execute(
+        """
+        WITH RECURSIVE ancestor_groups(group_id, path) AS (
+            SELECT gm.group_id, ARRAY[gm.group_id]::text[]
+              FROM group_memberships gm
+             WHERE gm.world_id = %s
+               AND gm.member_id = %s
+               AND gm.member_kind = 'actor'
+               AND gm.is_active = TRUE
+               AND gm.commit_seq <= %s
+               AND gm.available_at <= %s
+               AND (
+                   gm.superseded_seq IS NULL
+                   OR gm.superseded_seq > %s
+                   OR gm.superseded_available_at > %s
+               )
+            UNION ALL
+            SELECT parent_gm.group_id, ag.path || parent_gm.group_id
+              FROM ancestor_groups ag
+              JOIN group_memberships parent_gm
+                ON parent_gm.world_id = %s
+               AND parent_gm.member_id = ag.group_id
+               AND parent_gm.member_kind = 'group'
+               AND parent_gm.is_active = TRUE
+               AND parent_gm.commit_seq <= %s
+               AND parent_gm.available_at <= %s
+               AND (
+                   parent_gm.superseded_seq IS NULL
+                   OR parent_gm.superseded_seq > %s
+                   OR parent_gm.superseded_available_at > %s
+               )
+             WHERE NOT (parent_gm.group_id = ANY(ag.path))
+        )
+        SELECT DISTINCT og.acl_token_id
+          FROM ancestor_groups ag
+          JOIN org_groups og
+            ON og.world_id = %s
+           AND og.group_id = ag.group_id
+         WHERE og.acl_token_id IS NOT NULL
+           AND og.group_kind <> 'mail_group'
+        """,
+        (
+            world_id,
+            principal_id,
+            snapshot_seq,
+            as_of,
+            snapshot_seq,
+            as_of,
+            world_id,
+            snapshot_seq,
+            as_of,
+            snapshot_seq,
+            as_of,
+            world_id,
+        ),
+    )
+    for row in cur.fetchall():
+        tokens.add(int(row[0]))
+    return tuple(sorted(tokens))
+
+
+def fetch_group_actor_members_at_slice(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    group_ids: Sequence[str],
+    snapshot_seq: int,
+    as_of: datetime,
+) -> tuple[str, ...]:
+    """Recursively expand nested ``group_memberships`` at ``(S, T)`` into unique ``actor_id``s."""
+    if not group_ids:
+        return ()
+    cur.execute(
+        """
+        WITH RECURSIVE members(member_id, member_kind, visited_groups) AS (
+            SELECT gm.member_id, gm.member_kind, ARRAY[gm.group_id]::text[]
+              FROM group_memberships gm
+             WHERE gm.world_id = %s
+               AND gm.group_id = ANY(%s)
+               AND gm.is_active = TRUE
+               AND gm.commit_seq <= %s
+               AND gm.available_at <= %s
+               AND (
+                   gm.superseded_seq IS NULL
+                   OR gm.superseded_seq > %s
+                   OR gm.superseded_available_at > %s
+               )
+            UNION ALL
+            SELECT child.member_id, child.member_kind, m.visited_groups || child.group_id
+              FROM members m
+              JOIN group_memberships child
+                ON child.world_id = %s
+               AND child.group_id = m.member_id
+               AND child.is_active = TRUE
+               AND child.commit_seq <= %s
+               AND child.available_at <= %s
+               AND (
+                   child.superseded_seq IS NULL
+                   OR child.superseded_seq > %s
+                   OR child.superseded_available_at > %s
+               )
+             WHERE m.member_kind = 'group'
+               AND NOT (child.group_id = ANY(m.visited_groups))
+        )
+        SELECT DISTINCT member_id
+          FROM members
+         WHERE member_kind = 'actor'
+         ORDER BY member_id ASC
+        """,
+        (
+            world_id,
+            list(group_ids),
+            snapshot_seq,
+            as_of,
+            snapshot_seq,
+            as_of,
+            world_id,
+            snapshot_seq,
+            as_of,
+            snapshot_seq,
+            as_of,
+        ),
+    )
+    return tuple(str(r[0]) for r in cur.fetchall())
+
+
+def query_visible_entity_rows(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    use_live_fast_path: bool,
+    limit: int,
+    entity_types: Sequence[str] | None = None,
+) -> list[tuple[Any, ...]]:
+    """Fetch authorized entity rows at ``(snapshot_seq, as_of)`` using pure row-level predicates."""
+    if not principal_tokens or limit <= 0:
+        return []
+    token_list = list(principal_tokens)
+
+    if use_live_fast_path:
+        if entity_types:
+            cur.execute(
+                """
+                SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
+                       ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
+                       ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
+                  FROM entity_versions ev
+                 WHERE ev.world_id = %s
+                   AND ev.superseded_seq IS NULL
+                   AND ev.is_deleted = FALSE
+                   AND ev.entity_type = ANY(%s)
+                   AND ev.available_at <= %s
+                   AND ev.acl_tokens && %s::int4[]
+                 ORDER BY ev.available_at ASC, ev.commit_seq ASC, ev.entity_id ASC
+                 LIMIT %s
+                """,
+                (world_id, list(entity_types), as_of, token_list, limit),
+            )
+        else:
+            cur.execute(LIVE_OBSERVE_SQL, (world_id, as_of, token_list, limit))
+        return list(cur.fetchall())
+
+    if entity_types:
+        cur.execute(
+            """
+            SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
+                   ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
+                   ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
+              FROM entity_versions ev
+             WHERE ev.world_id = %s
+               AND ev.commit_seq <= %s
+               AND ev.available_at <= %s
+               AND (
+                   ev.superseded_seq IS NULL
+                   OR ev.superseded_seq > %s
+                   OR ev.superseded_available_at > %s
+               )
+               AND ev.is_deleted = FALSE
+               AND ev.entity_type = ANY(%s)
+               AND ev.acl_tokens && %s::int4[]
+             ORDER BY ev.available_at ASC, ev.commit_seq ASC, ev.entity_id ASC
+             LIMIT %s
+            """,
+            (
+                world_id,
+                snapshot_seq,
+                as_of,
+                snapshot_seq,
+                as_of,
+                list(entity_types),
+                token_list,
+                limit,
+            ),
+        )
+    else:
+        cur.execute(
+            BITEMPORAL_OBSERVE_SQL,
+            (world_id, snapshot_seq, as_of, snapshot_seq, as_of, token_list, limit),
+        )
+    return list(cur.fetchall())
+
+
+def query_single_visible_entity_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    entity_id: str,
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    use_live_fast_path: bool,
+) -> tuple[Any, ...] | None:
+    """Lock the exact version of ``entity_id`` at ``(S, T)``, then check ``acl_tokens``."""
+    if not principal_tokens:
+        return None
+    token_list = list(principal_tokens)
+    if use_live_fast_path:
+        cur.execute(
+            """
+            SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
+                   ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
+                   ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
+              FROM entity_versions ev
+             WHERE ev.world_id = %s
+               AND ev.entity_id = %s
+               AND ev.superseded_seq IS NULL
+               AND ev.is_deleted = FALSE
+               AND ev.available_at <= %s
+               AND ev.acl_tokens && %s::int4[]
+            """,
+            (world_id, entity_id, as_of, token_list),
+        )
+        return cur.fetchone()
+
+    cur.execute(
+        """
+        SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
+               ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
+               ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
+          FROM entity_versions ev
+         WHERE ev.world_id = %s
+           AND ev.entity_id = %s
+           AND ev.commit_seq <= %s
+           AND ev.available_at <= %s
+           AND (
+               ev.superseded_seq IS NULL
+               OR ev.superseded_seq > %s
+               OR ev.superseded_available_at > %s
+           )
+           AND ev.is_deleted = FALSE
+           AND ev.acl_tokens && %s::int4[]
+        """,
+        (world_id, entity_id, snapshot_seq, as_of, snapshot_seq, as_of, token_list),
+    )
+    return cur.fetchone()
+
+
+def fetch_authorized_entity_heads(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    entity_ids: Sequence[str],
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    use_live_fast_path: bool,
+) -> dict[str, tuple[str, int, str, str, str | None]]:
+    """Fetch authorized ``(entity_id, version, entity_type, title, binary_sha256)`` heads."""
+    if not entity_ids or not principal_tokens:
+        return {}
+    unique_ids = sorted(set(entity_ids))
+    token_list = list(principal_tokens)
+
+    if use_live_fast_path:
+        cur.execute(
+            """
+            SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.binary_sha256
+              FROM entity_versions ev
+             WHERE ev.world_id = %s
+               AND ev.entity_id = ANY(%s)
+               AND ev.superseded_seq IS NULL
+               AND ev.is_deleted = FALSE
+               AND ev.available_at <= %s
+               AND ev.acl_tokens && %s::int4[]
+            """,
+            (world_id, unique_ids, as_of, token_list),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.binary_sha256
+              FROM entity_versions ev
+             WHERE ev.world_id = %s
+               AND ev.entity_id = ANY(%s)
+               AND ev.commit_seq <= %s
+               AND ev.available_at <= %s
+               AND (
+                   ev.superseded_seq IS NULL
+                   OR ev.superseded_seq > %s
+                   OR ev.superseded_available_at > %s
+               )
+               AND ev.is_deleted = FALSE
+               AND ev.acl_tokens && %s::int4[]
+            """,
+            (world_id, unique_ids, snapshot_seq, as_of, snapshot_seq, as_of, token_list),
+        )
+    return {
+        str(r[0]): (
+            str(r[0]),
+            int(r[1]),
+            str(r[2]),
+            str(r[3]),
+            str(r[4]) if r[4] is not None else None,
+        )
+        for r in cur.fetchall()
+    }
+
+
+def fetch_authorized_group_titles(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    group_ids: Sequence[str],
+    principal_tokens: Sequence[int],
+) -> dict[str, str]:
+    """Return ``group_id -> display_name`` only for containers in ``principal_tokens``."""
+    if not group_ids or not principal_tokens:
+        return {}
+    cur.execute(
+        """
+        SELECT group_id, display_name
+          FROM org_groups
+         WHERE world_id = %s
+           AND group_id = ANY(%s)
+           AND acl_token_id = ANY(%s::int4[])
+        """,
+        (world_id, sorted(set(group_ids)), list(principal_tokens)),
+    )
+    return {str(r[0]): str(r[1]) for r in cur.fetchall()}
+
+
+def fetch_attachment_edges_at_slice(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    src_entity_ids: Sequence[str],
+    snapshot_seq: int,
+    as_of: datetime,
+) -> dict[str, list[str]]:
+    """Fetch active ``attaches`` edges for ``src_entity_ids`` at ``(snapshot_seq, as_of)``."""
+    if not src_entity_ids:
+        return {}
+    cur.execute(
+        """
+        SELECT src_entity_id, dst_entity_id
+          FROM entity_edges
+         WHERE world_id = %s
+           AND src_entity_id = ANY(%s)
+           AND edge_kind = 'attaches'
+           AND is_active = TRUE
+           AND commit_seq <= %s
+           AND available_at <= %s
+           AND (
+               superseded_seq IS NULL
+               OR superseded_seq > %s
+               OR superseded_available_at > %s
+           )
+         ORDER BY src_entity_id ASC, dst_entity_id ASC
+        """,
+        (world_id, sorted(set(src_entity_ids)), snapshot_seq, as_of, snapshot_seq, as_of),
+    )
+    mapping: dict[str, list[str]] = {}
+    for src, dst in cur.fetchall():
+        mapping.setdefault(str(src), []).append(str(dst))
+    return mapping
+
+
+def fetch_visible_actor_memories(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    actor_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+) -> list[tuple[Any, ...]]:
+    """Read active subjective memories for ``actor_id`` at ``(snapshot_seq, as_of)``."""
+    cur.execute(
+        """
+        SELECT memory_id, memory_kind, content_text, confidence,
+               observed_seq, observed_at, source_entity_refs
+          FROM actor_memories
+         WHERE world_id = %s
+           AND actor_id = %s
+           AND observed_seq <= %s
+           AND observed_at <= %s
+           AND (invalidated_at_seq IS NULL OR invalidated_at_seq > %s)
+         ORDER BY observed_at ASC, observed_seq ASC, memory_id ASC
+        """,
+        (world_id, actor_id, snapshot_seq, as_of, snapshot_seq),
+    )
+    return list(cur.fetchall())

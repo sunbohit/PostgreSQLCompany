@@ -25,6 +25,8 @@ from pgcompany.contracts.kernel import (
     KernelCommand,
     UnsupportedBranchError,
 )
+from pgcompany.contracts.observation import MemoryRevocationMode
+from pgcompany.kernel.acl import invalidate_revoked_entity_memories
 from pgcompany.kernel.reservations import cancel_reservations, reserve_resources
 from pgcompany.store import kernel_repo
 
@@ -37,6 +39,7 @@ def commit_command(
     *,
     branch: BranchScope | None = None,
     allowed_lifecycle_states: Sequence[str] = DEFAULT_WRITABLE_STATES,
+    memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
     _before_commit_hook: Callable[[], None] | None = None,
 ) -> CommandReceipt:
     """Atomically validate and commit a ``KernelCommand`` in a single PostgreSQL transaction."""
@@ -87,6 +90,19 @@ def commit_command(
             command=command,
             commit_seq=commit_seq,
         )
+        # OQ-01 write-time invalidation: in strict_revoke mode, atomically invalidate
+        # subjective memories of actors who lost access to an updated/deleted entity.
+        if memory_revocation_mode == "strict_revoke":
+            for ew in command.entity_writes:
+                if command.expected_versions[ew.entity_id] > 0:
+                    invalidate_revoked_entity_memories(
+                        cur,
+                        world_id=command.world_id,
+                        entity_id=ew.entity_id,
+                        new_acl_tokens=ew.acl_tokens,
+                        is_deleted=ew.is_deleted,
+                        commit_seq=commit_seq,
+                    )
         kernel_repo.apply_edge_writes(
             cur,
             world_id=command.world_id,

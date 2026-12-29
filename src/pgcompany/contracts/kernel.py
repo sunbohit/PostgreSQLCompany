@@ -117,6 +117,7 @@ class EdgeWrite:
     is_active: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
     supersede_prior: bool = False
+    supersede_by_src_kind: bool = False
 
     def __post_init__(self) -> None:
         _require_aware(self.available_at, "EdgeWrite.available_at")
@@ -138,6 +139,10 @@ class ObligationWrite:
     def __post_init__(self) -> None:
         if self.due_at is not None:
             _require_aware(self.due_at, "ObligationWrite.due_at")
+        if self.state == "done" and not self.close_with_witness:
+            raise ValueError(
+                "Closing an obligation with state='done' requires close_with_witness=True"
+            )
 
 
 @dataclass(frozen=True)

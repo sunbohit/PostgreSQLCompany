@@ -654,3 +654,96 @@ def test_half_open_reservations_overlap_rejection_and_cancel_release() -> None:
                 (world_id,),
             )
             assert cur.fetchone() == (2,)
+
+
+@pytest.mark.pg_integration
+def test_obligation_first_witness_preserved_and_edge_supersede_by_src_kind() -> None:
+    cfg = _db_config()
+    t1 = datetime(2026, 9, 15, 13, 0, tzinfo=UTC)
+    t2 = datetime(2026, 9, 15, 14, 0, tzinfo=UTC)
+
+    with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
+        world_id = _create_world(conn)
+
+        # seq=1: close obligation with witness=1 and assign reports_to -> actor:daniel
+        commit_command(
+            conn,
+            KernelCommand(
+                world_id=world_id,
+                command_id="cmd-ob-close-1",
+                worker_epoch=1,
+                actor_id="actor:maya",
+                actor_kind="internal",
+                origin_kind="actor",
+                observed_seq=0,
+                occurred_at=t1,
+                tool_name="close_task",
+                obligation_writes=(
+                    ObligationWrite(
+                        obligation_id="ob:meridian-plan",
+                        owner_id="actor:maya",
+                        requester_id="actor:daniel",
+                        source_entity_id="doc:meridian_plan",
+                        obligation_kind="task",
+                        state="done",
+                        close_with_witness=True,
+                    ),
+                ),
+                edge_writes=(EdgeWrite("actor:maya", "reports_to", "actor:daniel", t1),),
+                events=(EventSpec("obligation_done", ("ob:meridian-plan",)),),
+            ),
+        )
+
+        # seq=2: touching a closed obligation must preserve original witness_commit_seq=1;
+        #        supersede_by_src_kind supersedes old reports_to -> daniel when moving to helena.
+        commit_command(
+            conn,
+            KernelCommand(
+                world_id=world_id,
+                command_id="cmd-ob-retouch-2",
+                worker_epoch=1,
+                actor_id="actor:helena",
+                actor_kind="internal",
+                origin_kind="actor",
+                observed_seq=1,
+                occurred_at=t2,
+                tool_name="reorg_and_audit",
+                obligation_writes=(
+                    ObligationWrite(
+                        obligation_id="ob:meridian-plan",
+                        owner_id="actor:maya",
+                        requester_id="actor:daniel",
+                        source_entity_id="doc:meridian_plan",
+                        obligation_kind="task",
+                        state="done",
+                        close_with_witness=True,
+                    ),
+                ),
+                edge_writes=(
+                    EdgeWrite(
+                        "actor:maya",
+                        "reports_to",
+                        "actor:helena",
+                        t2,
+                        supersede_by_src_kind=True,
+                    ),
+                ),
+                events=(EventSpec("manager_changed", ("actor:maya", "actor:helena")),),
+            ),
+        )
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT witness_commit_seq FROM obligations "
+                "WHERE world_id = %s AND obligation_id = 'ob:meridian-plan'",
+                (world_id,),
+            )
+            assert cur.fetchone() == (1,)
+
+            cur.execute(
+                "SELECT dst_entity_id, superseded_seq FROM entity_edges "
+                "WHERE world_id = %s AND src_entity_id = 'actor:maya' "
+                "AND edge_kind = 'reports_to' ORDER BY commit_seq",
+                (world_id,),
+            )
+            assert cur.fetchall() == [("actor:daniel", 2), ("actor:helena", None)]

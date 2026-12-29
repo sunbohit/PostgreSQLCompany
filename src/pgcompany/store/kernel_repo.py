@@ -341,7 +341,26 @@ def apply_edge_writes(
     edges: Sequence[EdgeWrite],
 ) -> None:
     for edge in edges:
-        if edge.supersede_prior:
+        if edge.supersede_by_src_kind:
+            cur.execute(
+                """
+                UPDATE entity_edges
+                   SET superseded_seq = %s,
+                       superseded_available_at = %s
+                 WHERE world_id = %s
+                   AND src_entity_id = %s
+                   AND edge_kind = %s
+                   AND superseded_seq IS NULL
+                """,
+                (
+                    commit_seq,
+                    edge.available_at,
+                    world_id,
+                    edge.src_entity_id,
+                    edge.edge_kind,
+                ),
+            )
+        elif edge.supersede_prior:
             cur.execute(
                 """
                 UPDATE entity_edges
@@ -408,7 +427,7 @@ def apply_obligation_writes(
                 due_at = EXCLUDED.due_at,
                 required_artifact = EXCLUDED.required_artifact,
                 witness_commit_seq = COALESCE(
-                    EXCLUDED.witness_commit_seq, obligations.witness_commit_seq
+                    obligations.witness_commit_seq, EXCLUDED.witness_commit_seq
                 ),
                 cadence_json = EXCLUDED.cadence_json,
                 updated_at = now()
