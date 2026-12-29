@@ -102,6 +102,7 @@ def commit_command(
                         new_acl_tokens=ew.acl_tokens,
                         is_deleted=ew.is_deleted,
                         commit_seq=commit_seq,
+                        effective_at=ew.available_at,
                     )
         kernel_repo.apply_edge_writes(
             cur,

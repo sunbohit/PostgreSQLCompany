@@ -243,25 +243,28 @@ def invalidate_revoked_entity_memories(
     new_acl_tokens: Sequence[int],
     is_deleted: bool,
     commit_seq: int,
+    effective_at: datetime,
 ) -> int:
     """Write-time ``strict_revoke`` invalidation when an entity's ACL shrinks or is deleted."""
     if is_deleted:
         cur.execute(
             """
             UPDATE actor_memories
-               SET invalidated_at_seq = %s
+               SET invalidated_at_seq = %s,
+                   invalidated_at_time = %s
              WHERE world_id = %s
                AND invalidated_at_seq IS NULL
                AND %s = ANY(source_entity_refs)
             """,
-            (commit_seq, world_id, entity_id),
+            (commit_seq, effective_at, world_id, entity_id),
         )
         return int(cur.rowcount)
 
     cur.execute(
         """
         UPDATE actor_memories am
-           SET invalidated_at_seq = %s
+           SET invalidated_at_seq = %s,
+               invalidated_at_time = %s
          WHERE am.world_id = %s
            AND am.invalidated_at_seq IS NULL
            AND %s = ANY(am.source_entity_refs)
@@ -273,7 +276,7 @@ def invalidate_revoked_entity_memories(
                   AND pts.token_ids && %s::int4[]
            )
         """,
-        (commit_seq, world_id, entity_id, list(new_acl_tokens)),
+        (commit_seq, effective_at, world_id, entity_id, list(new_acl_tokens)),
     )
     return int(cur.rowcount)
 
@@ -285,12 +288,14 @@ def invalidate_actor_memories_for_lost_access(
     actor_id: str,
     current_tokens: Sequence[int],
     commit_seq: int,
+    effective_at: datetime,
 ) -> int:
     """Write-time ``strict_revoke`` invalidation when an actor loses container membership."""
     cur.execute(
         """
         UPDATE actor_memories am
-           SET invalidated_at_seq = %s
+           SET invalidated_at_seq = %s,
+               invalidated_at_time = %s
          WHERE am.world_id = %s
            AND am.actor_id = %s
            AND am.invalidated_at_seq IS NULL
@@ -305,7 +310,7 @@ def invalidate_actor_memories_for_lost_access(
                    OR NOT (ev.acl_tokens && %s::int4[])
            )
         """,
-        (commit_seq, world_id, actor_id, list(current_tokens)),
+        (commit_seq, effective_at, world_id, actor_id, list(current_tokens)),
     )
     return int(cur.rowcount)
 
@@ -383,6 +388,7 @@ def record_group_membership(
                 actor_id=actor,
                 current_tokens=updated_tokens,
                 commit_seq=commit_seq,
+                effective_at=available_at,
             )
 
 

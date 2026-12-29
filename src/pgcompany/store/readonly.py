@@ -68,13 +68,40 @@ SELECT ev.entity_id,
 """
 
 
+FRONTIER_CHECK_SQL = """
+SELECT (
+    EXISTS (
+        SELECT 1
+          FROM entity_versions
+         WHERE world_id = %s
+           AND superseded_available_at > %s
+         LIMIT 1
+    )
+    OR EXISTS (
+        SELECT 1
+          FROM group_memberships
+         WHERE world_id = %s
+           AND available_at > %s
+         LIMIT 1
+    )
+    OR EXISTS (
+        SELECT 1
+          FROM group_memberships
+         WHERE world_id = %s
+           AND superseded_available_at > %s
+         LIMIT 1
+    )
+)
+"""
+
+
 def fetch_world_frontier_state(
     cur: psycopg.Cursor[Any],
     *,
     world_id: UUID,
     as_of: datetime,
 ) -> tuple[int, bool] | None:
-    """Return ``(current_commit_seq, has_future_superseded)`` for a world, or None if missing."""
+    """Return ``(current_commit_seq, has_future_transition)`` in O(log N) via frontier indexes."""
     cur.execute(
         "SELECT current_commit_seq FROM worlds WHERE world_id = %s",
         (world_id,),
@@ -84,30 +111,9 @@ def fetch_world_frontier_state(
         return None
     current_commit_seq = int(row[0])
 
-    # Live fast path (superseded_seq IS NULL + principal_token_sets) is exact iff
-    # snapshot_seq >= current_commit_seq AND neither entity_versions nor group_memberships
-    # contains any transition with available_at/superseded_available_at strictly after as_of.
-    cur.execute(
-        """
-        SELECT (
-            EXISTS (
-                SELECT 1
-                  FROM entity_versions
-                 WHERE world_id = %s
-                   AND superseded_available_at > %s
-                 LIMIT 1
-            )
-            OR EXISTS (
-                SELECT 1
-                  FROM group_memberships
-                 WHERE world_id = %s
-                   AND (available_at > %s OR superseded_available_at > %s)
-                 LIMIT 1
-            )
-        )
-        """,
-        (world_id, as_of, world_id, as_of, as_of),
-    )
+    # Split into three single-column index probes (idx_ev_superseded_avail, idx_gm_avail,
+    # idx_gm_superseded_avail) so PostgreSQL performs Index Only Scans without BitmapOr/SeqScan.
+    cur.execute(FRONTIER_CHECK_SQL, (world_id, as_of, world_id, as_of, world_id, as_of))
     exists_row = cur.fetchone()
     has_future_transition = bool(exists_row[0]) if exists_row is not None else False
     return current_commit_seq, has_future_transition
@@ -559,7 +565,7 @@ def fetch_visible_actor_memories(
     snapshot_seq: int,
     as_of: datetime,
 ) -> list[tuple[Any, ...]]:
-    """Read active subjective memories for ``actor_id`` at ``(snapshot_seq, as_of)``."""
+    """Read active subjective memories for ``actor_id`` at bitemporal slice ``(S, T)``."""
     cur.execute(
         """
         SELECT memory_id, memory_kind, content_text, confidence,
@@ -569,9 +575,13 @@ def fetch_visible_actor_memories(
            AND actor_id = %s
            AND observed_seq <= %s
            AND observed_at <= %s
-           AND (invalidated_at_seq IS NULL OR invalidated_at_seq > %s)
+           AND (
+               invalidated_at_seq IS NULL
+               OR invalidated_at_seq > %s
+               OR invalidated_at_time > %s
+           )
          ORDER BY observed_at ASC, observed_seq ASC, memory_id ASC
         """,
-        (world_id, actor_id, snapshot_seq, as_of, snapshot_seq),
+        (world_id, actor_id, snapshot_seq, as_of, snapshot_seq, as_of),
     )
     return list(cur.fetchall())

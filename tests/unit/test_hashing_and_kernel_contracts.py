@@ -22,6 +22,7 @@ from pgcompany.contracts.observation import (
     AccessDeniedError,
     AuthorizationUnavailableError,
 )
+from pgcompany.simulation.observe import _make_snippet
 
 
 def test_canonical_sha256_is_key_order_independent_and_utc_normalized() -> None:
@@ -145,3 +146,11 @@ def test_obligation_done_requires_close_with_witness_and_neutral_acl_errors() ->
     auth_err = AuthorizationUnavailableError(audit_reason="PG timeout reading acl_token_dict")
     assert str(auth_err) == NEUTRAL_UNAVAILABLE_MESSAGE
     assert "acl_token_dict" not in str(auth_err)
+
+
+def test_make_snippet_collapses_whitespace_and_truncates_cleanly() -> None:
+    assert _make_snippet("  Hello\n\t  Project   Meridian  ") == "Hello Project Meridian"
+    long_body = "word " * 80
+    snippet = _make_snippet(long_body, max_chars=30)
+    assert len(snippet) <= 30
+    assert snippet.endswith("…")
