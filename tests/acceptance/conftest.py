@@ -66,9 +66,9 @@ def _db_config() -> DatabaseConfig:
     )
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="package")
 def acc_run() -> Iterator[Callable[[Coroutine[Any, Any, T]], T]]:
-    """Reuse a single event loop across the module (avoids 15x Windows Proactor startup)."""
+    """Reuse a single event loop across the acceptance package."""
     loop = asyncio.new_event_loop()
     try:
         yield loop.run_until_complete
@@ -76,12 +76,12 @@ def acc_run() -> Iterator[Callable[[Coroutine[Any, Any, T]], T]]:
         loop.close()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="package")
 def acc_db_cfg() -> DatabaseConfig:
     return _db_config()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="package")
 def acc_pool(acc_db_cfg: DatabaseConfig) -> Iterator[ConnectionPool[Any]]:
     pool = create_sync_pool(acc_db_cfg)
     try:
@@ -90,7 +90,7 @@ def acc_pool(acc_db_cfg: DatabaseConfig) -> Iterator[ConnectionPool[Any]]:
         pool.close()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="package")
 def acc_registry() -> DomainPackRegistry:
     return build_default_registry()
 
@@ -102,7 +102,7 @@ def acc_conn_factory(
     return acc_pool.connection
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="package")
 def _golden_template_and_tracker(
     acc_pool: ConnectionPool[Any],
     acc_db_cfg: DatabaseConfig,

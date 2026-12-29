@@ -89,6 +89,8 @@ class DefaultSessionVerifier:
         db_written_entities: tuple[str, ...] = ()
         live_entities: dict[str, tuple[int, str, str, dict[str, Any]]] = {}
         obligations: dict[str, tuple[str, int | None]] = {}
+        # Skip empty DB txn for zero-write QA contracts with no entity/obligation assertions
+        # (connection-level health is still probed by LocalEnvSession.verify() via conn_factory).
         if state.committed_command_ids or target_entity_ids or exp_ob_states:
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")

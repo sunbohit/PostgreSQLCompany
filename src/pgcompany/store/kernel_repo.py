@@ -649,10 +649,14 @@ def complete_scheduled_events(
     *,
     world_id: UUID,
     dedup_tokens: Sequence[str],
-) -> int:
-    """Transition due ``sim_event_queue`` entries to ``done`` inside the delivery transaction."""
+) -> None:
+    """Transition due ``sim_event_queue`` entries to ``done`` inside the delivery transaction.
+
+    Returns ``None`` intentionally because callers may invoke this inside ``conn.pipeline()``,
+    where ``cur.rowcount`` is not populated until pipeline sync.
+    """
     if not dedup_tokens:
-        return 0
+        return
     cur.execute(
         """
         UPDATE sim_event_queue
@@ -663,7 +667,6 @@ def complete_scheduled_events(
         """,
         (world_id, list(dedup_tokens)),
     )
-    return cur.rowcount
 
 
 def insert_outbox_rows(

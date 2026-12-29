@@ -455,7 +455,8 @@ class LocalEnvSession:
                             branch=self._branch,
                         )
                 else:
-                    # Pure read or rejected write in frozen_world: slice state is unchanged.
+                    # Strictly valid in frozen_world (pure read/rejected write leaves slice
+                    # unchanged); must be bypassed once TC-14 enables reactive_sim clock advance.
                     obs = self._last_observation
         except _INFRA_EXCEPTIONS as exc:
             infra = InfraErrorInfo(
