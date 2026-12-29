@@ -369,6 +369,9 @@ def export_trajectory_for_training(
                 "tool_arguments": turn.tool_arguments,
                 "tool_status": turn.tool_receipt.status if turn.tool_receipt else None,
                 "tool_error_code": turn.tool_receipt.error_code if turn.tool_receipt else None,
+                "tool_result": (
+                    dict(turn.tool_receipt.result) if turn.tool_receipt is not None else None
+                ),
                 "token_ids": list(turn.token_ids) if turn.token_ids is not None else None,
                 "logprobs": list(turn.logprobs) if turn.logprobs is not None else None,
             }

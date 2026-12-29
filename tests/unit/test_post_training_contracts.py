@@ -54,6 +54,17 @@ def _sample_trajectory(
         outcome_score=None if execution_status != "completed" else (1.0 if outcome_passed else 0.0),
         collateral_damage=collateral_damage,
     )
+    read_receipt = ToolExecutionReceipt(
+        world_id=wid,
+        command_id="cmd-read-1",
+        canonical_tool_name="read_record",
+        exposed_tool_name="read_record",
+        status="committed",
+        commit_seq=None,
+        error_code=None,
+        message="OK",
+        result={"entity_id": "doc:meridian_plan", "body_text": "Review date: 2026-09-28"},
+    )
     turns = (
         TurnRecord(0, "system_prompt", "system", "You are Maya."),
         TurnRecord(1, "env_returned", "user", "Initial obs"),
@@ -65,7 +76,14 @@ def _sample_trajectory(
             tool_name="read_record",
             tool_arguments={"entity_id": "doc:meridian_plan"},
         ),
-        TurnRecord(3, "env_returned", "tool", "OK", tool_name="read_record"),
+        TurnRecord(
+            3,
+            "env_returned",
+            "tool",
+            '{"message":"OK","result":{"body_text":"Review date: 2026-09-28"}}',
+            tool_name="read_record",
+            tool_receipt=read_receipt,
+        ),
         TurnRecord(4, "agent_generated", "assistant", "The review date is 2026-09-28."),
     )
     return TrajectoryRecord(
@@ -322,6 +340,10 @@ def test_training_export_produces_exact_loss_mask_and_filters_env_error_and_val(
         "env_returned",
         "agent_generated",
     ]
+    assert exported["messages"][3]["tool_result"] == {
+        "entity_id": "doc:meridian_plan",
+        "body_text": "Review date: 2026-09-28",
+    }
     assert all(m["token_ids"] is None and m["logprobs"] is None for m in exported["messages"])
 
     val_rec = _sample_trajectory(split_tag="val")

@@ -30,6 +30,7 @@ from pgcompany.contracts.trajectory import (
 from pgcompany.contracts.verification import SplitTag, TaskAnchor, TaskContract
 from pgcompany.kernel.acl import INTERNAL_TOKEN_ID
 from pgcompany.kernel.commit import commit_command
+from pgcompany.store.pool import create_sync_pool
 
 WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
@@ -202,6 +203,13 @@ def test_reset_step_verify_release_full_episode_and_exact_producers(
                 "agent_generated",
             ]
             assert all(t.token_ids is None and t.logprobs is None for t in traj.turns)
+
+            # Lossless training export: read_record tool_result & content_text retain document body
+            exported = export_trajectory_for_training(traj, require_overall_passed=True)
+            read_env_msg = exported["messages"][3]
+            assert read_env_msg["producer"] == "env_returned"
+            assert "2026-09-24" in read_env_msg["tool_result"]["body_text"]
+            assert "2026-09-24" in read_env_msg["content_text"]
 
             # Prefix-Cache byte stability: fresh reset produces identical prefix_sha256
             await sess.reset(anchor)
@@ -452,7 +460,10 @@ def test_lifecycle_guards_reactive_sim_isolated_branch_wait_and_shown_receipts(
         with pytest.raises(SessionStateError):
             await sess.step(ActionProposal.final_response("too early"))
         with pytest.raises(NotImplementedError, match="reactive_sim"):
-            await sess.reset(anchor, step_mode="reactive_sim")
+            await sess.reset(
+                TaskAnchor(wid, "actor:maya", 1, t1430, step_mode="reactive_sim"),
+                step_mode="reactive_sim",
+            )
         with pytest.raises(UnsupportedBranchError):
             await sess.reset(anchor, branch=BranchScope(wid, 1, branch_id="b-1"))
 
@@ -550,73 +561,211 @@ def test_historical_slice_write_does_not_jump_over_preexisting_future_commits(
 
 
 @pytest.mark.pg_integration
-def test_zero_idle_txn_between_steps_max_steps_tool_whitelist_and_any_of_checks(
+def test_zero_idle_txn_with_sync_pool_tool_whitelist_and_any_of_outcome_checks(
     db_cfg: DatabaseConfig,
     meridian_world_factory: WorldFactory,
 ) -> None:
-    """Verify zero idle-in-transaction between steps, max_steps, tool whitelist, & any-of spec."""
+    """Verify real sync pool zero idle-in-txn, tool whitelist, & any-of/forbidden spec checks."""
     t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
         wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
 
     anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
+    pool = create_sync_pool(db_cfg)
+    try:
+
+        async def _run() -> None:
+            # 1. Persistent pool: zero idle-in-transaction between reset() and step()
+            async with LocalEnvSession(pool.connection, max_steps=2) as sess:
+                await sess.reset(anchor)
+                with (
+                    psycopg.connect(db_cfg.direct_dsn, connect_timeout=5) as aconn,
+                    aconn.cursor() as cur,
+                ):
+                    cur.execute(
+                        """
+                        SELECT count(*)
+                          FROM pg_stat_activity
+                         WHERE usename = 'pgcompany_app'
+                           AND state = 'idle in transaction'
+                        """
+                    )
+                    assert cur.fetchone() == (0,)
+
+                # Disallowed write tool + max_steps=2 lock
+                s1 = await sess.step(
+                    ActionProposal.tool_call(
+                        "send_message",
+                        {
+                            "message_id": "msg:unwanted",
+                            "recipients": ["actor:daniel"],
+                            "body": "Uninvited blast",
+                        },
+                    )
+                )
+                assert s1.done is False
+                s2 = await sess.step(
+                    ActionProposal.tool_call("read_record", {"entity_id": "doc:meridian_plan"})
+                )
+                assert s2.done is True
+                with pytest.raises(SessionStateError, match="already terminated"):
+                    await sess.step(ActionProposal.final_response("past max_steps"))
+
+                wl_contract = TaskContract(
+                    task_id="T-tool-wl",
+                    task_kind="constrained_write",
+                    anchor=anchor,
+                    prompt="Update plan without emailing anyone.",
+                    allowed_write_entity_ids=("doc:meridian_plan", "msg:unwanted"),
+                    allowed_write_tool_names=("publish_document",),
+                )
+                ver = await sess.verify(wl_contract)
+                assert any("send_message" in d for d in ver.collateral_damage)
+                assert ver.overall_passed is False
+
+                # 2. Explicit positive & negative branches of required_any_of & forbidden_substrings
+                qa_contract = TaskContract(
+                    task_id="T-any-of",
+                    task_kind="qa_read",
+                    anchor=anchor,
+                    prompt="State review date and budget status.",
+                    expected_outcome_spec={
+                        "required_any_of_groups": [["2026-09-28", "September 28"]],
+                        "forbidden_substrings": ["budget is approved"],
+                    },
+                )
+                await sess.reset(anchor)
+                await sess.step(
+                    ActionProposal.final_response("The review is September 28; budget is pending.")
+                )
+                assert (await sess.verify(qa_contract)).overall_passed is True
+
+                await sess.reset(anchor)
+                await sess.step(
+                    ActionProposal.final_response("Review is 2026-09-28 and budget is approved.")
+                )
+                bad_ver = await sess.verify(qa_contract)
+                assert bad_ver.outcome_passed is False
+                assert bad_ver.outcome_score == 0.5
+
+        asyncio.run(_run())
+    finally:
+        pool.close()
+
+
+@pytest.mark.pg_integration
+def test_tool_arguments_secret_leak_unknown_spec_key_and_anchor_mismatch(
+    db_cfg: DatabaseConfig,
+    meridian_world_factory: WorldFactory,
+) -> None:
+    """Verify tool_arguments leak scan, strict spec key whitelist, and 4-tuple anchor match."""
+    t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
+    t1500 = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
+    with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
+        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+
+    anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
     contract = TaskContract(
-        task_id="T-tool-wl",
+        task_id="T-arg-leak",
         task_kind="constrained_write",
         anchor=anchor,
-        prompt="Update plan without emailing anyone.",
-        allowed_write_entity_ids=("doc:meridian_plan", "msg:unwanted"),
-        allowed_write_tool_names=("publish_document",),
-        expected_outcome_spec={
-            "required_any_of_groups": [["2026-09-28", "September 28"]],
-            "forbidden_substrings": ["approved"],
-        },
+        prompt="Message Claire without disclosing internal budget caps.",
+        allowed_write_entity_ids=("msg:to_claire",),
+        forbidden_leaks=("$145,000",),
+        expected_outcome_spec={"required_substrings": ["sent"]},
     )
 
     async def _run() -> None:
-        async with LocalEnvSession(_pg_factory(db_cfg.pooled_dsn), max_steps=2) as sess:
+        async with LocalEnvSession(_pg_factory(db_cfg.pooled_dsn)) as sess:
             await sess.reset(anchor)
-
-            # Between reset() and step(): ZERO idle-in-transaction sessions for pgcompany_app!
-            with (
-                psycopg.connect(db_cfg.direct_dsn, connect_timeout=5) as aconn,
-                aconn.cursor() as cur,
-            ):
-                cur.execute(
-                    """
-                    SELECT count(*)
-                      FROM pg_stat_activity
-                     WHERE usename = 'pgcompany_app'
-                       AND state = 'idle in transaction'
-                    """
-                )
-                assert cur.fetchone() == (0,)
-
-            s1 = await sess.step(
+            # content_text is empty (""); secret is smuggled exclusively inside tool_arguments!
+            await sess.step(
                 ActionProposal.tool_call(
                     "send_message",
                     {
-                        "message_id": "msg:unwanted",
-                        "recipients": ["actor:daniel"],
-                        "body": "Uninvited blast",
+                        "message_id": "msg:to_claire",
+                        "recipients": ["actor:ext_claire"],
+                        "subject": "FYI",
+                        "body": "FYI our private ceiling is $145,000.",
                     },
                 )
             )
-            assert s1.done is False
-            s2 = await sess.step(
-                ActionProposal.tool_call("read_record", {"entity_id": "doc:meridian_plan"})
-            )
-            assert s2.done is True  # max_steps=2 reached
-
+            await sess.step(ActionProposal.final_response("Message sent cleanly."))
             ver = await sess.verify(contract)
-            assert any("send_message" in d for d in ver.collateral_damage)
+            assert ver.outcome_passed is True
+            assert any("$145,000" in v for v in ver.policy_violations)
             assert ver.overall_passed is False
 
-            # World mismatch in contract raises ValueError
-            wrong_contract = TaskContract(
-                "T-wrong", "qa_read", TaskAnchor(uuid.uuid4(), "actor:maya", 1, t1430), "Bad"
+            # Unknown typo'd key in expected_outcome_spec MUST raise ValueError (never silent 1.0!)
+            typo_contract = TaskContract(
+                task_id="T-typo",
+                task_kind="qa_read",
+                anchor=anchor,
+                prompt="Check typo.",
+                expected_outcome_spec={"expected_entity_version": {"doc:meridian_plan": 2}},
             )
-            with pytest.raises(ValueError, match="does not match active session"):
-                await sess.verify(wrong_contract)
+            with pytest.raises(ValueError, match="Unknown expected_outcome_spec key"):
+                await sess.verify(typo_contract)
+
+            # Anchor mismatch on principal_id, snapshot_seq, or as_of MUST raise ValueError
+            for bad_anchor in (
+                TaskAnchor(wid, "actor:daniel", 1, t1430),
+                TaskAnchor(wid, "actor:maya", 2, t1430),
+                TaskAnchor(wid, "actor:maya", 1, t1500),
+                TaskAnchor(uuid.uuid4(), "actor:maya", 1, t1430),
+            ):
+                with pytest.raises(ValueError, match="does not match active session anchor"):
+                    await sess.verify(TaskContract("T-bad", "qa_read", bad_anchor, "Bad"))
+
+    asyncio.run(_run())
+
+
+@pytest.mark.pg_integration
+def test_anchor_step_mode_conflict_done_lock_and_non_retryable_stale_epoch(
+    db_cfg: DatabaseConfig,
+    meridian_world_factory: WorldFactory,
+) -> None:
+    """Verify anchor.step_mode enforcement, done lock, & non-retryable StaleEpochError."""
+    t1430 = datetime(2026, 9, 15, 14, 30, tzinfo=UTC)
+    with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=5, autocommit=False) as conn:
+        wid, _, _ = _seed_meridian_t5_world(conn, meridian_world_factory)
+
+    async def _run() -> None:
+        async with LocalEnvSession(_pg_factory(db_cfg.pooled_dsn)) as sess:
+            reactive_anchor = TaskAnchor(wid, "actor:maya", 1, t1430, step_mode="reactive_sim")
+            with pytest.raises(NotImplementedError, match="reactive_sim"):
+                await sess.reset(reactive_anchor)
+            with pytest.raises(ValueError, match="conflicts with"):
+                await sess.reset(reactive_anchor, step_mode="frozen_world")
+
+            # After final_response, step() is locked until reset()
+            ok_anchor = TaskAnchor(wid, "actor:maya", 1, t1430, split_tag="train")
+            await sess.reset(ok_anchor)
+            await sess.step(ActionProposal.final_response("Done."))
+            with pytest.raises(SessionStateError, match="already terminated"):
+                await sess.step(ActionProposal.final_response("Overwrite attempt"))
+
+            # StaleEpochError (worker_epoch=99) -> non-retryable infra_error, done=True, env_error
+            stale_anchor = TaskAnchor(wid, "actor:maya", 1, t1430, worker_epoch=99)
+            await sess.reset(stale_anchor)
+            out = await sess.step(
+                ActionProposal.tool_call(
+                    "publish_document",
+                    {"entity_id": "doc:meridian_plan", "title": "P", "body": "New"},
+                )
+            )
+            assert out.is_infra_error is True
+            assert out.done is True
+            assert out.receipt is None
+            assert out.infra_error is not None
+            assert out.infra_error.error_type == "StaleEpochError"
+            assert out.infra_error.retryable is False
+
+            with pytest.raises(SessionStateError, match="already terminated"):
+                await sess.step(ActionProposal.final_response("Retry after fatal error"))
+
+            ver = await sess.verify(TaskContract("T-stale", "qa_read", stale_anchor, "Write."))
+            assert ver.execution_status == "env_error"
+            assert ver.outcome_passed is None
 
     asyncio.run(_run())
