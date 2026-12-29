@@ -8,6 +8,7 @@ database:
   statement_timeout_ms: 15000
   pool_min_size: 2
   pool_max_size: 20
+  prepare_threshold: 5
 
 storage:
   cas_root: ".local-data/cas"

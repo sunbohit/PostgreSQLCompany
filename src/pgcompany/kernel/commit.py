@@ -1,0 +1,157 @@
+"""Five-in-one ACID World Kernel commit pipeline (TC-06).
+
+Executes inside a single short PostgreSQL transaction (< 5 ms target):
+1. Locks the target ``worlds`` row, enforces ``current_epoch == worker_epoch`` fencing,
+   and verifies writable ``lifecycle_state``.
+2. Enforces ``command_id`` idempotency via ``command_receipts`` (same digest -> replay
+   without bumping ``commit_seq`` or writing duplicate outbox; changed digest -> conflict).
+3. Enforces multi-entity optimistic locking on ``expected_versions`` (locking rows in
+   strict lexicographical ``entity_id`` order to prevent deadlocks).
+4. Atomically writes ``entity_versions`` (backfilling prior ``superseded_*`` on both
+   ``entity_versions`` and ``search_chunks``), ``entity_edges``, ``resource_reservations``,
+   ``obligations``, ``events`` (1..N), ``action_ledger``, ``outbox``, and ``command_receipts``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import psycopg
+
+from pgcompany.contracts.branch import BranchScope
+from pgcompany.contracts.kernel import (
+    CommandReceipt,
+    KernelCommand,
+    UnsupportedBranchError,
+)
+from pgcompany.kernel.reservations import cancel_reservations, reserve_resources
+from pgcompany.store import kernel_repo
+
+DEFAULT_WRITABLE_STATES: tuple[str, ...] = ("running", "initializing")
+
+
+def commit_command(
+    conn: psycopg.Connection[Any],
+    command: KernelCommand,
+    *,
+    branch: BranchScope | None = None,
+    allowed_lifecycle_states: Sequence[str] = DEFAULT_WRITABLE_STATES,
+    _before_commit_hook: Callable[[], None] | None = None,
+) -> CommandReceipt:
+    """Atomically validate and commit a ``KernelCommand`` in a single PostgreSQL transaction."""
+    if branch is not None and branch.branch_id is not None:
+        raise UnsupportedBranchError(
+            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
+        )
+
+    payload_digest = command.payload_sha256()
+
+    with conn.transaction(), conn.cursor() as cur:
+        # 1. Lock world row + verify storage-level fencing epoch & lifecycle
+        kernel_repo.lock_world_and_verify_epoch(
+            cur,
+            world_id=command.world_id,
+            worker_epoch=command.worker_epoch,
+            allowed_states=allowed_lifecycle_states,
+        )
+
+        # 2. Idempotency check BEFORE advancing commit_seq (zero sequence gaps on retry)
+        existing = kernel_repo.fetch_existing_receipt(
+            cur,
+            world_id=command.world_id,
+            command_id=command.command_id,
+            payload_sha256=payload_digest,
+        )
+        if existing is not None:
+            return existing
+
+        # 3. Multi-entity optimistic lock check in deterministic lexicographical order
+        kernel_repo.lock_and_verify_expected_versions(
+            cur,
+            world_id=command.world_id,
+            expected_versions=command.expected_versions,
+        )
+
+        # 4. Advance per-world monotonic commit_seq guarded by current_epoch
+        commit_seq = kernel_repo.advance_commit_seq(
+            cur,
+            world_id=command.world_id,
+            worker_epoch=command.worker_epoch,
+        )
+
+        # 5. Atomic multi-table writes (entity_versions + search_chunks + edges + reservations +
+        #    obligations + events + action_ledger + outbox + command_receipts)
+        written_versions, auto_outbox = kernel_repo.apply_entity_writes(
+            cur,
+            command=command,
+            commit_seq=commit_seq,
+        )
+        kernel_repo.apply_edge_writes(
+            cur,
+            world_id=command.world_id,
+            commit_seq=commit_seq,
+            edges=command.edge_writes,
+        )
+        if command.cancel_reservation_ids:
+            cancel_reservations(
+                cur,
+                world_id=command.world_id,
+                reservation_ids=command.cancel_reservation_ids,
+            )
+        if command.reservations:
+            reserve_resources(
+                cur,
+                world_id=command.world_id,
+                reservations=command.reservations,
+            )
+        kernel_repo.apply_obligation_writes(
+            cur,
+            world_id=command.world_id,
+            commit_seq=commit_seq,
+            obligations=command.obligation_writes,
+        )
+        event_ordinals = kernel_repo.insert_events(
+            cur,
+            command=command,
+            commit_seq=commit_seq,
+            events=command.events,
+        )
+        kernel_repo.insert_action_ledger_row(
+            cur,
+            command=command,
+            commit_seq=commit_seq,
+            payload_sha256=payload_digest,
+        )
+        all_outbox = [*auto_outbox, *command.outbox_writes]
+        kernel_repo.insert_outbox_rows(
+            cur,
+            world_id=command.world_id,
+            commit_seq=commit_seq,
+            messages=all_outbox,
+        )
+
+        result_payload: dict[str, Any] = {
+            "commit_seq": commit_seq,
+            "event_ordinals": list(event_ordinals),
+            "written_versions": written_versions,
+            "outbox_count": len(all_outbox),
+        }
+        receipt = CommandReceipt(
+            world_id=command.world_id,
+            command_id=command.command_id,
+            payload_sha256=payload_digest,
+            status=command.status,
+            commit_seq=commit_seq,
+            error_code=None,
+            event_ordinals=event_ordinals,
+            written_versions=written_versions,
+            result=result_payload,
+            replayed=False,
+        )
+        kernel_repo.insert_command_receipt(cur, receipt=receipt)
+
+        if _before_commit_hook is not None:
+            _before_commit_hook()
+
+        return receipt

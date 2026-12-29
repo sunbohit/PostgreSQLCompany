@@ -94,12 +94,26 @@ def test_all_28_core_tables_and_bm25_hnsw_indexes_present() -> None:
         assert "idx_chunks_bm25" in sc_indexes
         assert "idx_chunks_live_hnsw" in sc_indexes
 
-        # Daily partition helper should idempotently create future UTC partitions
-        ensure_daily_partitions(conn, date(2027, 1, 15))
-        cur.execute("SELECT to_regclass('public.outbox_2027_01_15')")
-        row = cur.fetchone()
-        assert row is not None and row[0] == "outbox_2027_01_15"
-        conn.rollback()
+        # Daily partition helper must work even via least-privilege pooled app role (0002)
+        with psycopg.connect(cfg.pooled_dsn, connect_timeout=5, autocommit=False) as app_conn:
+            ensure_daily_partitions(app_conn, date(2027, 1, 15))
+            with app_conn.cursor() as app_cur:
+                app_cur.execute("SELECT to_regclass('public.outbox_2027_01_15')")
+                row = app_cur.fetchone()
+                assert row is not None and row[0] == "outbox_2027_01_15"
+                # Verify app role can DML-insert into the newly provisioned partition
+                app_cur.execute(
+                    """
+                    INSERT INTO outbox (
+                        world_id, commit_seq, topic, dedup_key, payload_json, created_at
+                    )
+                    VALUES (
+                        %s, 1, 'test', 'dedup-2027-01-15', '{}'::jsonb, '2027-01-15T12:00:00Z'
+                    )
+                    """,
+                    (uuid.uuid4(),),
+                )
+            app_conn.rollback()
 
 
 @pytest.mark.pg_integration
@@ -252,8 +266,10 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_ev_double_sup")
 
-            # 4. task_cases approval fingerprint auto-clears when bundle/contract changes
+            # 4. task_cases approval fingerprint unconditionally clears on content mutation
+            #    even if the same UPDATE attempts to supply a forged new approval_sha256!
             suite_id = uuid.uuid4()
+            h_forged = compute_sha256(b"forged-approval")
             cur.execute(
                 """
                 INSERT INTO task_cases (
@@ -265,9 +281,14 @@ def test_immutability_and_monotonicity_triggers_enforce_world_contract() -> None
                 (suite_id, world_id, h1, h2),
             )
             cur.execute(
-                "UPDATE task_cases SET bundle_json = '{\"v\": 2}'::jsonb "
-                "WHERE suite_id = %s AND case_index = 0 RETURNING approval_sha256",
-                (suite_id,),
+                """
+                UPDATE task_cases
+                   SET bundle_json = '{"v": 2}'::jsonb,
+                       approval_sha256 = %s
+                 WHERE suite_id = %s AND case_index = 0
+                RETURNING approval_sha256
+                """,
+                (h_forged, suite_id),
             )
             assert cur.fetchone() == (None,)
 

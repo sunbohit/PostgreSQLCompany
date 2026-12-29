@@ -33,12 +33,12 @@ _GITIGNORED_LOCAL_DIRS: frozenset[str] = frozenset({"plans", "docs", "reports"})
 _IO_CALL_NAMES: frozenset[str] = frozenset({"open", "Path", "PurePath", "PosixPath", "WindowsPath"})
 
 # Explicit read-only / infrastructure whitelist inside pgcompany.store.
-# Any other pgcompany.store.<submodule> (including future write repos) is treated as write-capable.
+# Any other pgcompany.store.<submodule> (including cas and future write repos) is treated as
+# write-capable so evaluation/ and operations/ cannot bypass kernel/ or mutate storage directly.
 _STORE_READONLY_MODULES: frozenset[str] = frozenset(
     {
         "pool",
         "readonly",
-        "cas",
         "log_segments",
         "store_map",
     }

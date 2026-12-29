@@ -53,12 +53,18 @@ jobs:
           modules = [
               "pgcompany",
               "pgcompany.contracts",
+              "pgcompany.contracts.branch",
               "pgcompany.contracts.config",
+              "pgcompany.contracts.hashing",
+              "pgcompany.contracts.kernel",
               "pgcompany.store",
               "pgcompany.store.pool",
               "pgcompany.store.cas",
               "pgcompany.store.store_map",
+              "pgcompany.store.kernel_repo",
               "pgcompany.kernel",
+              "pgcompany.kernel.commit",
+              "pgcompany.kernel.reservations",
               "pgcompany.domains",
               "pgcompany.retrieval",
           ]

@@ -99,6 +99,13 @@ class LocalCASStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, target)
+        except PermissionError:
+            # On Windows, concurrent writers to the exact same immutable SHA-256 can hit
+            # PermissionError if another process just finalized or opened the target file.
+            tmp_path.unlink(missing_ok=True)
+            if target.is_file():
+                return digest, target, True
+            raise
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise

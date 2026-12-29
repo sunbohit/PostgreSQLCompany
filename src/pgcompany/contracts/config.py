@@ -67,6 +67,7 @@ class DatabaseConfig(_StrictModel):
     statement_timeout_ms: int = Field(default=15_000, ge=1_000, le=60_000)
     pool_min_size: int = Field(default=2, ge=1, le=100)
     pool_max_size: int = Field(default=20, ge=1, le=500)
+    prepare_threshold: int | None = Field(default=5, ge=0)
 
     @model_validator(mode="after")
     def _validate_pool_bounds(self) -> DatabaseConfig:

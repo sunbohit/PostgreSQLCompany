@@ -75,6 +75,11 @@ def test_real_repository_passes_under_two_seconds() -> None:
             "R3-EVAL-READONLY",
         ),
         (
+            "src/pgcompany/evaluation/bad_cas_write.py",
+            "from pgcompany.store import cas\n",
+            "R3-EVAL-READONLY",
+        ),
+        (
             "src/pgcompany/domains/pack_a/bad_store.py",
             "from pgcompany.store import writer\n",
             "R5-DOMAINS-ISOLATED",

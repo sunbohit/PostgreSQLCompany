@@ -1,5 +1,6 @@
-"""Pure data contracts and strict versioned configuration models."""
+"""Pure data contracts, canonical hashing, branch scope, and strict configuration models."""
 
+from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.config import (
     CURRENT_CONFIG_SCHEMA_VERSION,
     AppConfig,
@@ -13,16 +14,52 @@ from pgcompany.contracts.config import (
     migrate_config_dict,
     migrate_config_file,
 )
+from pgcompany.contracts.hashing import canonical_json_bytes, canonical_sha256
+from pgcompany.contracts.kernel import (
+    CommandConflictError,
+    CommandReceipt,
+    EdgeWrite,
+    EntityWrite,
+    EventSpec,
+    KernelCommand,
+    KernelError,
+    ObligationWrite,
+    OutboxWrite,
+    ReservationConflictError,
+    ReservationSpec,
+    StaleEpochError,
+    UnsupportedBranchError,
+    VersionConflictError,
+    WorldNotWritableError,
+)
 
 __all__ = [
     "CURRENT_CONFIG_SCHEMA_VERSION",
     "AppConfig",
+    "BranchScope",
     "BudgetConfig",
+    "CommandConflictError",
+    "CommandReceipt",
     "ConfigMigrationResult",
     "ConfigValidationError",
     "DatabaseConfig",
+    "EdgeWrite",
+    "EntityWrite",
+    "EventSpec",
+    "KernelCommand",
+    "KernelError",
+    "ObligationWrite",
+    "OutboxWrite",
+    "ReservationConflictError",
+    "ReservationSpec",
+    "StaleEpochError",
     "StorageConfig",
+    "UnsupportedBranchError",
+    "VersionConflictError",
     "WorldDefaultsConfig",
+    "WorldNotWritableError",
+    "canonical_json_bytes",
+    "canonical_sha256",
     "load_config",
     "migrate_config_dict",
     "migrate_config_file",

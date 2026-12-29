@@ -28,7 +28,7 @@ def create_sync_pool(
         min_size=cfg.pool_min_size,
         max_size=cfg.pool_max_size,
         open=open_pool,
-        kwargs={"autocommit": False},
+        kwargs={"autocommit": False, "prepare_threshold": cfg.prepare_threshold},
     )
 
 
@@ -44,7 +44,7 @@ def create_async_pool(
         min_size=cfg.pool_min_size,
         max_size=cfg.pool_max_size,
         open=False,
-        kwargs={"autocommit": False},
+        kwargs={"autocommit": False, "prepare_threshold": cfg.prepare_threshold},
     )
 
 
