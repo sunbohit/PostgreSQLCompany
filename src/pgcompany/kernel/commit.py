@@ -141,10 +141,12 @@ def commit_command(
         # Pipeline pure-append tail writes into a single protocol round-trip
         all_outbox = [*auto_outbox, *command.outbox_writes]
         event_ordinals = tuple(range(len(command.events)))
+        written_obligation_ids = sorted({ob.obligation_id for ob in command.obligation_writes})
         result_payload: dict[str, Any] = {
             "commit_seq": commit_seq,
             "event_ordinals": list(event_ordinals),
             "written_versions": written_versions,
+            "written_obligation_ids": written_obligation_ids,
             "outbox_count": len(all_outbox),
             **(extra_result or {}),
         }

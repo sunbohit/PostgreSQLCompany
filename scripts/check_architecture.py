@@ -40,6 +40,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "pool",
         "readonly",
         "tool_queries",
+        "verify_queries",
         "log_segments",
         "store_map",
     }
@@ -54,6 +55,7 @@ _CORE_EXACT_MODULES: frozenset[str] = frozenset(
         "pgcompany.agents.env_session",
         "pgcompany.evaluation.contract",
         "pgcompany.evaluation.sql_verifier",
+        "pgcompany.evaluation._verifier_guards",
         "pgcompany.evaluation.calibration",
     }
 )

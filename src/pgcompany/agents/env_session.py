@@ -195,6 +195,8 @@ class LocalEnvSession:
         self._verifier: SessionVerifier = verifier or DefaultSessionVerifier()
         self._max_steps = max_steps
         self._record_shown_receipts = record_shown_receipts
+        self._base_session_id: str | None = session_id
+        self._episode_index: int = 0
         self._session_id = session_id or f"sess-{uuid.uuid4().hex[:12]}"
 
         self._active = False
@@ -300,6 +302,16 @@ class LocalEnvSession:
         prefix_text, prefix_digest = _format_static_prefix(
             self._system_instructions, actor, visible_tools
         )
+
+        self._episode_index += 1
+        if self._base_session_id is not None:
+            self._session_id = (
+                self._base_session_id
+                if self._episode_index == 1
+                else f"{self._base_session_id}-ep{self._episode_index}"
+            )
+        else:
+            self._session_id = f"sess-{uuid.uuid4().hex[:12]}"
 
         self._active = True
         self._done = False
