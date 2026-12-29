@@ -339,6 +339,33 @@ def _build_actor_identity(world_id: UUID, row: tuple[Any, ...]) -> ActorIdentity
     )
 
 
+def load_session_bootstrap(
+    conn: psycopg.Connection[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+) -> tuple[str, ActorIdentity]:
+    """Load ``(domain_pack, ActorIdentity)`` inside a short ``READ ONLY`` transaction.
+
+    Used by ``agents/env_session.py`` so ``agents/`` never imports ``store/`` directly.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        world_meta = tool_queries.fetch_world_tool_meta(cur, world_id=world_id)
+        if world_meta is None:
+            raise WorldNotWritableError(f"World {world_id} does not exist")
+        domain_pack_id = world_meta[0]
+        actor_row = tool_queries.fetch_actor_identity_row(
+            cur, world_id=world_id, actor_id=principal_id
+        )
+        if actor_row is None:
+            raise ValueError(f"Actor {principal_id!r} does not exist in world {world_id}")
+        actor = _build_actor_identity(world_id, actor_row)
+        if not actor.is_active:
+            raise ValueError(f"Actor {principal_id!r} is inactive in world {world_id}")
+        return domain_pack_id, actor
+
+
 def execute_tool(
     conn: psycopg.Connection[Any],
     request: ToolCallRequest,

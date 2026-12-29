@@ -318,3 +318,92 @@ def fetch_command_receipt_row(
         (world_id, command_id),
     )
     return cur.fetchone()
+
+
+def fetch_committed_entities_for_commands(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    command_ids: list[str],
+) -> tuple[str, ...]:
+    """Return sorted distinct entity IDs written to ``entity_versions`` or ``events``."""
+    if not command_ids:
+        return ()
+    found: set[str] = set()
+    cur.execute(
+        """
+        SELECT DISTINCT entity_id
+          FROM entity_versions
+         WHERE world_id = %s
+           AND command_id = ANY(%s)
+        """,
+        (world_id, command_ids),
+    )
+    for r in cur.fetchall():
+        found.add(str(r[0]))
+
+    cur.execute(
+        """
+        SELECT DISTINCT unnest(entity_refs)
+          FROM events
+         WHERE world_id = %s
+           AND command_id = ANY(%s)
+           AND event_type = 'group_membership_changed'
+        """,
+        (world_id, command_ids),
+    )
+    for r in cur.fetchall():
+        found.add(str(r[0]))
+    return tuple(sorted(found))
+
+
+def fetch_live_entities_for_verification(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    entity_ids: list[str],
+) -> dict[str, tuple[int, str, str, dict[str, Any]]]:
+    """Fetch live non-deleted ``(version, title, body_text, metadata)`` strictly for verify()."""
+    if not entity_ids:
+        return {}
+    cur.execute(
+        """
+        SELECT entity_id, version, title, body_text, metadata_json
+          FROM entity_versions
+         WHERE world_id = %s
+           AND entity_id = ANY(%s)
+           AND superseded_seq IS NULL
+           AND is_deleted = FALSE
+        """,
+        (world_id, entity_ids),
+    )
+    out: dict[str, tuple[int, str, str, dict[str, Any]]] = {}
+    for r in cur.fetchall():
+        out[str(r[0])] = (
+            int(r[1]),
+            str(r[2]),
+            str(r[3]),
+            dict(r[4]) if isinstance(r[4], dict) else {},
+        )
+    return out
+
+
+def fetch_obligations_for_verification(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    obligation_ids: list[str],
+) -> dict[str, tuple[str, int | None]]:
+    """Fetch ``(state, witness_commit_seq)`` for target obligations strictly for verify()."""
+    if not obligation_ids:
+        return {}
+    cur.execute(
+        """
+        SELECT obligation_id, state, witness_commit_seq
+          FROM obligations
+         WHERE world_id = %s
+           AND obligation_id = ANY(%s)
+        """,
+        (world_id, obligation_ids),
+    )
+    return {str(r[0]): (str(r[1]), int(r[2]) if r[2] is not None else None) for r in cur.fetchall()}

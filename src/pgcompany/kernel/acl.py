@@ -427,6 +427,30 @@ def freeze_mail_group_recipient_tokens(
     return tuple(int(r[0]) for r in cur.fetchall())
 
 
+def record_shown_visibility_receipt(
+    conn: psycopg.Connection[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+    entity_id: str,
+    version: int,
+    at_sim_time: datetime,
+    commit_seq: int,
+) -> None:
+    """Record a ``shown`` visibility receipt in an independent short write transaction."""
+    with conn.transaction(), conn.cursor() as cur:
+        record_visibility_receipt(
+            cur,
+            world_id=world_id,
+            principal_id=principal_id,
+            entity_id=entity_id,
+            version=version,
+            receipt_kind="shown",
+            at_sim_time=at_sim_time,
+            commit_seq=commit_seq,
+        )
+
+
 def record_visibility_receipt(
     cur: psycopg.Cursor[Any],
     *,

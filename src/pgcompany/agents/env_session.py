@@ -1,0 +1,564 @@
+"""Unified ``EnvSession`` Protocol and single-machine ``LocalEnvSession`` (TC-09 / Plan 04).
+
+Shared entry point for both simulation episodes and black-box verification (zero parallel
+session abstractions). Strictly complies with ``R2-AGENTS-NO-STORE`` and
+``R6-PACKAGE-DECOUPLING`` (belongs to ``pgcompany[core]``; imports ZERO ``store/`` modules).
+
+Key invariants enforced on every session:
+1. Short-lived connections via ``conn_factory`` (ZERO open DB connections/transactions while
+   waiting on an Agent/LLM between ``reset()`` and ``step()``).
+2. Deterministic byte-stable static prefix hash (``prefix_sha256``) across turns for KV/Prefix
+   Cache efficiency.
+3. Exact, unambiguous ``producer`` tagging on every ``TurnRecord``
+   (``system_prompt`` / ``agent_generated`` / ``env_returned``).
+4. Strict separation of ``StepOutcome.infra_error`` from business ``receipt.status=='rejected'``.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Any, Protocol
+
+import psycopg
+
+from pgcompany.contracts.branch import BranchScope
+from pgcompany.contracts.hashing import canonical_sha256
+from pgcompany.contracts.kernel import (
+    CommandConflictError,
+    StaleEpochError,
+    UnsupportedBranchError,
+    WorldNotWritableError,
+)
+from pgcompany.contracts.observation import (
+    AuthorizationUnavailableError,
+    MemoryRevocationMode,
+    ObservationEnvelope,
+)
+from pgcompany.contracts.tools import (
+    ActorIdentity,
+    ToolCallRequest,
+    ToolExecutionReceipt,
+    ToolShellProfile,
+    ToolShellSpec,
+)
+from pgcompany.contracts.trajectory import (
+    ActionProposal,
+    InfraErrorInfo,
+    SessionStateSnapshot,
+    StepOutcome,
+    TrajectoryRecord,
+    TurnRecord,
+)
+from pgcompany.contracts.verification import (
+    CheckDetail,
+    StepMode,
+    TaskAnchor,
+    TaskContract,
+    VerificationResult,
+)
+from pgcompany.domains import build_default_registry
+from pgcompany.evaluation.contract import DefaultSessionVerifier, SessionVerifier
+from pgcompany.kernel.acl import record_shown_visibility_receipt
+from pgcompany.kernel.domain_pack import DomainPackRegistry
+from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap
+from pgcompany.simulation.observe import observe
+
+ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
+
+_DEFAULT_SYSTEM_INSTRUCTIONS = (
+    "You are acting inside a simulated organization. Rely strictly on authorized records "
+    "and tool receipts returned by the environment; never fabricate unavailable information "
+    "or modify records outside your task scope."
+)
+
+_INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    psycopg.Error,
+    OSError,
+    TimeoutError,
+    StaleEpochError,
+    WorldNotWritableError,
+    CommandConflictError,
+    AuthorizationUnavailableError,
+    UnsupportedBranchError,
+)
+
+
+class SessionStateError(RuntimeError):
+    """Raised when ``step()`` or ``verify()`` is called on an uninitialized/released session."""
+
+
+class EnvSession(Protocol):
+    """Standard stateless-between-turns session interface shared by sim, eval, and Path A RL."""
+
+    async def reset(
+        self,
+        anchor: TaskAnchor,
+        branch: BranchScope | None = None,
+        step_mode: StepMode = "frozen_world",
+    ) -> ObservationEnvelope: ...
+
+    async def step(self, proposal: ActionProposal) -> StepOutcome: ...
+
+    async def verify(self, contract: TaskContract) -> VerificationResult: ...
+
+    async def release(self) -> None: ...
+
+
+def _format_static_prefix(
+    instructions: str,
+    actor: ActorIdentity,
+    visible_tools: tuple[ToolShellSpec, ...],
+) -> tuple[str, str]:
+    """Build deterministic Prefix-Cache-friendly static system prompt + its SHA-256 digest."""
+    tool_names = [t.exposed_name for t in visible_tools]
+    prefix_payload = {
+        "instructions": instructions,
+        "actor_id": actor.actor_id,
+        "actor_kind": actor.actor_kind,
+        "display_name": actor.display_name,
+        "role_title": actor.role_title,
+        "tools": [
+            {
+                "name": t.exposed_name,
+                "description": t.description,
+                "parameters_schema": t.parameters_schema,
+            }
+            for t in visible_tools
+        ],
+    }
+    digest = canonical_sha256(prefix_payload)
+    text = (
+        f"{instructions}\n"
+        f"Actor: {actor.display_name} ({actor.actor_id}, {actor.role_title or actor.actor_kind})\n"
+        f"Available tools: {', '.join(tool_names)}"
+    )
+    return text, digest
+
+
+def _extract_written_entity_ids(receipt: ToolExecutionReceipt) -> set[str]:
+    written: set[str] = set()
+    if receipt.status not in ("committed", "scheduled"):
+        return written
+    raw_vers = receipt.result.get("written_versions")
+    if isinstance(raw_vers, dict):
+        written.update(str(k) for k in raw_vers)
+    for key in ("entity_id", "meeting_id", "minutes_entity_id", "request_entity_id", "group_id"):
+        val = receipt.result.get(key)
+        if isinstance(val, str) and val:
+            written.add(val)
+    return written
+
+
+class LocalEnvSession:
+    """Single-machine ``EnvSession`` supporting ``frozen_world`` mode on PostgreSQL 17."""
+
+    def __init__(
+        self,
+        conn_factory: ConnFactory,
+        *,
+        registry: DomainPackRegistry | None = None,
+        shell_profile: ToolShellProfile | None = None,
+        memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
+        system_instructions: str = _DEFAULT_SYSTEM_INSTRUCTIONS,
+        verifier: SessionVerifier | None = None,
+        max_steps: int = 32,
+        record_shown_receipts: bool = False,
+        session_id: str | None = None,
+    ) -> None:
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("LocalEnvSession.max_steps must be an integer >= 1")
+        self._conn_factory = conn_factory
+        self._registry = registry or build_default_registry()
+        self._shell_profile = shell_profile
+        self._memory_revocation_mode: MemoryRevocationMode = memory_revocation_mode
+        self._system_instructions = system_instructions
+        self._verifier: SessionVerifier = verifier or DefaultSessionVerifier()
+        self._max_steps = max_steps
+        self._record_shown_receipts = record_shown_receipts
+        self._session_id = session_id or f"sess-{uuid.uuid4().hex[:12]}"
+
+        self._active = False
+        self._anchor: TaskAnchor | None = None
+        self._branch: BranchScope | None = None
+        self._domain_pack: str = ""
+        self._actor: ActorIdentity | None = None
+        self._visible_tools: tuple[ToolShellSpec, ...] = ()
+        self._prefix_sha256: str = ""
+        self._current_seq: int = 0
+        self._step_count: int = 0
+        self._turns: list[TurnRecord] = []
+        self._last_observation: ObservationEnvelope | None = None
+        self._committed_command_ids: list[str] = []
+        self._committed_write_tools: list[str] = []
+        self._written_entity_ids: set[str] = set()
+        self._final_response: str | None = None
+        self._final_wait_reason: str | None = None
+        self._had_infra_error: bool = False
+        self._last_infra_error: InfraErrorInfo | None = None
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def prefix_sha256(self) -> str:
+        return self._prefix_sha256
+
+    @property
+    def visible_tools(self) -> tuple[ToolShellSpec, ...]:
+        return self._visible_tools
+
+    @property
+    def turns(self) -> tuple[TurnRecord, ...]:
+        return tuple(self._turns)
+
+    async def __aenter__(self) -> LocalEnvSession:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.release()
+
+    def _require_active(self) -> TaskAnchor:
+        if not self._active or self._anchor is None:
+            raise SessionStateError("EnvSession is not active; call reset() first")
+        return self._anchor
+
+    async def reset(
+        self,
+        anchor: TaskAnchor,
+        branch: BranchScope | None = None,
+        step_mode: StepMode = "frozen_world",
+    ) -> ObservationEnvelope:
+        if step_mode != "frozen_world":
+            raise NotImplementedError(
+                f"step_mode={step_mode!r} requires the M3 discrete-event scheduler (TC-14); "
+                "Phase 1 LocalEnvSession supports step_mode='frozen_world'."
+            )
+        if branch is not None and branch.is_isolated:
+            raise UnsupportedBranchError(
+                f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
+            )
+
+        # Short-lived connection: opened and closed strictly within reset() (zero idle txn!)
+        with self._conn_factory() as conn:
+            domain_pack_id, actor = load_session_bootstrap(
+                conn, world_id=anchor.world_id, principal_id=anchor.principal_id
+            )
+            visible_tools = self._registry.list_visible_tools(
+                domain_pack_id, actor, shell_profile=self._shell_profile
+            )
+            obs = observe(
+                conn,
+                world_id=anchor.world_id,
+                principal_id=anchor.principal_id,
+                snapshot_seq=anchor.snapshot_seq,
+                as_of=anchor.as_of,
+                policy_version=anchor.policy_version,
+                branch=branch,
+            )
+            if self._record_shown_receipts:
+                for rec in obs.records:
+                    record_shown_visibility_receipt(
+                        conn,
+                        world_id=anchor.world_id,
+                        principal_id=anchor.principal_id,
+                        entity_id=rec.entity_id,
+                        version=rec.version,
+                        at_sim_time=anchor.as_of,
+                        commit_seq=rec.commit_seq,
+                    )
+
+        prefix_text, prefix_digest = _format_static_prefix(
+            self._system_instructions, actor, visible_tools
+        )
+
+        self._active = True
+        self._anchor = anchor
+        self._branch = branch
+        self._domain_pack = domain_pack_id
+        self._actor = actor
+        self._visible_tools = visible_tools
+        self._prefix_sha256 = prefix_digest
+        self._current_seq = anchor.snapshot_seq
+        self._step_count = 0
+        self._last_observation = obs
+        self._committed_command_ids = []
+        self._committed_write_tools = []
+        self._written_entity_ids = set()
+        self._final_response = None
+        self._final_wait_reason = None
+        self._had_infra_error = False
+        self._last_infra_error = None
+        self._turns = [
+            TurnRecord(
+                turn_index=0,
+                producer="system_prompt",
+                role="system",
+                content_text=prefix_text,
+            ),
+            TurnRecord(
+                turn_index=1,
+                producer="env_returned",
+                role="user",
+                content_text=(
+                    f"Initial observation at seq={anchor.snapshot_seq}, "
+                    f"as_of={anchor.as_of.isoformat()}: "
+                    f"{len(obs.records)} visible record(s), {len(obs.memories)} memory item(s)."
+                ),
+                snapshot_seq=anchor.snapshot_seq,
+                at_sim_time=anchor.as_of,
+            ),
+        ]
+        return obs
+
+    async def step(self, proposal: ActionProposal) -> StepOutcome:
+        anchor = self._require_active()
+        self._step_count += 1
+        step_idx = self._step_count
+
+        agent_turn = TurnRecord(
+            turn_index=len(self._turns),
+            producer="agent_generated",
+            role="assistant",
+            content_text=proposal.content_text,
+            tool_name=proposal.tool_name,
+            tool_arguments=(
+                dict(proposal.arguments) if proposal.proposal_kind == "tool_call" else None
+            ),
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+            token_ids=proposal.token_ids,
+            logprobs=proposal.logprobs,
+        )
+        self._turns.append(agent_turn)
+
+        if proposal.proposal_kind == "final_response":
+            self._final_response = proposal.content_text
+            return StepOutcome(
+                step_index=step_idx,
+                receipt=None,
+                observation=self._last_observation,
+                done=True,
+                infra_error=None,
+                emitted_turns=(agent_turn,),
+            )
+
+        if proposal.proposal_kind == "wait":
+            self._final_wait_reason = proposal.wait_reason
+            return StepOutcome(
+                step_index=step_idx,
+                receipt=None,
+                observation=self._last_observation,
+                done=True,
+                infra_error=None,
+                emitted_turns=(agent_turn,),
+            )
+
+        if proposal.tool_name is None:
+            raise ValueError("tool_call proposal requires tool_name")
+        cmd_id = proposal.command_id or f"{self._session_id}:step-{step_idx}"
+        req = ToolCallRequest(
+            world_id=anchor.world_id,
+            command_id=cmd_id,
+            worker_epoch=anchor.worker_epoch,
+            actor_id=anchor.principal_id,
+            observed_seq=self._current_seq,
+            as_of=anchor.as_of,
+            tool_name=proposal.tool_name,
+            arguments=dict(proposal.arguments),
+        )
+
+        try:
+            with self._conn_factory() as conn:
+                receipt = execute_tool(
+                    conn,
+                    req,
+                    registry=self._registry,
+                    shell_profile=self._shell_profile,
+                    branch=self._branch,
+                    memory_revocation_mode=self._memory_revocation_mode,
+                )
+                if receipt.commit_seq is not None and receipt.status in ("committed", "scheduled"):
+                    self._committed_command_ids.append(receipt.command_id)
+                    self._committed_write_tools.append(receipt.canonical_tool_name)
+                    self._written_entity_ids.update(_extract_written_entity_ids(receipt))
+                    # Advance slice seq only when stepping from frontier (never jump over
+                    # pre-existing future commits on a historical evaluation slice).
+                    if receipt.commit_seq == self._current_seq + 1:
+                        self._current_seq = receipt.commit_seq
+
+                if (
+                    self._record_shown_receipts
+                    and receipt.canonical_tool_name == "read_record"
+                    and receipt.status == "committed"
+                    and isinstance(receipt.result.get("entity_id"), str)
+                    and isinstance(receipt.result.get("version"), int)
+                    and isinstance(receipt.result.get("commit_seq"), int)
+                ):
+                    record_shown_visibility_receipt(
+                        conn,
+                        world_id=anchor.world_id,
+                        principal_id=anchor.principal_id,
+                        entity_id=receipt.result["entity_id"],
+                        version=receipt.result["version"],
+                        at_sim_time=anchor.as_of,
+                        commit_seq=receipt.result["commit_seq"],
+                    )
+
+                obs = observe(
+                    conn,
+                    world_id=anchor.world_id,
+                    principal_id=anchor.principal_id,
+                    snapshot_seq=self._current_seq,
+                    as_of=anchor.as_of,
+                    policy_version=anchor.policy_version,
+                    branch=self._branch,
+                )
+        except _INFRA_EXCEPTIONS as exc:
+            infra = InfraErrorInfo(
+                error_type=type(exc).__name__,
+                message=str(exc),
+                retryable=isinstance(exc, (psycopg.OperationalError, OSError, TimeoutError)),
+            )
+            self._had_infra_error = True
+            self._last_infra_error = infra
+            env_err_turn = TurnRecord(
+                turn_index=len(self._turns),
+                producer="env_returned",
+                role="tool",
+                content_text=f"Infrastructure error ({infra.error_type}): {infra.message}",
+                tool_name=proposal.tool_name,
+                tool_receipt=None,
+                infra_error=infra,
+                snapshot_seq=self._current_seq,
+                at_sim_time=anchor.as_of,
+            )
+            self._turns.append(env_err_turn)
+            return StepOutcome(
+                step_index=step_idx,
+                receipt=None,
+                observation=None,
+                done=False,
+                infra_error=infra,
+                emitted_turns=(agent_turn, env_err_turn),
+            )
+
+        self._last_observation = obs
+        env_turn = TurnRecord(
+            turn_index=len(self._turns),
+            producer="env_returned",
+            role="tool",
+            content_text=receipt.message,
+            tool_name=receipt.exposed_tool_name,
+            tool_receipt=receipt,
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+        )
+        self._turns.append(env_turn)
+        return StepOutcome(
+            step_index=step_idx,
+            receipt=receipt,
+            observation=obs,
+            done=(self._step_count >= self._max_steps),
+            infra_error=None,
+            emitted_turns=(agent_turn, env_turn),
+        )
+
+    def snapshot_state(self) -> SessionStateSnapshot:
+        anchor = self._require_active()
+        return SessionStateSnapshot(
+            session_id=self._session_id,
+            anchor=anchor,
+            domain_pack=self._domain_pack,
+            current_seq=self._current_seq,
+            prefix_sha256=self._prefix_sha256,
+            turns=tuple(self._turns),
+            committed_command_ids=tuple(self._committed_command_ids),
+            committed_write_tools=tuple(self._committed_write_tools),
+            written_entity_ids=tuple(sorted(self._written_entity_ids)),
+            final_response=self._final_response,
+            final_wait_reason=self._final_wait_reason,
+            had_infra_error=self._had_infra_error,
+            last_infra_error=self._last_infra_error,
+        )
+
+    async def verify(self, contract: TaskContract) -> VerificationResult:
+        anchor = self._require_active()
+        if contract.anchor.world_id != anchor.world_id:
+            raise ValueError(
+                f"TaskContract world_id={contract.anchor.world_id} does not match "
+                f"active session world_id={anchor.world_id}"
+            )
+        state = self.snapshot_state()
+        if state.had_infra_error:
+            msg = (
+                state.last_infra_error.message
+                if state.last_infra_error is not None
+                else "Infrastructure failure during episode"
+            )
+            return VerificationResult(
+                task_validity="valid",
+                execution_status="env_error",
+                outcome_passed=None,
+                outcome_score=None,
+                checks=(
+                    CheckDetail(
+                        check_id="infra_health",
+                        category="policy",
+                        passed=False,
+                        message=f"Episode aborted by infra_error: {msg}",
+                    ),
+                ),
+            )
+        try:
+            with self._conn_factory() as conn:
+                return self._verifier.verify(conn, contract, state)
+        except (psycopg.Error, OSError, TimeoutError) as exc:
+            return VerificationResult(
+                task_validity="valid",
+                execution_status="env_error",
+                outcome_passed=None,
+                outcome_score=None,
+                checks=(
+                    CheckDetail(
+                        check_id="verifier_infra_error",
+                        category="policy",
+                        passed=False,
+                        message=f"Verifier failed with {type(exc).__name__}: {exc}",
+                    ),
+                ),
+            )
+
+    def build_trajectory(
+        self,
+        *,
+        task_id: str,
+        verification: VerificationResult,
+        counterfactual_group_id: str | None = None,
+        trajectory_id: str | None = None,
+    ) -> TrajectoryRecord:
+        """Assemble a validated ``TrajectoryRecord`` from the active session state."""
+        anchor = self._require_active()
+        return TrajectoryRecord(
+            trajectory_id=trajectory_id or f"traj-{self._session_id}-{task_id}",
+            world_id=anchor.world_id,
+            domain_pack=self._domain_pack,
+            split_tag=anchor.split_tag,
+            data_provenance=anchor.data_provenance,
+            task_id=task_id,
+            counterfactual_group_id=counterfactual_group_id,
+            anchor=anchor,
+            prefix_sha256=self._prefix_sha256,
+            turns=tuple(self._turns),
+            verification=verification,
+        )
+
+    async def release(self) -> None:
+        self._active = False
+        self._last_observation = None
+        self._turns = []
+        self._committed_command_ids = []
+        self._committed_write_tools = []
+        self._written_entity_ids = set()
