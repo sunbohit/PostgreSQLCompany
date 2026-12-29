@@ -810,22 +810,57 @@ def clone_meridian_world(
             )
             cur.execute(
                 """
-                INSERT INTO resource_reservations
+                INSERT INTO resource_reservations (
+                    reservation_id, world_id, resource_id, occupied_range,
+                    activity_kind, owner_event_id, is_active,
+                    created_commit_seq, cancelled_commit_seq
+                )
                 SELECT gen_random_uuid(), %s, resource_id, occupied_range,
-                       activity_kind, owner_event_id, is_active
-                  FROM resource_reservations WHERE world_id = %s
+                       activity_kind, owner_event_id,
+                       CASE
+                           WHEN cancelled_commit_seq IS NOT NULL AND cancelled_commit_seq <= %s
+                           THEN FALSE
+                           WHEN cancelled_commit_seq IS NOT NULL AND cancelled_commit_seq > %s
+                           THEN TRUE
+                           ELSE is_active
+                       END,
+                       created_commit_seq,
+                       CASE
+                           WHEN cancelled_commit_seq IS NOT NULL AND cancelled_commit_seq <= %s
+                           THEN cancelled_commit_seq
+                           ELSE NULL
+                       END
+                  FROM resource_reservations
+                 WHERE world_id = %s AND created_commit_seq <= %s
                 """,
-                (new_wid, template.world_id),
+                (new_wid, max_step, max_step, max_step, template.world_id, max_step),
             )
             cur.execute(
                 """
-                INSERT INTO sim_event_queue
-                SELECT %s, scheduled_time, phase, reserved_seq, event_kind, actor_id,
-                       dedup_token, payload_json,
-                       CASE WHEN %s < 11 AND status = 'done' THEN 'pending' ELSE status END
-                  FROM sim_event_queue WHERE world_id = %s
+                INSERT INTO sim_event_queue (
+                    world_id, scheduled_time, phase, reserved_seq, event_kind,
+                    actor_id, dedup_token, payload_json, status,
+                    created_commit_seq, completed_commit_seq
+                )
+                SELECT %s, scheduled_time, phase, reserved_seq, event_kind,
+                       actor_id, dedup_token, payload_json,
+                       CASE
+                           WHEN status = 'done'
+                            AND completed_commit_seq IS NOT NULL
+                            AND completed_commit_seq > %s
+                           THEN 'pending'
+                           ELSE status
+                       END,
+                       created_commit_seq,
+                       CASE
+                           WHEN completed_commit_seq IS NOT NULL AND completed_commit_seq <= %s
+                           THEN completed_commit_seq
+                           ELSE NULL
+                       END
+                  FROM sim_event_queue
+                 WHERE world_id = %s AND created_commit_seq <= %s
                 """,
-                (new_wid, max_step, template.world_id),
+                (new_wid, max_step, max_step, template.world_id, max_step),
             )
 
         if has_late_group_changes:

@@ -119,6 +119,26 @@ def compile_open_pull_request(ctx: ToolCompileContext, args: dict[str, Any]) -> 
                 ERR_IMMUTABLE_ENTITY,
                 f"Pull request {pr_id!r} is {head.metadata.get('status')!r} and immutable",
             )
+        # Reject silent ACL/space mutations on existing PRs
+        if args.get("visibility") is not None:
+            return CompiledToolAction.reject(
+                ERR_INVALID_ARGUMENTS,
+                "Cannot change pull request visibility via open_pull_request",
+            )
+        req_space = args.get("space_id")
+        if req_space is not None and non_empty_str(req_space) != head.parent_entity_id:
+            return CompiledToolAction.reject(
+                ERR_INVALID_ARGUMENTS,
+                "Cannot move an existing pull request to a different space_id",
+            )
+
+        existing_req_approvals = int(head.metadata.get("required_approvals", 1))
+        if raw_req_app is not None and raw_req_app < existing_req_approvals:
+            return CompiledToolAction.reject(
+                ERR_UNAUTHORIZED_ACTION,
+                f"Cannot lower required_approvals on {pr_id!r} below {existing_req_approvals}",
+            )
+
         expected_ver = raw_exp if raw_exp is not None else head.version
         acl_tokens = head.acl_tokens
         parent_id = head.parent_entity_id
@@ -135,14 +155,28 @@ def compile_open_pull_request(ctx: ToolCompileContext, args: dict[str, Any]) -> 
         meta["target_branch"] = target_branch
         if sorted_issues:
             meta["linked_issue_ids"] = sorted_issues
-        if raw_req_app is not None:
-            meta["required_approvals"] = raw_req_app
-        # Pushing a new head_sha invalidates stale approvals
+        effective_req_approvals = raw_req_app if raw_req_app is not None else existing_req_approvals
+        meta["required_approvals"] = effective_req_approvals
+
+        # Pushing a new head_sha invalidates all approvals; otherwise prune any approver who
+        # became a code contributor and recompute PR status against effective_req_approvals.
         if head_sha != head.metadata.get("head_sha"):
             meta["head_sha"] = head_sha
             meta["approvals"] = []
             meta["changes_requested_by"] = []
             meta["status"] = "open"
+        else:
+            valid_approvals = sorted(
+                str(a) for a in meta.get("approvals", []) if str(a) not in prior_contribs
+            )
+            changes_req = sorted(str(a) for a in meta.get("changes_requested_by", []))
+            meta["approvals"] = valid_approvals
+            if changes_req:
+                meta["status"] = "changes_requested"
+            elif len(valid_approvals) >= effective_req_approvals:
+                meta["status"] = "approved"
+            else:
+                meta["status"] = "open"
 
     ew = EntityWrite(
         entity_id=pr_id,

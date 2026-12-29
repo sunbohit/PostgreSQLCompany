@@ -84,11 +84,18 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
             str(c) for c in pr_head.metadata.get("contributors", (original_author,))
         }
         approvals = [str(a) for a in pr_head.metadata.get("approvals", [])]
+        changes_req = [str(a) for a in pr_head.metadata.get("changes_requested_by", [])]
+        required_approvals = int(pr_head.metadata.get("required_approvals", 1))
         valid_approvers = {a for a in approvals if a not in code_authors}
-        if pr_head.metadata.get("status") != "merged" or not valid_approvers:
+        if (
+            pr_head.metadata.get("status") != "merged"
+            or changes_req
+            or len(valid_approvers) < required_approvals
+        ):
             return CompiledToolAction.reject(
                 ERR_UNAUTHORIZED_ACTION,
-                f"Release blocked: pull request {pid!r} must be approved and merged first",
+                f"Release blocked: pull request {pid!r} must have at least {required_approvals} "
+                "non-author approval(s) and be merged first",
             )
         edges.append(
             EdgeWrite(

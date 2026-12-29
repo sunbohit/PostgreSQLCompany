@@ -25,6 +25,7 @@ from pgcompany.simulation.observe import observe
 from pgcompany.store.cas import LocalCASStore
 from pgcompany.store.snapshot_fork import (
     MissingBlobReferenceError,
+    SnapshotForkError,
     WorldNotFoundError,
     create_logical_snapshot,
     fork_world,
@@ -336,12 +337,21 @@ def test_historical_fork_isolation_group_rollback_obligation_rollback_and_parent
                 registry=reg,
             )
 
-            parent_obs_before = observe(
-                conn, world_id=parent_wid, principal_id="actor:maya", snapshot_seq=6, as_of=T1600
-            )
-            parent_hist_before = observe(
-                conn, world_id=parent_wid, principal_id="actor:maya", snapshot_seq=3, as_of=T1300
-            )
+            with conn.transaction():
+                parent_obs_before = observe(
+                    conn,
+                    world_id=parent_wid,
+                    principal_id="actor:maya",
+                    snapshot_seq=6,
+                    as_of=T1600,
+                )
+                parent_hist_before = observe(
+                    conn,
+                    world_id=parent_wid,
+                    principal_id="actor:maya",
+                    snapshot_seq=3,
+                    as_of=T1300,
+                )
 
             # Mark parent 'finished' to prove finished worlds fork cleanly into runnable children
             with conn.transaction(), conn.cursor() as cur:
@@ -466,6 +476,11 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
                 create_logical_snapshot(conn, world_id=parent_wid, snapshot_seq=99)
             with pytest.raises(WorldNotFoundError):
                 fork_world(conn, snapshot_id=uuid.uuid4())
+            # Active READ COMMITTED outer txn fails closed rather than silently tearing snapshot
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                with pytest.raises(SnapshotForkError, match="REPEATABLE READ"):
+                    fork_world(conn, parent_world_id=parent_wid, fork_snapshot_seq=1)
 
         # Concurrent 2-thread forks referencing the exact same blob -> zero deadlocks, ref_count=3
         barrier = threading.Barrier(2)
@@ -498,7 +513,7 @@ def test_concurrent_forks_zero_deadlock_and_snapshot_fork_error_guards(
         assert len(fork_ids) == 2
 
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
-            with conn.cursor() as cur:
+            with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
                     "SELECT ref_count FROM blob_objects WHERE binary_sha256 = %s",
                     (blob.binary_sha256,),

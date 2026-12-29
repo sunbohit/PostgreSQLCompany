@@ -110,12 +110,14 @@ def commit_command(
                 cur,
                 world_id=command.world_id,
                 reservation_ids=command.cancel_reservation_ids,
+                commit_seq=commit_seq,
             )
         if command.reservations:
             reserve_resources(
                 cur,
                 world_id=command.world_id,
                 reservations=command.reservations,
+                commit_seq=commit_seq,
             )
         for gmw in command.group_membership_writes:
             record_group_membership(
@@ -178,6 +180,7 @@ def commit_command(
                     cur,
                     world_id=command.world_id,
                     dedup_tokens=command.complete_scheduled_dedup_tokens,
+                    commit_seq=commit_seq,
                 )
             kernel_repo.insert_events(
                 cur,

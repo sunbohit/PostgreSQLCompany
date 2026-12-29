@@ -445,6 +445,80 @@ def test_pr_anti_self_approval_stale_head_sha_and_atomic_merge_closes_issues() -
     assert merged.command.expected_versions == {"pr:42": 2, "issue:42": 1}
     assert merged.extra_result["closed_issue_ids"] == ["issue:42"]
 
+    # Hardening: PR required_approvals downgrade blocked; visibility/space change blocked;
+    # approver Bob editing title/body becomes contributor -> prunes Bob's approval & flips open!
+    bob_edit = _ctx("actor:bob")
+    bob_edit.heads["pr:42"] = AuthorizedEntityHead(
+        **{
+            **approved_head.__dict__,
+            "metadata": {**approved_head.metadata, "required_approvals": 2},
+        }
+    )
+    assert (
+        pack.compile_tool(
+            bob_edit,
+            "open_pull_request",
+            {
+                "pr_id": "pr:42",
+                "title": "Fix race",
+                "body": "Lower bar",
+                "source_branch": "fix/race",
+                "head_sha": "sha-v1",
+                "required_approvals": 1,
+            },
+        ).error_code
+        == ERR_UNAUTHORIZED_ACTION
+    )
+    assert (
+        pack.compile_tool(
+            bob_edit,
+            "open_pull_request",
+            {
+                "pr_id": "pr:42",
+                "title": "Fix race",
+                "body": "Change vis",
+                "source_branch": "fix/race",
+                "head_sha": "sha-v1",
+                "visibility": "private",
+            },
+        ).error_code
+        == ERR_INVALID_ARGUMENTS
+    )
+    bob_edit.heads["pr:42"] = approved_head
+    bob_pushed_title = pack.compile_tool(
+        bob_edit,
+        "open_pull_request",
+        {
+            "pr_id": "pr:42",
+            "title": "Fix race (Bob tweaked title)",
+            "body": approved_head.body_text,
+            "source_branch": "fix/race",
+            "head_sha": "sha-v1",  # same SHA, but Bob is now a contributor!
+        },
+    )
+    assert bob_pushed_title.kind == "command" and bob_pushed_title.command is not None
+    new_meta = bob_pushed_title.command.entity_writes[0].metadata
+    assert "actor:bob" in new_meta["contributors"]
+    assert new_meta["approvals"] == []
+    assert new_meta["status"] == "open"
+
+    # Raising required_approvals (1 -> 2) on approved PR also flips status back to open
+    alice.heads["pr:42"] = approved_head
+    raised = pack.compile_tool(
+        alice,
+        "open_pull_request",
+        {
+            "pr_id": "pr:42",
+            "title": approved_head.title,
+            "body": approved_head.body_text,
+            "source_branch": "fix/race",
+            "head_sha": "sha-v1",
+            "required_approvals": 2,
+        },
+    )
+    assert raised.kind == "command" and raised.command is not None
+    assert raised.command.entity_writes[0].metadata["status"] == "open"
+
 
 def test_release_gate_and_oncall_shift_schedule_cancel_rules() -> None:
     pack = SoftwareEngPack()
@@ -471,6 +545,37 @@ def test_release_gate_and_oncall_shift_schedule_cancel_rules() -> None:
             carol,
             "create_release",
             {"release_id": "rel:1.0", "release_tag": "v1.0.0", "pr_ids": ["pr:unmerged"]},
+        ).error_code
+        == ERR_UNAUTHORIZED_ACTION
+    )
+
+    # Merged PR with insufficient approvals (1 < required_approvals=2) blocks release
+    carol.heads["pr:under_approved"] = AuthorizedEntityHead(
+        "pr:under_approved",
+        3,
+        "pull_request",
+        None,
+        "",
+        "PR",
+        "B",
+        {
+            "status": "merged",
+            "author_id": "actor:alice",
+            "contributors": ["actor:alice"],
+            "approvals": ["actor:bob"],
+            "required_approvals": 2,
+        },
+        (1,),
+        "0" * 64,
+        T0800,
+        None,
+        "actor:alice",
+    )
+    assert (
+        pack.compile_tool(
+            carol,
+            "create_release",
+            {"release_id": "rel:bad", "release_tag": "v0.9.0", "pr_ids": ["pr:under_approved"]},
         ).error_code
         == ERR_UNAUTHORIZED_ACTION
     )

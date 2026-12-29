@@ -69,35 +69,33 @@ SELECT rr.reservation_id,
        rr.occupied_range,
        rr.activity_kind,
        rr.owner_event_id,
-       (
-           rr.is_active
-           OR EXISTS (
-               SELECT 1
-                 FROM entity_versions ev
-                WHERE ev.world_id = rr.world_id
-                  AND ev.commit_seq <= %s
-                  AND (ev.superseded_seq IS NULL OR ev.superseded_seq > %s)
-                  AND ev.is_deleted = FALSE
-                  AND ev.metadata_json->>'completion_dedup_token' = rr.owner_event_id
-                  AND ev.metadata_json->>'status' = 'scheduled'
-           )
-       ) AS effective_is_active
+       rr.created_commit_seq,
+       CASE
+           WHEN rr.cancelled_commit_seq IS NOT NULL AND rr.cancelled_commit_seq <= %s
+           THEN FALSE
+           WHEN rr.cancelled_commit_seq IS NOT NULL AND rr.cancelled_commit_seq > %s
+           THEN TRUE
+           ELSE rr.is_active
+       END AS effective_is_active,
+       CASE
+           WHEN rr.cancelled_commit_seq IS NOT NULL AND rr.cancelled_commit_seq <= %s
+           THEN rr.cancelled_commit_seq
+           ELSE NULL
+       END AS effective_cancelled_commit_seq
   FROM resource_reservations rr
  WHERE rr.world_id = %s
-   AND (
-       NOT EXISTS (
-           SELECT 1 FROM sim_event_queue q
-            WHERE q.world_id = rr.world_id
-              AND q.dedup_token = rr.owner_event_id
-       )
-       OR EXISTS (
-           SELECT 1 FROM sim_event_queue q
-            WHERE q.world_id = rr.world_id
-              AND q.dedup_token = rr.owner_event_id
-              AND q.reserved_seq < %s
-       )
-   )
+   AND rr.created_commit_seq <= %s
  ORDER BY rr.reservation_id ASC
+"""
+
+SELECT_ENTITIES_WITH_RESERVATION_IDS_SQL = """
+SELECT entity_id, version, entity_type, parent_entity_id,
+       title, body_text, metadata_json, binary_sha256, is_deleted
+  FROM entity_versions
+ WHERE world_id = %s
+   AND commit_seq <= %s
+   AND (metadata_json ? 'reservation_ids')
+   AND jsonb_typeof(metadata_json->'reservation_ids') = 'array'
 """
 
 COPY_ENTITY_VERSIONS_PLAIN_SQL = """
@@ -113,10 +111,11 @@ SELECT %s, entity_id, version, entity_type, parent_entity_id,
  WHERE world_id = %s AND commit_seq <= %s
 """
 
-COPY_ENTITY_VERSIONS_WITH_RES_MAP_SQL = """
-WITH res_map AS (
-    SELECT old_id, new_id
-      FROM unnest(%s::text[], %s::text[]) AS t(old_id, new_id)
+COPY_ENTITY_VERSIONS_WITH_REMAPPED_META_SQL = """
+WITH overrides AS (
+    SELECT eid, ver, meta, sha
+      FROM unnest(%s::text[], %s::int4[], %s::jsonb[], %s::char(64)[])
+           AS t(eid, ver, meta, sha)
 )
 INSERT INTO entity_versions
 SELECT %s, ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
@@ -125,31 +124,44 @@ SELECT %s, ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
        CASE WHEN ev.superseded_seq <= %s THEN ev.superseded_available_at ELSE NULL END,
        ev.acl_tokens, ev.origin_kind, ev.actor_id, ev.actor_kind,
        ev.title, ev.body_text,
-       CASE
-           WHEN ev.metadata_json ? 'reservation_ids'
-            AND jsonb_typeof(ev.metadata_json->'reservation_ids') = 'array'
-           THEN jsonb_set(
-               ev.metadata_json,
-               '{reservation_ids}',
-               COALESCE(
-                   (
-                       SELECT jsonb_agg(
-                           to_jsonb(COALESCE(rm.new_id, elem.val))
-                           ORDER BY elem.ord
-                       )
-                         FROM jsonb_array_elements_text(
-                             ev.metadata_json->'reservation_ids'
-                         ) WITH ORDINALITY AS elem(val, ord)
-                         LEFT JOIN res_map rm ON rm.old_id = elem.val
-                   ),
-                   '[]'::jsonb
-               )
-           )
-           ELSE ev.metadata_json
-       END,
-       ev.binary_sha256, ev.content_sha256, ev.command_id, ev.is_deleted
+       COALESCE(ov.meta, ev.metadata_json),
+       ev.binary_sha256,
+       COALESCE(ov.sha, ev.content_sha256),
+       ev.command_id, ev.is_deleted
   FROM entity_versions ev
+  LEFT JOIN overrides ov
+    ON ov.eid = ev.entity_id AND ov.ver = ev.version
  WHERE ev.world_id = %s AND ev.commit_seq <= %s
+"""
+
+COPY_SIM_EVENT_QUEUE_SQL = """
+INSERT INTO sim_event_queue (
+    world_id, scheduled_time, phase, reserved_seq, event_kind,
+    actor_id, dedup_token, payload_json, status,
+    created_commit_seq, completed_commit_seq
+)
+SELECT %s, scheduled_time, phase, reserved_seq, event_kind,
+       actor_id, dedup_token, payload_json,
+       CASE
+           WHEN status = 'done'
+            AND completed_commit_seq IS NOT NULL
+            AND completed_commit_seq > %s
+           THEN 'pending'
+           WHEN status = 'done'
+            AND completed_commit_seq IS NULL
+            AND scheduled_time > %s
+           THEN 'pending'
+           ELSE status
+       END,
+       created_commit_seq,
+       CASE
+           WHEN completed_commit_seq IS NOT NULL AND completed_commit_seq <= %s
+           THEN completed_commit_seq
+           ELSE NULL
+       END
+  FROM sim_event_queue
+ WHERE world_id = %s
+   AND created_commit_seq <= %s
 """
 
 COPY_SEARCH_CHUNKS_SQL = """

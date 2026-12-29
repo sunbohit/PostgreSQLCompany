@@ -524,5 +524,55 @@ def test_software_eng_oncall_gist_exclusion_cancel_and_secops_embargo_disclosure
                     conn, world_id=eng_wid, principal_id="actor:alice", snapshot_seq=6, as_of=T1000
                 ).records
             }
+
+            # Alice forms a subjective memory of the disclosed CVE, then Carol re-restricts it!
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO actor_memories (
+                        memory_id, world_id, actor_id, memory_kind, content_text,
+                        confidence, observed_seq, observed_at, source_entity_refs
+                    ) VALUES (
+                        %s, %s, 'actor:alice', 'episodic', 'Saw Token Forgery CVE details',
+                        0.9, 6, %s, ARRAY['issue:cve-2026-99']::text[]
+                    )
+                    """,
+                    (uuid.uuid4(), eng_wid, T1000),
+                )
+
+            re_restrict = execute_tool(
+                conn,
+                ToolCallRequest(
+                    eng_wid,
+                    "sec-re-restrict",
+                    1,
+                    "actor:carol",
+                    6,
+                    T1200,
+                    "disclose_issue",
+                    {
+                        "issue_id": "issue:cve-2026-99",
+                        "visibility": "container",
+                        "space_id": "space:secops",
+                    },
+                ),
+                registry=reg,
+                memory_revocation_mode="strict_revoke",
+            )
+            assert re_restrict.status == "committed" and re_restrict.commit_seq == 7
+
+            # Alice must NOT see v2 fallback AND her subjective memory must be invalidated!
+            alice_after = observe(
+                conn, world_id=eng_wid, principal_id="actor:alice", snapshot_seq=7, as_of=T1200
+            )
+            assert "issue:cve-2026-99" not in {r.entity_id for r in alice_after.records}
+            assert alice_after.memories == ()
+
+            # Carol (SecOps member) still sees v3!
+            carol_after = observe(
+                conn, world_id=eng_wid, principal_id="actor:carol", snapshot_seq=7, as_of=T1200
+            )
+            cve_rows = [r for r in carol_after.records if r.entity_id == "issue:cve-2026-99"]
+            assert [(r.entity_id, r.version) for r in cve_rows] == [("issue:cve-2026-99", 3)]
     finally:
         world_purger(eng_wid)

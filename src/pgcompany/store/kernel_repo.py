@@ -464,6 +464,7 @@ def insert_reservation_row(
     *,
     world_id: UUID,
     spec: ReservationSpec,
+    commit_seq: int = 0,
 ) -> None:
     occupied = Range[datetime](spec.start_at, spec.end_at, bounds="[)")
     try:
@@ -471,8 +472,8 @@ def insert_reservation_row(
             """
             INSERT INTO resource_reservations (
                 reservation_id, world_id, resource_id, occupied_range,
-                activity_kind, owner_event_id, is_active
-            ) VALUES (%s, %s, %s, %s, %s, %s, TRUE)
+                activity_kind, owner_event_id, is_active, created_commit_seq
+            ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s)
             """,
             (
                 spec.reservation_id,
@@ -481,6 +482,7 @@ def insert_reservation_row(
                 occupied,
                 spec.activity_kind,
                 spec.owner_event_id,
+                commit_seq,
             ),
         )
     except pg_errors.ExclusionViolation as exc:
@@ -495,16 +497,18 @@ def deactivate_reservation_row(
     *,
     world_id: UUID,
     reservation_id: UUID,
+    commit_seq: int | None = None,
 ) -> bool:
     cur.execute(
         """
         UPDATE resource_reservations
-           SET is_active = FALSE
+           SET is_active = FALSE,
+               cancelled_commit_seq = COALESCE(%s, cancelled_commit_seq)
          WHERE world_id = %s
            AND reservation_id = %s
            AND is_active = TRUE
         """,
-        (world_id, reservation_id),
+        (commit_seq, world_id, reservation_id),
     )
     return cur.rowcount > 0
 
@@ -628,8 +632,9 @@ def insert_scheduled_events(
             """
             INSERT INTO sim_event_queue (
                 world_id, scheduled_time, phase, reserved_seq,
-                event_kind, actor_id, dedup_token, payload_json, status
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                event_kind, actor_id, dedup_token, payload_json, status,
+                created_commit_seq
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
             """,
             (
                 world_id,
@@ -640,6 +645,7 @@ def insert_scheduled_events(
                 sev.actor_id,
                 sev.dedup_token,
                 Jsonb(sev.payload),
+                commit_seq,
             ),
         )
 
@@ -649,6 +655,7 @@ def complete_scheduled_events(
     *,
     world_id: UUID,
     dedup_tokens: Sequence[str],
+    commit_seq: int | None = None,
 ) -> None:
     """Transition due ``sim_event_queue`` entries to ``done`` inside the delivery transaction.
 
@@ -660,12 +667,13 @@ def complete_scheduled_events(
     cur.execute(
         """
         UPDATE sim_event_queue
-           SET status = 'done'
+           SET status = 'done',
+               completed_commit_seq = COALESCE(%s, completed_commit_seq)
          WHERE world_id = %s
            AND dedup_token = ANY(%s)
            AND status IN ('pending', 'in_flight')
         """,
-        (world_id, list(dedup_tokens)),
+        (commit_seq, world_id, list(dedup_tokens)),
     )
 
 

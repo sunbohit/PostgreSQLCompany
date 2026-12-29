@@ -15,6 +15,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,9 +23,13 @@ from typing import Any, Literal
 from uuid import UUID
 
 import psycopg
+from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
+from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.store import _fork_sql
+
+_MAX_FORK_SERIALIZATION_RETRIES = 5
 
 SnapshotKind = Literal["tick_0", "daily", "pre_fork", "manual"]
 ForkLifecycleState = Literal["design", "initializing", "running", "paused"]
@@ -229,6 +234,61 @@ def _increment_shared_blob_refs(
     return shared_count, refs_added, shared_bytes
 
 
+def _build_remapped_reservation_overrides(
+    cur: psycopg.Cursor[Any],
+    *,
+    parent_world_id: UUID,
+    fork_seq: int,
+    res_id_map: dict[str, str],
+) -> tuple[list[str], list[int], list[Jsonb], list[str]]:
+    """Remap ``metadata_json['reservation_ids']`` and recompute canonical ``content_sha256``."""
+    cur.execute(
+        _fork_sql.SELECT_ENTITIES_WITH_RESERVATION_IDS_SQL,
+        (parent_world_id, fork_seq),
+    )
+    eids: list[str] = []
+    vers: list[int] = []
+    metas: list[Jsonb] = []
+    shas: list[str] = []
+
+    for row in cur.fetchall():
+        eid = str(row[0])
+        ver = int(row[1])
+        etype = str(row[2])
+        parent_eid = str(row[3]) if row[3] is not None else None
+        title = str(row[4])
+        body_text = str(row[5])
+        meta = dict(row[6]) if isinstance(row[6], dict) else {}
+        bin_sha = str(row[7]) if row[7] is not None else None
+        is_del = bool(row[8])
+
+        raw_ids = meta.get("reservation_ids")
+        if not isinstance(raw_ids, list):
+            continue
+        remapped = [res_id_map.get(str(item), str(item)) for item in raw_ids]
+        if remapped == raw_ids:
+            continue
+
+        meta["reservation_ids"] = remapped
+        new_sha = canonical_sha256(
+            {
+                "entity_type": etype,
+                "parent_entity_id": parent_eid,
+                "title": title,
+                "body_text": body_text,
+                "metadata": meta,
+                "binary_sha256": bin_sha,
+                "is_deleted": is_del,
+            }
+        )
+        eids.append(eid)
+        vers.append(ver)
+        metas.append(Jsonb(meta))
+        shas.append(new_sha)
+
+    return eids, vers, metas, shas
+
+
 def fork_world(
     conn: psycopg.Connection[Any],
     *,
@@ -245,8 +305,9 @@ def fork_world(
 ) -> ForkResult:
     """Create an isolated counterfactual child world at ``fork_snapshot_seq`` with 0 CAS copy.
 
-    Supply either ``snapshot_id`` (resolves parent world, seq, and clock from ``world_snapshots``)
-    or ``parent_world_id`` (with optional ``fork_snapshot_seq``, defaulting to parent's head).
+    Executes under ``REPEATABLE READ`` MVCC isolation (zero write locks on parent world, zero
+    cross-table snapshot tearing under concurrent parent commits) with bounded retry on
+    ``SerializationFailure`` if concurrent forks contend on shared ``blob_objects.ref_count``.
     """
     if lifecycle_state not in _VALID_FORK_STATES:
         raise ValueError(
@@ -263,9 +324,66 @@ def fork_world(
         )
 
     new_wid = child_world_id or uuid.uuid4()
+    in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+    if in_outer_tx:
+        with conn.cursor() as cur:
+            cur.execute("SHOW transaction_isolation")
+            iso_row = cur.fetchone()
+            iso = str(iso_row[0]).lower() if iso_row else ""
+        if iso not in {"repeatable read", "serializable"}:
+            raise SnapshotForkError(
+                "fork_world() requires an idle connection or an active REPEATABLE READ / "
+                f"SERIALIZABLE transaction (got active {iso!r} transaction); "
+                "commit or roll back prior queries before calling fork_world()."
+            )
+
+    max_attempts = 1 if in_outer_tx else _MAX_FORK_SERIALIZATION_RETRIES
+    for attempt in range(max_attempts):
+        try:
+            return _fork_world_once(
+                conn,
+                new_wid=new_wid,
+                parent_world_id=parent_world_id,
+                fork_snapshot_seq=fork_snapshot_seq,
+                snapshot_id=snapshot_id,
+                org_name=org_name,
+                lifecycle_state=lifecycle_state,
+                sim_clock=sim_clock,
+                config_overrides=config_overrides,
+                record_pre_fork_snapshot=record_pre_fork_snapshot,
+                verify_blob_refs=verify_blob_refs,
+                set_repeatable_read=not in_outer_tx,
+            )
+        except pg_errors.SerializationFailure:
+            if attempt + 1 >= max_attempts:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+    raise SnapshotForkError("Exhausted serialization retries during fork_world()")
+
+
+def _fork_world_once(
+    conn: psycopg.Connection[Any],
+    *,
+    new_wid: UUID,
+    parent_world_id: UUID | None,
+    fork_snapshot_seq: int | None,
+    snapshot_id: UUID | None,
+    org_name: str | None,
+    lifecycle_state: ForkLifecycleState,
+    sim_clock: datetime | None,
+    config_overrides: dict[str, Any] | None,
+    record_pre_fork_snapshot: bool,
+    verify_blob_refs: bool,
+    set_repeatable_read: bool,
+) -> ForkResult:
     pre_fork_snap_id: UUID | None = None
 
     with conn.transaction(), conn.cursor() as cur:
+        # Single consistent MVCC snapshot across all 15+ parent table reads (zero write locks!)
+        if set_repeatable_read:
+            cur.execute("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
         # 1. Resolve fork point from snapshot_id or (parent_world_id, fork_snapshot_seq)
         snap_clock: datetime | None = None
         if snapshot_id is not None:
@@ -372,15 +490,28 @@ def fork_world(
         )
         has_late_group_changes = bool((cur.fetchone() or (False,))[0])
 
-        seq_upper_bound = (resolved_seq + 1) * 1_000
+        # Exact causal slice of resource_reservations (created_commit_seq <= resolved_seq)
         cur.execute(
             _fork_sql.SELECT_PARENT_RESERVATIONS_SQL,
-            (resolved_seq, resolved_seq, resolved_parent, seq_upper_bound),
+            (resolved_seq, resolved_seq, resolved_seq, resolved_parent, resolved_seq),
         )
         parent_res_rows = cur.fetchall()
         res_id_map: dict[str, str] = {
             str(r[0]): str(uuid.uuid5(new_wid, f"fork-res:{r[0]}")) for r in parent_res_rows
         }
+
+        # Precompute remapped metadata + exact canonical content_sha256 for entities with res_ids
+        ov_eids: list[str] = []
+        ov_vers: list[int] = []
+        ov_metas: list[Jsonb] = []
+        ov_shas: list[str] = []
+        if res_id_map:
+            ov_eids, ov_vers, ov_metas, ov_shas = _build_remapped_reservation_overrides(
+                cur,
+                parent_world_id=resolved_parent,
+                fork_seq=resolved_seq,
+                res_id_map=res_id_map,
+            )
 
         # 2. Insert child world + copy actors, groups, ACL dictionary, memberships & reservations
         cur.execute(
@@ -467,10 +598,21 @@ def fork_world(
                     """
                     INSERT INTO resource_reservations (
                         reservation_id, world_id, resource_id, occupied_range,
-                        activity_kind, owner_event_id, is_active
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        activity_kind, owner_event_id, is_active,
+                        created_commit_seq, cancelled_commit_seq
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (uuid.UUID(res_id_map[str(r[0])]), new_wid, r[1], r[2], r[3], r[4], r[5]),
+                    (
+                        uuid.UUID(res_id_map[str(r[0])]),
+                        new_wid,
+                        r[1],
+                        r[2],
+                        r[3],
+                        r[4],
+                        r[6],
+                        r[5],
+                        r[7],
+                    ),
                 )
 
         if has_late_group_changes:
@@ -479,15 +621,15 @@ def fork_world(
                 (new_wid, new_wid, new_wid, new_wid, new_wid, resolved_seq, new_wid),
             )
 
-        # 3. Copy entity_versions & search_chunks (preserving pre-computed HALFVEC embeddings)
-        if res_id_map:
-            old_ids = list(res_id_map.keys())
-            new_ids = [res_id_map[k] for k in old_ids]
+        # 3. Copy entity_versions (with exact recomputed content_sha256 for remapped rows) & chunks
+        if ov_eids:
             cur.execute(
-                _fork_sql.COPY_ENTITY_VERSIONS_WITH_RES_MAP_SQL,
+                _fork_sql.COPY_ENTITY_VERSIONS_WITH_REMAPPED_META_SQL,
                 (
-                    old_ids,
-                    new_ids,
+                    ov_eids,
+                    ov_vers,
+                    ov_metas,
+                    ov_shas,
                     new_wid,
                     resolved_seq,
                     resolved_seq,
@@ -606,17 +748,15 @@ def fork_world(
                 (new_wid, resolved_parent, resolved_seq),
             )
             cur.execute(
-                """
-                INSERT INTO sim_event_queue
-                SELECT %s, scheduled_time, phase, reserved_seq, event_kind, actor_id,
-                       dedup_token, payload_json,
-                       CASE
-                           WHEN status = 'done' AND scheduled_time > %s THEN 'pending'
-                           ELSE status
-                       END
-                  FROM sim_event_queue WHERE world_id = %s AND reserved_seq < %s
-                """,
-                (new_wid, effective_clock, resolved_parent, seq_upper_bound),
+                _fork_sql.COPY_SIM_EVENT_QUEUE_SQL,
+                (
+                    new_wid,
+                    resolved_seq,
+                    effective_clock,
+                    resolved_seq,
+                    resolved_parent,
+                    resolved_seq,
+                ),
             )
             cur.execute(
                 """

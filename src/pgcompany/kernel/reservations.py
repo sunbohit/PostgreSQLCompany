@@ -21,11 +21,12 @@ def reserve_resources(
     *,
     world_id: UUID,
     reservations: Sequence[ReservationSpec],
+    commit_seq: int = 0,
 ) -> None:
     """Insert active resource reservations in deterministic resource order."""
     ordered = sorted(reservations, key=lambda r: (r.resource_id, r.start_at, str(r.reservation_id)))
     for spec in ordered:
-        kernel_repo.insert_reservation_row(cur, world_id=world_id, spec=spec)
+        kernel_repo.insert_reservation_row(cur, world_id=world_id, spec=spec, commit_seq=commit_seq)
 
 
 def cancel_reservations(
@@ -33,10 +34,13 @@ def cancel_reservations(
     *,
     world_id: UUID,
     reservation_ids: Sequence[UUID],
+    commit_seq: int | None = None,
 ) -> int:
-    """Deactivate future/active reservations while retaining audit history."""
+    """Deactivate future/active reservations while retaining causal cancellation seq."""
     cancelled = 0
     for res_id in reservation_ids:
-        if kernel_repo.deactivate_reservation_row(cur, world_id=world_id, reservation_id=res_id):
+        if kernel_repo.deactivate_reservation_row(
+            cur, world_id=world_id, reservation_id=res_id, commit_seq=commit_seq
+        ):
             cancelled += 1
     return cancelled
