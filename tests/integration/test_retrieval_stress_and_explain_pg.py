@@ -13,7 +13,7 @@ from psycopg import sql as pg_sql
 
 from pgcompany.contracts.config import DatabaseConfig
 from pgcompany.contracts.kernel import EntityWrite, EventSpec, KernelCommand
-from pgcompany.contracts.retrieval import EMBEDDING_DIMENSIONS, RetrievalQuery
+from pgcompany.contracts.retrieval import EMBEDDING_DIMENSIONS, RetrievalQuery, SearchFilters
 from pgcompany.kernel.acl import INTERNAL_TOKEN_ID
 from pgcompany.kernel.commit import commit_command
 from pgcompany.retrieval import (
@@ -22,7 +22,12 @@ from pgcompany.retrieval import (
     PgHybridRetriever,
     RetrievalConfig,
 )
-from pgcompany.retrieval._query_compiler import build_paradedb_query_sql, parse_search_query
+from pgcompany.retrieval._pg_sql import (
+    PENDING_EMBED_MIN_SEQ_SQL,
+    build_live_bm25_query,
+    build_live_vec_query,
+)
+from pgcompany.retrieval._query_compiler import parse_search_query
 
 WorldFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
@@ -295,60 +300,51 @@ def test_explain_analyze_hot_paths_use_bm25_hnsw_and_pending_embed_indexes(
             conn.transaction(),
             conn.cursor() as cur,
         ):
-            # 1. BM25 hot path EXPLAIN -> must use ParadeDB Base Scan
+            # 1. Exact production BM25 hot path EXPLAIN -> must use ParadeDB Base Scan
             parsed = parse_search_query("meridian budget approval")
-            pdb_sql, pdb_params = build_paradedb_query_sql(parsed)
+            bm25_stmt, bm25_params = build_live_bm25_query(
+                world_id=wid,
+                parsed=parsed,
+                as_of=T1300,
+                tokens=[INTERNAL_TOKEN_ID],
+                query_vec_lit=target_lit,
+                filters=SearchFilters(),
+                limit=10,
+            )
             cur.execute(
-                pg_sql.SQL(
-                    """
-                    EXPLAIN (ANALYZE, BUFFERS)
-                    SELECT c.chunk_id, c.entity_id, paradedb.score(c.chunk_id) AS s
-                      FROM search_chunks c
-                     WHERE c.world_id = %s
-                       AND c.chunk_id @@@ {pdb_sql}
-                       AND c.superseded_seq IS NULL
-                       AND c.available_at <= %s
-                       AND c.acl_tokens && %s::int4[]
-                     ORDER BY s DESC, c.chunk_id ASC
-                     LIMIT 10
-                    """
-                ).format(pdb_sql=pg_sql.SQL(pdb_sql)),
-                (wid, *pdb_params, T1300, [INTERNAL_TOKEN_ID]),
+                pg_sql.SQL("EXPLAIN (ANALYZE, BUFFERS) {q}").format(q=bm25_stmt),
+                bm25_params,
             )
             bm25_plan = "\n".join(r[0] for r in cur.fetchall())
             assert "ParadeDB" in bm25_plan
             assert "Seq Scan" not in bm25_plan
 
-            # 2. Live HNSW Iterative Scan hot path EXPLAIN -> must use HNSW index
+            # 2. Exact production Live HNSW Iterative Scan SQL -> pure HNSW Index Scan
+            #    (zero Seq Scan and zero Incremental Sort regression!)
             cur.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
             cur.execute("SET LOCAL hnsw.max_scan_tuples = 20000")
+            vec_stmt, vec_params = build_live_vec_query(
+                world_id=wid,
+                as_of=T1300,
+                tokens=[INTERNAL_TOKEN_ID],
+                query_vec_lit=target_lit,
+                filters=SearchFilters(),
+                limit=10,
+            )
             cur.execute(
-                """
-                EXPLAIN (ANALYZE, BUFFERS)
-                SELECT c.chunk_id, c.entity_id
-                  FROM search_chunks c
-                 WHERE c.world_id = %s
-                   AND c.embedding IS NOT NULL
-                   AND c.superseded_seq IS NULL
-                   AND c.available_at <= %s
-                   AND c.acl_tokens && %s::int4[]
-                 ORDER BY c.embedding <=> %s::halfvec ASC
-                 LIMIT 10
-                """,
-                (wid, T1300, [INTERNAL_TOKEN_ID], target_lit),
+                pg_sql.SQL("EXPLAIN (ANALYZE, BUFFERS) {q}").format(q=vec_stmt),
+                vec_params,
             )
             hnsw_plan = "\n".join(r[0] for r in cur.fetchall())
             assert "embedding_idx" in hnsw_plan or "idx_chunks_live_hnsw" in hnsw_plan
             assert "Seq Scan" not in hnsw_plan
+            assert "Incremental Sort" not in hnsw_plan
 
-            # 3. Pending-embed watermark probe -> must use idx_chunks_pending_embed
+            # 3. Exact production pending-embed watermark probe -> idx_chunks_pending_embed
             cur.execute(
-                """
-                EXPLAIN (ANALYZE, BUFFERS)
-                SELECT MIN(commit_seq)
-                  FROM search_chunks
-                 WHERE world_id = %s AND embedding IS NULL
-                """,
+                pg_sql.SQL("EXPLAIN (ANALYZE, BUFFERS) {q}").format(
+                    q=pg_sql.SQL(PENDING_EMBED_MIN_SEQ_SQL)
+                ),
                 (wid,),
             )
             pending_plan = "\n".join(r[0] for r in cur.fetchall())

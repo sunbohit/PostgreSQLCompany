@@ -23,7 +23,6 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
-from psycopg import sql as pg_sql
 
 from pgcompany.contracts.kernel import UnsupportedBranchError
 from pgcompany.contracts.observation import AuthorizationUnavailableError
@@ -32,16 +31,22 @@ from pgcompany.contracts.retrieval import (
     EmbeddingProvider,
     QueryCacheLayer,
     RerankProvider,
+    RetrievalError,
     RetrievalQuery,
     RetrievalResult,
-    SearchFilters,
     SearchHit,
     SearchTimings,
+)
+from pgcompany.retrieval._pg_sql import (
+    HISTORICAL_SLICE_COUNT_PROBE_SQL,
+    build_historical_bm25_query,
+    build_historical_vec_query,
+    build_live_bm25_query,
+    build_live_vec_query,
 )
 from pgcompany.retrieval._query_compiler import (
     ParsedSearchQuery,
     build_focused_snippet,
-    build_paradedb_query_sql,
     matches_exact_phrases,
     parse_search_query,
     score_visible_candidates_bm25,
@@ -53,22 +58,6 @@ from pgcompany.retrieval.rerank_client import (
     RerankClient,
 )
 from pgcompany.store import readonly
-
-_CHUNK_SELECT_COLS = """
-       c.chunk_id,
-       c.entity_id,
-       c.version,
-       c.entity_type,
-       c.parent_entity_id,
-       c.parent_title,
-       c.owner_actor_id,
-       c.commit_seq,
-       c.available_at,
-       c.char_start,
-       c.char_end,
-       c.title_text,
-       c.chunk_text
-"""
 
 
 @dataclass(frozen=True)
@@ -113,29 +102,6 @@ def _row_to_candidate(row: tuple[Any, ...]) -> _RawCandidate:
         title_text=str(row[11]),
         chunk_text=str(row[12]),
     )
-
-
-def _build_filter_sql(filters: SearchFilters) -> tuple[str, list[object]]:
-    clauses: list[str] = []
-    params: list[object] = []
-    if filters.entity_types is not None:
-        clauses.append("c.entity_type = ANY(%s::text[])")
-        params.append(list(filters.entity_types))
-    if filters.parent_entity_id is not None:
-        clauses.append("c.parent_entity_id = %s")
-        params.append(filters.parent_entity_id)
-    if filters.owner_actor_id is not None:
-        clauses.append("c.owner_actor_id = %s")
-        params.append(filters.owner_actor_id)
-    if filters.available_after is not None:
-        clauses.append("c.available_at >= %s")
-        params.append(filters.available_after)
-    if filters.available_before is not None:
-        clauses.append("c.available_at <= %s")
-        params.append(filters.available_before)
-    if not clauses:
-        return "", params
-    return " AND " + " AND ".join(clauses), params
 
 
 def _resolve_tokens_fail_closed(
@@ -221,6 +187,42 @@ class PgHybridRetriever:
     def query_cache(self) -> QueryEmbeddingCache:
         return self._query_cache
 
+    def warm_query_embedding(
+        self,
+        conn: psycopg.Connection[Any],
+        query_text: str,
+        *,
+        world_id: UUID | None = None,
+    ) -> tuple[str, QueryCacheLayer]:
+        """Pre-populate L1/L2 query embedding cache BEFORE opening an outer DB transaction.
+
+        Enforces the zero-inference-in-transaction invariant: if ``conn`` already has an active
+        transaction and both L1 LRU and L2 ``query_embedding_cache`` miss, raises
+        ``RetrievalError`` fail-closed rather than calling ``EmbeddingProvider`` inside the txn.
+        """
+        parsed = parse_search_query(query_text)
+        lru_lit = self._query_cache.get_from_lru(parsed.normalized_query)
+        if lru_lit is not None:
+            return lru_lit, "lru"
+
+        in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+        if in_outer_tx:
+            with conn.cursor() as cur:
+                pg_lit = self._query_cache.lookup_pg_cache_on_cursor(cur, parsed.normalized_query)
+            if pg_lit is not None:
+                return pg_lit, "pg_cache"
+            raise RetrievalError(
+                "Cannot invoke EmbeddingProvider inside an active database transaction; "
+                "call warm_query_embedding() before opening the transaction."
+            )
+
+        return self._query_cache.get_or_compute_literal(
+            conn,
+            parsed.normalized_query,
+            world_id=world_id,
+            allow_pg_write=self._allow_cache_write,
+        )
+
     def _run_live_frontier_recall(
         self,
         cur: psycopg.Cursor[Any],
@@ -229,62 +231,31 @@ class PgHybridRetriever:
         parsed: ParsedSearchQuery,
         tokens: Sequence[int],
         query_vec_lit: str | None,
-        filter_sql: str,
-        filter_params: Sequence[object],
-    ) -> tuple[dict[int, _RawCandidate], set[int], dict[int, float], bool]:
-        """Live frontier path: ``idx_chunks_bm25`` + Partial ``idx_chunks_live_hnsw``."""
+    ) -> tuple[dict[int, _RawCandidate], dict[int, float], bool]:
+        """Live frontier path: ``idx_chunks_bm25`` + pure Partial ``idx_chunks_live_hnsw``."""
         candidates: dict[int, _RawCandidate] = {}
-        bm25_ids: set[int] = set()
         vec_scores: dict[int, float] = {}
 
-        pdb_sql, pdb_params = build_paradedb_query_sql(parsed)
-        vec_expr = (
-            "CASE WHEN c.embedding IS NOT NULL "
-            "THEN GREATEST(1.0 - (c.embedding <=> %s::halfvec), 0.0) ELSE 0.0 END"
-            if query_vec_lit is not None
-            else "0.0::double precision"
+        bm25_sql, bm25_params = build_live_bm25_query(
+            world_id=query.world_id,
+            parsed=parsed,
+            as_of=query.as_of,
+            tokens=tokens,
+            query_vec_lit=query_vec_lit,
+            filters=query.filters,
+            limit=self._config.bm25_live_limit,
         )
-        bm25_sql = pg_sql.SQL(
-            """
-            SELECT {cols},
-                   paradedb.score(c.chunk_id) AS raw_bm25,
-                   {vec_expr} AS raw_vec
-              FROM search_chunks c
-             WHERE c.world_id = %s
-               AND c.chunk_id @@@ {pdb_sql}
-               AND c.superseded_seq IS NULL
-               AND c.available_at <= %s
-               AND c.acl_tokens && %s::int4[]
-               {filter_sql}
-             ORDER BY raw_bm25 DESC, c.chunk_id ASC
-             LIMIT %s
-            """
-        ).format(
-            cols=pg_sql.SQL(_CHUNK_SELECT_COLS),
-            vec_expr=pg_sql.SQL(vec_expr),
-            pdb_sql=pg_sql.SQL(pdb_sql),
-            filter_sql=pg_sql.SQL(filter_sql),
-        )
-        bm25_params: list[object] = []
-        if query_vec_lit is not None:
-            bm25_params.append(query_vec_lit)
-        bm25_params.append(query.world_id)
-        bm25_params.extend(pdb_params)
-        bm25_params.extend((query.as_of, list(tokens)))
-        bm25_params.extend(filter_params)
-        bm25_params.append(self._config.bm25_live_limit)
-
-        cur.execute(bm25_sql, tuple(bm25_params))
+        cur.execute(bm25_sql, bm25_params)
         bm25_rows = cur.fetchall()
         bm25_hit_limit = len(bm25_rows) >= self._config.bm25_live_limit
         for r in bm25_rows:
             cand = _row_to_candidate(r)
             candidates[cand.chunk_id] = cand
-            bm25_ids.add(cand.chunk_id)
             raw_v = float(r[14])
             if raw_v >= self._config.min_vec_score:
                 vec_scores[cand.chunk_id] = raw_v
 
+        vec_hit_limit = False
         if query_vec_lit is not None:
             if self._config.hnsw_iterative_scan != "off":
                 cur.execute(
@@ -295,35 +266,18 @@ class PgHybridRetriever:
                     "SELECT set_config('hnsw.max_scan_tuples', %s, true)",
                     (str(self._config.hnsw_max_scan_tuples),),
                 )
-            vec_sql = pg_sql.SQL(
-                """
-                SELECT {cols},
-                       1.0 - (c.embedding <=> %s::halfvec) AS raw_vec
-                  FROM search_chunks c
-                 WHERE c.world_id = %s
-                   AND c.embedding IS NOT NULL
-                   AND c.superseded_seq IS NULL
-                   AND c.available_at <= %s
-                   AND c.acl_tokens && %s::int4[]
-                   {filter_sql}
-                 ORDER BY c.embedding <=> %s::halfvec ASC, c.chunk_id ASC
-                 LIMIT %s
-                """
-            ).format(
-                cols=pg_sql.SQL(_CHUNK_SELECT_COLS),
-                filter_sql=pg_sql.SQL(filter_sql),
+            vec_sql, vec_params = build_live_vec_query(
+                world_id=query.world_id,
+                as_of=query.as_of,
+                tokens=tokens,
+                query_vec_lit=query_vec_lit,
+                filters=query.filters,
+                limit=self._config.vec_live_limit,
             )
-            vec_params: list[object] = [
-                query_vec_lit,
-                query.world_id,
-                query.as_of,
-                list(tokens),
-                *filter_params,
-                query_vec_lit,
-                self._config.vec_live_limit,
-            ]
-            cur.execute(vec_sql, tuple(vec_params))
-            for r in cur.fetchall():
+            cur.execute(vec_sql, vec_params)
+            vec_rows = cur.fetchall()
+            vec_hit_limit = len(vec_rows) >= self._config.vec_live_limit
+            for r in vec_rows:
                 raw_v = float(r[13])
                 if raw_v < self._config.min_vec_score:
                     continue
@@ -333,7 +287,7 @@ class PgHybridRetriever:
                 candidates.setdefault(cand.chunk_id, cand)
                 vec_scores[cand.chunk_id] = max(vec_scores.get(cand.chunk_id, 0.0), raw_v)
 
-        return candidates, bm25_ids, vec_scores, bm25_hit_limit
+        return candidates, vec_scores, (bm25_hit_limit or vec_hit_limit)
 
     def _run_historical_slice_recall(
         self,
@@ -343,161 +297,92 @@ class PgHybridRetriever:
         parsed: ParsedSearchQuery,
         tokens: Sequence[int],
         query_vec_lit: str | None,
-        filter_sql: str,
-        filter_params: Sequence[object],
-    ) -> tuple[dict[int, _RawCandidate], set[int], dict[int, float], bool]:
+    ) -> tuple[dict[int, _RawCandidate], dict[int, float], bool]:
         """Historical slice path: full bitemporal BM25 Top-200 + exact ``halfvec`` cosine."""
         candidates: dict[int, _RawCandidate] = {}
-        bm25_ids: set[int] = set()
         vec_scores: dict[int, float] = {}
 
-        bitemp_where = """
-               c.world_id = %s
-               AND c.commit_seq <= %s
-               AND c.available_at <= %s
-               AND (
-                   c.superseded_seq IS NULL
-                   OR c.superseded_seq > %s
-                   OR c.superseded_available_at > %s
-               )
-               AND c.acl_tokens && %s::int4[]
-        """
-        pdb_sql, pdb_params = build_paradedb_query_sql(parsed)
-        vec_expr = (
-            "CASE WHEN c.embedding IS NOT NULL "
-            "THEN GREATEST(1.0 - (c.embedding <=> %s::halfvec), 0.0) ELSE 0.0 END"
-            if query_vec_lit is not None
-            else "0.0::double precision"
+        bm25_sql, bm25_params = build_historical_bm25_query(
+            world_id=query.world_id,
+            snapshot_seq=query.snapshot_seq,
+            parsed=parsed,
+            as_of=query.as_of,
+            tokens=tokens,
+            query_vec_lit=query_vec_lit,
+            filters=query.filters,
+            limit=self._config.bm25_historical_limit,
         )
-        bm25_sql = pg_sql.SQL(
-            """
-            SELECT {cols},
-                   paradedb.score(c.chunk_id) AS raw_bm25,
-                   {vec_expr} AS raw_vec
-              FROM search_chunks c
-             WHERE {bitemp_where}
-               AND c.chunk_id @@@ {pdb_sql}
-               {filter_sql}
-             ORDER BY raw_bm25 DESC, c.chunk_id ASC
-             LIMIT %s
-            """
-        ).format(
-            cols=pg_sql.SQL(_CHUNK_SELECT_COLS),
-            vec_expr=pg_sql.SQL(vec_expr),
-            bitemp_where=pg_sql.SQL(bitemp_where),
-            pdb_sql=pg_sql.SQL(pdb_sql),
-            filter_sql=pg_sql.SQL(filter_sql),
-        )
-        bm25_params: list[object] = []
-        if query_vec_lit is not None:
-            bm25_params.append(query_vec_lit)
-        bm25_params.extend(
-            (
-                query.world_id,
-                query.snapshot_seq,
-                query.as_of,
-                query.snapshot_seq,
-                query.as_of,
-                list(tokens),
-            )
-        )
-        bm25_params.extend(pdb_params)
-        bm25_params.extend(filter_params)
-        bm25_params.append(self._config.bm25_historical_limit)
-
-        cur.execute(bm25_sql, tuple(bm25_params))
+        cur.execute(bm25_sql, bm25_params)
         bm25_rows = cur.fetchall()
         bm25_hit_limit = len(bm25_rows) >= self._config.bm25_historical_limit
         for r in bm25_rows:
             cand = _row_to_candidate(r)
             candidates[cand.chunk_id] = cand
-            bm25_ids.add(cand.chunk_id)
             raw_v = float(r[14])
             if raw_v >= self._config.min_vec_score:
                 vec_scores[cand.chunk_id] = raw_v
 
         # Compact-memory adaptive semantic recall on historical slices: run exact bitemporal
-        # halfvec cosine recall when the world slice is within exact-scan budget; for giant
-        # worlds, rely on BM25 Top-200 exact halfvec rescoring above (zero seq-scan blowup).
-        if query_vec_lit is not None and self._config.historical_exact_vec_max_rows > 0:
-            cur.execute(
-                """
-                SELECT count(*)
-                  FROM (
-                      SELECT 1
-                        FROM search_chunks
-                       WHERE world_id = %s
-                         AND commit_seq <= %s
-                         AND available_at <= %s
-                       LIMIT %s
-                  ) probe
-                """,
-                (
-                    query.world_id,
-                    query.snapshot_seq,
-                    query.as_of,
-                    self._config.historical_exact_vec_max_rows + 1,
-                ),
-            )
-            cnt_row = cur.fetchone()
-            slice_count = int(cnt_row[0]) if cnt_row is not None else 0
-            if slice_count <= self._config.historical_exact_vec_max_rows:
-                vec_sql = pg_sql.SQL(
-                    """
-                    SELECT {cols},
-                           1.0 - (c.embedding <=> %s::halfvec) AS raw_vec
-                      FROM search_chunks c
-                     WHERE {bitemp_where}
-                       AND c.embedding IS NOT NULL
-                       {filter_sql}
-                     ORDER BY c.embedding <=> %s::halfvec ASC, c.chunk_id ASC
-                     LIMIT %s
-                    """
-                ).format(
-                    cols=pg_sql.SQL(_CHUNK_SELECT_COLS),
-                    bitemp_where=pg_sql.SQL(bitemp_where),
-                    filter_sql=pg_sql.SQL(filter_sql),
+        # halfvec cosine recall when within exact-scan budget; for giant worlds, rely on BM25
+        # Top-200 exact halfvec rescoring above and honestly mark vector recall as truncated.
+        vec_truncated = False
+        if query_vec_lit is not None:
+            if self._config.historical_exact_vec_max_rows <= 0:
+                vec_truncated = True
+            else:
+                cur.execute(
+                    HISTORICAL_SLICE_COUNT_PROBE_SQL,
+                    (
+                        query.world_id,
+                        query.snapshot_seq,
+                        query.as_of,
+                        self._config.historical_exact_vec_max_rows + 1,
+                    ),
                 )
-                vec_params: list[object] = [
-                    query_vec_lit,
-                    query.world_id,
-                    query.snapshot_seq,
-                    query.as_of,
-                    query.snapshot_seq,
-                    query.as_of,
-                    list(tokens),
-                    *filter_params,
-                    query_vec_lit,
-                    self._config.vec_historical_limit,
-                ]
-                cur.execute(vec_sql, tuple(vec_params))
-                for r in cur.fetchall():
-                    raw_v = float(r[13])
-                    if raw_v < self._config.min_vec_score:
-                        continue
-                    cand = _row_to_candidate(r)
-                    if not matches_exact_phrases(cand.title_text, cand.chunk_text, parsed):
-                        continue
-                    candidates.setdefault(cand.chunk_id, cand)
-                    vec_scores[cand.chunk_id] = max(vec_scores.get(cand.chunk_id, 0.0), raw_v)
+                cnt_row = cur.fetchone()
+                slice_count = int(cnt_row[0]) if cnt_row is not None else 0
+                if slice_count <= self._config.historical_exact_vec_max_rows:
+                    vec_sql, vec_params = build_historical_vec_query(
+                        world_id=query.world_id,
+                        snapshot_seq=query.snapshot_seq,
+                        as_of=query.as_of,
+                        tokens=tokens,
+                        query_vec_lit=query_vec_lit,
+                        filters=query.filters,
+                        limit=self._config.vec_historical_limit,
+                    )
+                    cur.execute(vec_sql, vec_params)
+                    vec_rows = cur.fetchall()
+                    vec_truncated = len(vec_rows) >= self._config.vec_historical_limit
+                    for r in vec_rows:
+                        raw_v = float(r[13])
+                        if raw_v < self._config.min_vec_score:
+                            continue
+                        cand = _row_to_candidate(r)
+                        if not matches_exact_phrases(cand.title_text, cand.chunk_text, parsed):
+                            continue
+                        candidates.setdefault(cand.chunk_id, cand)
+                        vec_scores[cand.chunk_id] = max(vec_scores.get(cand.chunk_id, 0.0), raw_v)
+                else:
+                    vec_truncated = True
 
-        return candidates, bm25_ids, vec_scores, bm25_hit_limit
+        return candidates, vec_scores, (bm25_hit_limit or vec_truncated)
 
     def _fuse_and_deduplicate(
         self,
         *,
         parsed: ParsedSearchQuery,
         candidates: dict[int, _RawCandidate],
-        bm25_ids: set[int],
         vec_scores: dict[int, float],
     ) -> list[_FusedCandidate]:
         if not candidates:
             return []
 
-        # Zero-side-channel BM25 scoring solely over authorized visible BM25 candidates
+        # Zero-side-channel BM25 scoring over ALL authorized visible candidates (including
+        # vector-recalled hits below BM25 Top-K) so fusion weights remain completely consistent.
         bm25_input = [
             (cid, candidates[cid].title_text, candidates[cid].chunk_text)
-            for cid in sorted(bm25_ids)
+            for cid in sorted(candidates)
         ]
         bm25_norm = score_visible_candidates_bm25(parsed, bm25_input)
 
@@ -558,18 +443,16 @@ class PgHybridRetriever:
                 query_vec_lit = lru_lit
                 cache_layer = "lru"
 
-        filter_sql, filter_params = _build_filter_sql(query.filters)
         bm25_seq = 0
         embed_seq = 0
         candidates: dict[int, _RawCandidate] = {}
-        bm25_ids: set[int] = set()
         vec_scores: dict[int, float] = {}
-        bm25_hit_limit = False
+        recall_truncated = False
 
         in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
 
         def _execute_stage2(cur: psycopg.Cursor[Any], vec_lit: str | None) -> None:
-            nonlocal bm25_seq, embed_seq, candidates, bm25_ids, vec_scores, bm25_hit_limit
+            nonlocal bm25_seq, embed_seq, candidates, vec_scores, recall_truncated
             frontier = readonly.fetch_world_frontier_state(
                 cur,
                 world_id=query.world_id,
@@ -597,26 +480,20 @@ class PgHybridRetriever:
             if not tokens:
                 return
             if is_live_frontier:
-                candidates, bm25_ids, vec_scores, bm25_hit_limit = self._run_live_frontier_recall(
+                candidates, vec_scores, recall_truncated = self._run_live_frontier_recall(
                     cur,
                     query=query,
                     parsed=parsed,
                     tokens=tokens,
                     query_vec_lit=vec_lit,
-                    filter_sql=filter_sql,
-                    filter_params=filter_params,
                 )
             else:
-                candidates, bm25_ids, vec_scores, bm25_hit_limit = (
-                    self._run_historical_slice_recall(
-                        cur,
-                        query=query,
-                        parsed=parsed,
-                        tokens=tokens,
-                        query_vec_lit=vec_lit,
-                        filter_sql=filter_sql,
-                        filter_params=filter_params,
-                    )
+                candidates, vec_scores, recall_truncated = self._run_historical_slice_recall(
+                    cur,
+                    query=query,
+                    parsed=parsed,
+                    tokens=tokens,
+                    query_vec_lit=vec_lit,
                 )
 
         needs_compute = False
@@ -627,8 +504,7 @@ class PgHybridRetriever:
             if query.enable_vector and query_vec_lit is None:
                 t_pg_cache = time.perf_counter()
                 pg_lit = self._query_cache.lookup_pg_cache_on_cursor(cur, parsed.normalized_query)
-                pg_cache_ms = (time.perf_counter() - t_pg_cache) * 1000.0
-                embed_ms += pg_cache_ms
+                embed_ms += (time.perf_counter() - t_pg_cache) * 1000.0
                 if pg_lit is not None:
                     query_vec_lit = pg_lit
                     cache_layer = "pg_cache"
@@ -640,7 +516,13 @@ class PgHybridRetriever:
                 _execute_stage2(cur, query_vec_lit)
 
         if needs_compute:
-            # Cold L2 miss: compute vector strictly OUTSIDE retrieval txn, then run Stage 2
+            if in_outer_tx:
+                raise RetrievalError(
+                    "Cannot invoke EmbeddingProvider inside an active database transaction; "
+                    "call warm_query_embedding() before opening the transaction or set "
+                    "enable_vector=False."
+                )
+            # Cold L2 miss on idle connection: compute vector strictly OUTSIDE retrieval txn
             t_comp = time.perf_counter()
             query_vec_lit = self._query_cache.compute_and_store(
                 conn,
@@ -652,14 +534,12 @@ class PgHybridRetriever:
             cache_layer = "computed"
             t_sql_start = time.perf_counter()
             with conn.transaction(), conn.cursor() as cur:
-                if not in_outer_tx:
-                    cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 _execute_stage2(cur, query_vec_lit)
 
         ranked = self._fuse_and_deduplicate(
             parsed=parsed,
             candidates=candidates,
-            bm25_ids=bm25_ids,
             vec_scores=vec_scores,
         )
         sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
@@ -699,7 +579,7 @@ class PgHybridRetriever:
 
         # ---- Stage 4: Lazy rendering ONLY on the final Top-K page ----
         t_render_start = time.perf_counter()
-        truncated = len(ranked) > query.limit or bm25_hit_limit
+        truncated = len(ranked) > query.limit or recall_truncated
         page = ranked[: query.limit]
         hits = tuple(
             SearchHit(

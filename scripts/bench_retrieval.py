@@ -25,6 +25,7 @@ from pgcompany.contracts.retrieval import RetrievalQuery, format_halfvec_literal
 from pgcompany.kernel.acl import INTERNAL_TOKEN_ID, register_actor_acl
 from pgcompany.retrieval import (
     DeterministicHashEmbeddingProvider,
+    EmbedWorker,
     LexicalCrossRerankProvider,
     PgHybridRetriever,
 )
@@ -202,13 +203,47 @@ def run_benchmark(
         embedding_provider=provider,
         rerank_provider=LexicalCrossRerankProvider(),
     )
-    del batch_size
 
+    embed_sample_n = min(256, max(batch_size, 64))
+    embed_sample_ms = 0.0
     results: list[tuple[str, Any]] = []
     try:
         with psycopg.connect(
             cfg.database.pooled_dsn, connect_timeout=15, autocommit=False
         ) as pconn:
+            # Measure real EmbedWorker micro-batch backfill throughput using --batch-size
+            with pconn.transaction(), pconn.cursor() as cur:
+                for i in range(embed_sample_n):
+                    body = f"Pending micro-batch sample #{i}: {_TOPICS[i % len(_TOPICS)]}."
+                    cur.execute(
+                        """
+                        INSERT INTO search_chunks (
+                            world_id, entity_id, version, chunk_ordinal, entity_type,
+                            parent_entity_id, parent_title, owner_actor_id, commit_seq,
+                            available_at, acl_tokens, char_start, char_end,
+                            title_text, chunk_text
+                        ) VALUES (
+                            %s, %s, 1, 0, 'document',
+                            'space:bench', 'Bench Space', 'actor:maya', 2,
+                            %s, ARRAY[%s]::int4[], 0, %s, %s, %s
+                        )
+                        """,
+                        (
+                            world_id,
+                            f"doc:embed_sample_{i:04d}",
+                            T1300,
+                            INTERNAL_TOKEN_ID,
+                            len(body),
+                            f"Sample {i}",
+                            body,
+                        ),
+                    )
+            t_emb_w = time.perf_counter()
+            EmbedWorker(provider, batch_size=batch_size).backfill_world_embeddings(
+                pconn, world_id=world_id
+            )
+            embed_sample_ms = (time.perf_counter() - t_emb_w) * 1000.0
+
             q_live = RetrievalQuery(
                 world_id,
                 "actor:maya",
@@ -254,8 +289,13 @@ def run_benchmark(
             ) as cleanup_conn:
                 _purge_world(cleanup_conn, world_id, model_id)
 
+    embed_rate = (embed_sample_n / (embed_sample_ms / 1000.0)) if embed_sample_ms > 0 else 0.0
     print(f"=== PostgreSQLCompany Hybrid Retrieval Benchmark ({num_docs:,} docs) ===")
-    print(f"Seed + COPY + ANALYZE: {seed_ms:.1f} ms")
+    print(
+        f"Seed + COPY + ANALYZE: {seed_ms:.1f} ms | "
+        f"EmbedWorker ({embed_sample_n} chunks, batch={batch_size}): "
+        f"{embed_sample_ms:.1f} ms ({embed_rate:.0f} chunks/s)"
+    )
     print(
         f"{'Scenario':<34} {'Cache':<9} {'Hits':>4} {'Embed':>8} "
         f"{'SQL':>8} {'Rerank':>8} {'Render':>8} {'Total':>8}"

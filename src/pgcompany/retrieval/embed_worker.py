@@ -29,6 +29,7 @@ from pgcompany.contracts.retrieval import (
     format_halfvec_literal,
     validate_embedding_vector,
 )
+from pgcompany.retrieval._pg_sql import PENDING_EMBED_MIN_SEQ_SQL
 
 DEFAULT_EMBED_BATCH_SIZE: int = 64
 _LEASE_SECONDS: int = 30
@@ -61,6 +62,8 @@ class _ClaimedOutbox:
 class _PendingChunk:
     world_id: UUID
     chunk_id: int
+    entity_id: str
+    version: int
     title_text: str
     chunk_text: str
 
@@ -75,7 +78,14 @@ def _refresh_world_embed_watermarks(
     cur: psycopg.Cursor[Any],
     world_ids: Sequence[UUID],
 ) -> None:
-    """Honestly advance ``world_index_watermarks.embed_seq`` without overtaking NULL chunks."""
+    """Honestly advance ``world_index_watermarks.embed_seq`` without overtaking NULL chunks.
+
+    Reads ``observed_bm25`` BEFORE probing ``MIN(commit_seq) WHERE embedding IS NULL`` and
+    updates ``embed_seq`` using the fixed ``observed_bm25`` upper bound. Under PostgreSQL
+    ``READ COMMITTED``, even if a concurrent ``commit_command()`` commits ``N+1`` (bumping
+    ``bm25_seq`` and inserting NULL chunks) between statements, ``target_seq <= observed_bm25``
+    guarantees ``embed_seq`` NEVER falsely claims an unembedded future commit.
+    """
     for wid in sorted(set(world_ids), key=str):
         cur.execute(
             """
@@ -87,40 +97,32 @@ def _refresh_world_embed_watermarks(
             """,
             (wid, wid),
         )
-        # Uses idx_chunks_pending_embed (WHERE embedding IS NULL) -> O(log N) Index Only Scan
         cur.execute(
-            """
-            SELECT MIN(commit_seq)
-              FROM search_chunks
-             WHERE world_id = %s AND embedding IS NULL
-            """,
+            "SELECT bm25_seq FROM world_index_watermarks WHERE world_id = %s",
             (wid,),
         )
+        bm25_row = cur.fetchone()
+        observed_bm25 = int(bm25_row[0]) if bm25_row is not None else 0
+
+        # Uses idx_chunks_pending_embed (WHERE embedding IS NULL) -> O(log N) Index Only Scan
+        cur.execute(PENDING_EMBED_MIN_SEQ_SQL, (wid,))
         min_row = cur.fetchone()
         min_null_seq: int | None = (
             int(min_row[0]) if (min_row is not None and min_row[0] is not None) else None
         )
 
-        if min_null_seq is not None:
-            cur.execute(
-                """
-                UPDATE world_index_watermarks
-                   SET embed_seq = GREATEST(embed_seq, LEAST(bm25_seq, %s)),
-                       updated_at = now()
-                 WHERE world_id = %s
-                """,
-                (max(0, min_null_seq - 1), wid),
-            )
-        else:
-            cur.execute(
-                """
-                UPDATE world_index_watermarks
-                   SET embed_seq = GREATEST(embed_seq, bm25_seq),
-                       updated_at = now()
-                 WHERE world_id = %s
-                """,
-                (wid,),
-            )
+        target_seq = (
+            observed_bm25 if min_null_seq is None else min(observed_bm25, max(0, min_null_seq - 1))
+        )
+        cur.execute(
+            """
+            UPDATE world_index_watermarks
+               SET embed_seq = GREATEST(embed_seq, %s),
+                   updated_at = now()
+             WHERE world_id = %s
+            """,
+            (target_seq, wid),
+        )
 
 
 class EmbedWorker:
@@ -247,6 +249,8 @@ class EmbedWorker:
                             _PendingChunk(
                                 world_id=item.world_id,
                                 chunk_id=int(crow[0]),
+                                entity_id=entity_id,
+                                version=version,
                                 title_text=str(crow[1]),
                                 chunk_text=str(crow[2]),
                             )
@@ -335,6 +339,11 @@ class EmbedWorker:
                     )
                     total_chunks += len(chunks)
 
+                embedded_by_item: dict[tuple[UUID, str, int], int] = {}
+                for c in chunks:
+                    key = (c.world_id, c.entity_id, c.version)
+                    embedded_by_item[key] = embedded_by_item.get(key, 0) + 1
+
                 for item in claimed:
                     touched_worlds.add(item.world_id)
                     # Only mark outbox row done once ALL chunks of (entity_id, version) are filled
@@ -353,15 +362,32 @@ class EmbedWorker:
                     )
                     still_missing = cur.fetchone()
                     if still_missing is not None and bool(still_missing[0]):
-                        # Release lease immediately so the next micro-batch finishes the rest
-                        cur.execute(
-                            """
-                            UPDATE outbox
-                               SET available_after = now()
-                             WHERE created_at = %s AND outbox_id = %s
-                            """,
-                            (item.created_at, item.outbox_id),
+                        made_progress = (
+                            embedded_by_item.get((item.world_id, item.entity_id, item.version), 0)
+                            > 0
                         )
+                        # Release lease immediately for the next micro-batch; refund the lease
+                        # attempt increment whenever forward progress was made so long multi-batch
+                        # documents never falsely exhaust max_attempts.
+                        if made_progress:
+                            cur.execute(
+                                """
+                                UPDATE outbox
+                                   SET available_after = now(),
+                                       attempts = GREATEST(0, attempts - 1)
+                                 WHERE created_at = %s AND outbox_id = %s
+                                """,
+                                (item.created_at, item.outbox_id),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE outbox
+                                   SET available_after = now()
+                                 WHERE created_at = %s AND outbox_id = %s
+                                """,
+                                (item.created_at, item.outbox_id),
+                            )
                     else:
                         cur.execute(
                             """
@@ -420,6 +446,8 @@ class EmbedWorker:
                 _PendingChunk(
                     world_id=world_id,
                     chunk_id=int(r[0]),
+                    entity_id="",
+                    version=0,
                     title_text=str(r[1]),
                     chunk_text=str(r[2]),
                 )
