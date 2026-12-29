@@ -86,23 +86,27 @@ class DefaultSessionVerifier:
         exp_ob_states: dict[str, str] = dict(spec.get("expected_obligation_states", {}))
         target_entity_ids = sorted(set(exp_versions) | set(exp_body_contains))
 
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL TRANSACTION READ ONLY")
-            db_written_entities = tool_queries.fetch_committed_entities_for_commands(
-                cur,
-                world_id=contract.anchor.world_id,
-                command_ids=list(state.committed_command_ids),
-            )
-            live_entities = tool_queries.fetch_live_entities_for_verification(
-                cur,
-                world_id=contract.anchor.world_id,
-                entity_ids=target_entity_ids,
-            )
-            obligations = tool_queries.fetch_obligations_for_verification(
-                cur,
-                world_id=contract.anchor.world_id,
-                obligation_ids=sorted(exp_ob_states),
-            )
+        db_written_entities: tuple[str, ...] = ()
+        live_entities: dict[str, tuple[int, str, str, dict[str, Any]]] = {}
+        obligations: dict[str, tuple[str, int | None]] = {}
+        if state.committed_command_ids or target_entity_ids or exp_ob_states:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                db_written_entities = tool_queries.fetch_committed_entities_for_commands(
+                    cur,
+                    world_id=contract.anchor.world_id,
+                    command_ids=list(state.committed_command_ids),
+                )
+                live_entities = tool_queries.fetch_live_entities_for_verification(
+                    cur,
+                    world_id=contract.anchor.world_id,
+                    entity_ids=target_entity_ids,
+                )
+                obligations = tool_queries.fetch_obligations_for_verification(
+                    cur,
+                    world_id=contract.anchor.world_id,
+                    obligation_ids=sorted(exp_ob_states),
+                )
 
         checks: list[CheckDetail] = []
         collateral_damage: list[str] = []

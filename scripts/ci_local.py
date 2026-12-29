@@ -93,6 +93,16 @@ def run_pg(*, skip_compose: bool, tear_down: bool) -> int:
                 "tests/integration",
             ]
         )
+        if rc == 0:
+            rc = _run(
+                [
+                    *_tool_cmd("pytest"),
+                    "-v",
+                    "-m",
+                    "acceptance",
+                    "tests/acceptance",
+                ]
+            )
     finally:
         if started_compose and tear_down:
             docker_exe = shutil.which("docker")

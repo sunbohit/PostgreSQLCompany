@@ -105,12 +105,6 @@ def commit_command(
                         commit_seq=commit_seq,
                         effective_at=ew.available_at,
                     )
-        kernel_repo.apply_edge_writes(
-            cur,
-            world_id=command.world_id,
-            commit_seq=commit_seq,
-            edges=command.edge_writes,
-        )
         if command.cancel_reservation_ids:
             cancel_reservations(
                 cur,
@@ -123,12 +117,6 @@ def commit_command(
                 world_id=command.world_id,
                 reservations=command.reservations,
             )
-        kernel_repo.apply_obligation_writes(
-            cur,
-            world_id=command.world_id,
-            commit_seq=commit_seq,
-            obligations=command.obligation_writes,
-        )
         for gmw in command.group_membership_writes:
             record_group_membership(
                 cur,
@@ -142,39 +130,10 @@ def commit_command(
                 role_in_group=gmw.role_in_group,
                 memory_revocation_mode=memory_revocation_mode,
             )
-        if command.scheduled_events:
-            kernel_repo.insert_scheduled_events(
-                cur,
-                world_id=command.world_id,
-                commit_seq=commit_seq,
-                scheduled_events=command.scheduled_events,
-            )
-        if command.complete_scheduled_dedup_tokens:
-            kernel_repo.complete_scheduled_events(
-                cur,
-                world_id=command.world_id,
-                dedup_tokens=command.complete_scheduled_dedup_tokens,
-            )
-        event_ordinals = kernel_repo.insert_events(
-            cur,
-            command=command,
-            commit_seq=commit_seq,
-            events=command.events,
-        )
-        kernel_repo.insert_action_ledger_row(
-            cur,
-            command=command,
-            commit_seq=commit_seq,
-            payload_sha256=payload_digest,
-        )
-        all_outbox = [*auto_outbox, *command.outbox_writes]
-        kernel_repo.insert_outbox_rows(
-            cur,
-            world_id=command.world_id,
-            commit_seq=commit_seq,
-            messages=all_outbox,
-        )
 
+        # Pipeline pure-append tail writes into a single protocol round-trip
+        all_outbox = [*auto_outbox, *command.outbox_writes]
+        event_ordinals = tuple(range(len(command.events)))
         result_payload: dict[str, Any] = {
             "commit_seq": commit_seq,
             "event_ordinals": list(event_ordinals),
@@ -194,7 +153,51 @@ def commit_command(
             result=result_payload,
             replayed=False,
         )
-        kernel_repo.insert_command_receipt(cur, receipt=receipt)
+        with conn.pipeline():
+            kernel_repo.apply_edge_writes(
+                cur,
+                world_id=command.world_id,
+                commit_seq=commit_seq,
+                edges=command.edge_writes,
+            )
+            kernel_repo.apply_obligation_writes(
+                cur,
+                world_id=command.world_id,
+                commit_seq=commit_seq,
+                obligations=command.obligation_writes,
+            )
+            if command.scheduled_events:
+                kernel_repo.insert_scheduled_events(
+                    cur,
+                    world_id=command.world_id,
+                    commit_seq=commit_seq,
+                    scheduled_events=command.scheduled_events,
+                )
+            if command.complete_scheduled_dedup_tokens:
+                kernel_repo.complete_scheduled_events(
+                    cur,
+                    world_id=command.world_id,
+                    dedup_tokens=command.complete_scheduled_dedup_tokens,
+                )
+            kernel_repo.insert_events(
+                cur,
+                command=command,
+                commit_seq=commit_seq,
+                events=command.events,
+            )
+            kernel_repo.insert_action_ledger_row(
+                cur,
+                command=command,
+                commit_seq=commit_seq,
+                payload_sha256=payload_digest,
+            )
+            kernel_repo.insert_outbox_rows(
+                cur,
+                world_id=command.world_id,
+                commit_seq=commit_seq,
+                messages=all_outbox,
+            )
+            kernel_repo.insert_command_receipt(cur, receipt=receipt)
 
         if _before_commit_hook is not None:
             _before_commit_hook()

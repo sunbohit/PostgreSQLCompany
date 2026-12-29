@@ -339,6 +339,26 @@ def _build_actor_identity(world_id: UUID, row: tuple[Any, ...]) -> ActorIdentity
     )
 
 
+def load_session_bootstrap_cur(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    principal_id: str,
+) -> tuple[str, ActorIdentity]:
+    """Load ``(domain_pack, ActorIdentity)`` using an existing read-only cursor."""
+    world_meta = tool_queries.fetch_world_tool_meta(cur, world_id=world_id)
+    if world_meta is None:
+        raise WorldNotWritableError(f"World {world_id} does not exist")
+    domain_pack_id = world_meta[0]
+    actor_row = tool_queries.fetch_actor_identity_row(cur, world_id=world_id, actor_id=principal_id)
+    if actor_row is None:
+        raise ValueError(f"Actor {principal_id!r} does not exist in world {world_id}")
+    actor = _build_actor_identity(world_id, actor_row)
+    if not actor.is_active:
+        raise ValueError(f"Actor {principal_id!r} is inactive in world {world_id}")
+    return domain_pack_id, actor
+
+
 def load_session_bootstrap(
     conn: psycopg.Connection[Any],
     *,
@@ -351,19 +371,7 @@ def load_session_bootstrap(
     """
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
-        world_meta = tool_queries.fetch_world_tool_meta(cur, world_id=world_id)
-        if world_meta is None:
-            raise WorldNotWritableError(f"World {world_id} does not exist")
-        domain_pack_id = world_meta[0]
-        actor_row = tool_queries.fetch_actor_identity_row(
-            cur, world_id=world_id, actor_id=principal_id
-        )
-        if actor_row is None:
-            raise ValueError(f"Actor {principal_id!r} does not exist in world {world_id}")
-        actor = _build_actor_identity(world_id, actor_row)
-        if not actor.is_active:
-            raise ValueError(f"Actor {principal_id!r} is inactive in world {world_id}")
-        return domain_pack_id, actor
+        return load_session_bootstrap_cur(cur, world_id=world_id, principal_id=principal_id)
 
 
 def execute_tool(

@@ -62,7 +62,7 @@ from pgcompany.domains import build_default_registry
 from pgcompany.evaluation.contract import DefaultSessionVerifier, SessionVerifier
 from pgcompany.kernel.acl import record_shown_visibility_receipt
 from pgcompany.kernel.domain_pack import DomainPackRegistry
-from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap
+from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
 from pgcompany.simulation.observe import observe
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
@@ -266,16 +266,16 @@ class LocalEnvSession:
                 f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
             )
 
-        # Short-lived connection: opened and closed strictly within reset() (zero idle txn!)
+        # Short-lived connection: single READ ONLY transaction for bootstrap + observe()
         with self._conn_factory() as conn:
-            domain_pack_id, actor = load_session_bootstrap(
-                conn, world_id=anchor.world_id, principal_id=anchor.principal_id
-            )
-            visible_tools = self._registry.list_visible_tools(
-                domain_pack_id, actor, shell_profile=self._shell_profile
-            )
-            with conn.transaction():
-                conn.execute("SET LOCAL TRANSACTION READ ONLY")
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                domain_pack_id, actor = load_session_bootstrap_cur(
+                    cur, world_id=anchor.world_id, principal_id=anchor.principal_id
+                )
+                visible_tools = self._registry.list_visible_tools(
+                    domain_pack_id, actor, shell_profile=self._shell_profile
+                )
                 obs = observe(
                     conn,
                     world_id=anchor.world_id,
@@ -441,17 +441,22 @@ class LocalEnvSession:
                         commit_seq=receipt.result["commit_seq"],
                     )
 
-                with conn.transaction():
-                    conn.execute("SET LOCAL TRANSACTION READ ONLY")
-                    obs = observe(
-                        conn,
-                        world_id=anchor.world_id,
-                        principal_id=anchor.principal_id,
-                        snapshot_seq=self._current_seq,
-                        as_of=anchor.as_of,
-                        policy_version=anchor.policy_version,
-                        branch=self._branch,
-                    )
+                obs: ObservationEnvelope | None
+                if receipt.commit_seq is not None and receipt.status in ("committed", "scheduled"):
+                    with conn.transaction():
+                        conn.execute("SET LOCAL TRANSACTION READ ONLY")
+                        obs = observe(
+                            conn,
+                            world_id=anchor.world_id,
+                            principal_id=anchor.principal_id,
+                            snapshot_seq=self._current_seq,
+                            as_of=anchor.as_of,
+                            policy_version=anchor.policy_version,
+                            branch=self._branch,
+                        )
+                else:
+                    # Pure read or rejected write in frozen_world: slice state is unchanged.
+                    obs = self._last_observation
         except _INFRA_EXCEPTIONS as exc:
             infra = InfraErrorInfo(
                 error_type=type(exc).__name__,

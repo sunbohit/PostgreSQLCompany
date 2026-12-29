@@ -57,7 +57,9 @@ strict = true
 mypy_path = "src"
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "pg_integration: requires live PostgreSQL 17 + PgBouncer (docker compose up -d --wait)",
+    "acceptance: permanent M1+ black-box golden counterfactual and crash-injection regression gate",
 ]
