@@ -94,8 +94,13 @@ def compile_publish_document(ctx: ToolCompileContext, args: dict[str, Any]) -> C
                 return acl_err
         else:
             acl_tokens = head.acl_tokens
-            parent_id = non_empty_str(args.get("space_id")) or head.parent_entity_id
-            parent_title = ""
+            explicit_space = non_empty_str(args.get("space_id"))
+            parent_id = explicit_space or head.parent_entity_id
+            if explicit_space is not None and explicit_space != head.parent_entity_id:
+                grp = ctx.get_group_info(explicit_space)
+                parent_title = grp.display_name if grp is not None else ""
+            else:
+                parent_title = head.parent_title
 
     extra_meta = args.get("metadata")
     if extra_meta is not None:
@@ -246,11 +251,14 @@ def compile_update_document_acl(
     expected_ver = raw_exp if raw_exp is not None else head.version
 
     space_id = non_empty_str(args.get("space_id")) or head.parent_entity_id
-    new_tokens, parent_id, parent_title, acl_err = resolve_acl_for_visibility(
+    new_tokens, parent_id, resolved_parent_title, acl_err = resolve_acl_for_visibility(
         ctx, visibility=visibility, space_id=space_id, shared_with=shared_with
     )
     if acl_err is not None:
         return acl_err
+    parent_title = resolved_parent_title or (
+        head.parent_title if parent_id == head.parent_entity_id else ""
+    )
 
     # Pure ACL tool: never runs EMPTY_EDIT_REFUSED on unchanged body content.
     if tuple(sorted(set(new_tokens))) == tuple(sorted(set(head.acl_tokens))):

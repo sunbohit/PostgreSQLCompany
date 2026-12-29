@@ -70,6 +70,8 @@ def compile_schedule_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         meeting_id = f"mtg:{canonical_sha256({'cmd': ctx.command_id})[:16]}"
 
     if ctx.entity_exists_any_version(meeting_id):
+        if ctx.read_authorized_entity(meeting_id) is None:
+            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
         return CompiledToolAction.reject(
             ERR_IMMUTABLE_ENTITY, f"Meeting {meeting_id!r} already exists"
         )
@@ -231,6 +233,8 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
 
     minutes_id = non_empty_str(args.get("minutes_entity_id")) or f"minutes:{meeting_id}"
     if ctx.entity_exists_any_version(minutes_id):
+        if ctx.read_authorized_entity(minutes_id) is None:
+            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
         return CompiledToolAction.reject(
             ERR_IMMUTABLE_ENTITY, f"Meeting minutes {minutes_id!r} already exist"
         )
@@ -329,7 +333,10 @@ def compile_approve_request(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
         return CompiledToolAction.reject(
             ERR_IMMUTABLE_ENTITY, f"Approval request {req_id!r} is already decided"
         )
-    if head.actor_id == ctx.actor.actor_id:
+    requester_id = head.metadata.get("requester_id")
+    if head.actor_id == ctx.actor.actor_id or (
+        requester_id is not None and str(requester_id) == ctx.actor.actor_id
+    ):
         return CompiledToolAction.reject(
             ERR_UNAUTHORIZED_ACTION, "Self-approval of own request is forbidden"
         )

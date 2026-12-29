@@ -40,6 +40,7 @@ def commit_command(
     branch: BranchScope | None = None,
     allowed_lifecycle_states: Sequence[str] = DEFAULT_WRITABLE_STATES,
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
+    extra_result: dict[str, Any] | None = None,
     _before_commit_hook: Callable[[], None] | None = None,
 ) -> CommandReceipt:
     """Atomically validate and commit a ``KernelCommand`` in a single PostgreSQL transaction."""
@@ -179,6 +180,7 @@ def commit_command(
             "event_ordinals": list(event_ordinals),
             "written_versions": written_versions,
             "outbox_count": len(all_outbox),
+            **(extra_result or {}),
         }
         receipt = CommandReceipt(
             world_id=command.world_id,

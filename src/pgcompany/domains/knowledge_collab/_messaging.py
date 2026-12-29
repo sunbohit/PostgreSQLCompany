@@ -33,6 +33,12 @@ from pgcompany.domains.knowledge_collab._helpers import (
 
 
 def compile_read_record(ctx: ToolCompileContext, args: dict[str, Any]) -> CompiledToolAction:
+    """Pure read-only point read through ``observe()``.
+
+    Note: ``compile_read_record`` runs inside ``SET LOCAL TRANSACTION READ ONLY`` and never
+    writes ``visibility_receipts('shown')``; objective ``shown`` receipts are emitted by the
+    session orchestration layer (``EnvSession`` in TC-09 / context assembly in TC-12).
+    """
     entity_id = non_empty_str(args.get("entity_id"))
     if entity_id is None:
         return CompiledToolAction.reject(
@@ -113,6 +119,8 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
         msg_id = f"msg:{canonical_sha256({'cmd': ctx.command_id})[:16]}"
 
     if ctx.entity_exists_any_version(msg_id):
+        if ctx.read_authorized_entity(msg_id) is None:
+            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
         return CompiledToolAction.reject(
             ERR_IMMUTABLE_ENTITY, f"Message {msg_id!r} is immutable and already exists"
         )

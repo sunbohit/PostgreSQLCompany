@@ -58,6 +58,10 @@ class ReservationConflictError(KernelError):
     """Raised when a half-open ``[start_at, end_at)`` resource reservation overlaps."""
 
 
+class PathConflictError(KernelError):
+    """Raised when concurrent commits collide on the scoped live case-insensitive path index."""
+
+
 class UnsupportedBranchError(KernelError):
     """Raised when a non-None ``branch_id`` is supplied before Overlay support (TC-P1) is wired."""
 

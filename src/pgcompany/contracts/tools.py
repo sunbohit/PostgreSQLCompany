@@ -145,12 +145,13 @@ class RecipientResolution:
 
 @dataclass(frozen=True)
 class AuthorizedEntityHead:
-    """Current live head of an entity ALREADY verified readable by the calling actor."""
+    """Authorized entity version at ``(observed_seq, as_of)`` (never peeks ahead at live head)."""
 
     entity_id: str
     version: int
     entity_type: str
     parent_entity_id: str | None
+    parent_title: str
     title: str
     body_text: str
     metadata: dict[str, Any]

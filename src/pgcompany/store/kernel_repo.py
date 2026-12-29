@@ -26,6 +26,7 @@ from pgcompany.contracts.kernel import (
     KernelCommand,
     ObligationWrite,
     OutboxWrite,
+    PathConflictError,
     ReservationConflictError,
     ReservationSpec,
     ScheduledEventWrite,
@@ -233,45 +234,53 @@ def apply_entity_writes(
                 (commit_seq, ew.available_at, command.world_id, ew.entity_id, prev_ver),
             )
 
-        cur.execute(
-            """
-            INSERT INTO entity_versions (
-                world_id, entity_id, version, entity_type, parent_entity_id,
-                commit_seq, occurred_at, available_at, effective_time,
-                acl_tokens, origin_kind, actor_id, actor_kind,
-                title, body_text, metadata_json, binary_sha256,
-                content_sha256, command_id, is_deleted
-            ) VALUES (
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s, %s
+        try:
+            cur.execute(
+                """
+                INSERT INTO entity_versions (
+                    world_id, entity_id, version, entity_type, parent_entity_id,
+                    commit_seq, occurred_at, available_at, effective_time,
+                    acl_tokens, origin_kind, actor_id, actor_kind,
+                    title, body_text, metadata_json, binary_sha256,
+                    content_sha256, command_id, is_deleted
+                ) VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s
+                )
+                """,
+                (
+                    command.world_id,
+                    ew.entity_id,
+                    new_ver,
+                    ew.entity_type,
+                    ew.parent_entity_id,
+                    commit_seq,
+                    command.occurred_at,
+                    ew.available_at,
+                    ew.effective_time,
+                    list(ew.acl_tokens),
+                    command.origin_kind,
+                    command.actor_id,
+                    command.actor_kind,
+                    ew.title,
+                    ew.body_text,
+                    Jsonb(ew.metadata),
+                    ew.binary_sha256,
+                    ew.content_sha256(),
+                    command.command_id,
+                    ew.is_deleted,
+                ),
             )
-            """,
-            (
-                command.world_id,
-                ew.entity_id,
-                new_ver,
-                ew.entity_type,
-                ew.parent_entity_id,
-                commit_seq,
-                command.occurred_at,
-                ew.available_at,
-                ew.effective_time,
-                list(ew.acl_tokens),
-                command.origin_kind,
-                command.actor_id,
-                command.actor_kind,
-                ew.title,
-                ew.body_text,
-                Jsonb(ew.metadata),
-                ew.binary_sha256,
-                ew.content_sha256(),
-                command.command_id,
-                ew.is_deleted,
-            ),
-        )
+        except pg_errors.UniqueViolation as exc:
+            constraint = getattr(exc.diag, "constraint_name", "") or ""
+            if "lower" in constraint or "path" in constraint:
+                raise PathConflictError(
+                    f"Concurrent case-insensitive path conflict on entity {ew.entity_id!r}"
+                ) from exc
+            raise
 
         if not ew.is_deleted:
             chunks = _split_chunks(ew.body_text, ew.chunk_size_chars)
@@ -607,7 +616,12 @@ def insert_scheduled_events(
     commit_seq: int,
     scheduled_events: Sequence[ScheduledEventWrite],
 ) -> None:
-    """Enqueue future discrete-event completions atomically with the scheduling commit."""
+    """Enqueue future discrete-event completions atomically with the scheduling commit.
+
+    Note for TC-14 scheduler: commit-linked completions reserve ``commit_seq * 1_000 + ordinal``;
+    non-commit arrivals/activations in TC-14 will coordinate via a unified per-world sequence
+    source to guarantee zero ``reserved_seq`` collisions.
+    """
     for ordinal, sev in enumerate(scheduled_events):
         reserved_seq = commit_seq * 1_000 + ordinal
         cur.execute(

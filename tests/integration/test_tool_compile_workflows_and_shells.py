@@ -726,7 +726,7 @@ def test_layered_tool_shell_profile_equivalence_and_path_index_explain(
 
             cur.execute(
                 "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) " + tool_queries.PATH_CASE_CONFLICT_SQL,
-                (bench_wid, "/meridian/file_42.md", "doc:new", "doc:new", None, None),
+                (bench_wid, None, "/meridian/file_42.md", "doc:new", "doc:new"),
             )
             plan = "\n".join(r[0] for r in cur.fetchall())
             assert any(child in plan for child in path_idx_children), (

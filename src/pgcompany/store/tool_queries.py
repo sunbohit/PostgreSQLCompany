@@ -19,9 +19,9 @@ SELECT 1
    AND superseded_seq IS NULL
    AND is_deleted = FALSE
    AND (metadata_json ? 'path')
+   AND COALESCE(parent_entity_id, '') = COALESCE(%s::text, '')
    AND lower(metadata_json->>'path') = lower(%s)
    AND (%s::text IS NULL OR entity_id <> %s)
-   AND (%s::text IS NULL OR parent_entity_id = %s)
  LIMIT 1
 """
 
@@ -147,13 +147,14 @@ def resolve_recipient_rows(
     return matches
 
 
-def fetch_live_entity_head_row(
+def fetch_entity_version_row(
     cur: psycopg.Cursor[Any],
     *,
     world_id: UUID,
     entity_id: str,
+    version: int,
 ) -> tuple[Any, ...] | None:
-    """Fetch live head row (caller MUST verify authorization via ``read_entity_as`` first)."""
+    """Fetch the exact authorized ``(entity_id, version)`` slice row (never peeks at live head)."""
     cur.execute(
         """
         SELECT entity_id, version, entity_type, parent_entity_id, title, body_text,
@@ -161,10 +162,10 @@ def fetch_live_entity_head_row(
           FROM entity_versions
          WHERE world_id = %s
            AND entity_id = %s
-           AND superseded_seq IS NULL
+           AND version = %s
            AND is_deleted = FALSE
         """,
-        (world_id, entity_id),
+        (world_id, entity_id, version),
     )
     return cur.fetchone()
 
@@ -194,11 +195,10 @@ def has_case_insensitive_path_conflict(
         PATH_CASE_CONFLICT_SQL,
         (
             world_id,
+            parent_entity_id,
             normalized_path,
             exclude_entity_id,
             exclude_entity_id,
-            parent_entity_id,
-            parent_entity_id,
         ),
     )
     return cur.fetchone() is not None
@@ -297,5 +297,24 @@ def fetch_obligation_row(
            AND obligation_id = %s
         """,
         (world_id, obligation_id),
+    )
+    return cur.fetchone()
+
+
+def fetch_command_receipt_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    world_id: UUID,
+    command_id: str,
+) -> tuple[Any, ...] | None:
+    """Fetch existing idempotency receipt for ``(world_id, command_id)`` (read-only)."""
+    cur.execute(
+        """
+        SELECT status, commit_seq, error_code, result_json
+          FROM command_receipts
+         WHERE world_id = %s
+           AND command_id = %s
+        """,
+        (world_id, command_id),
     )
     return cur.fetchone()

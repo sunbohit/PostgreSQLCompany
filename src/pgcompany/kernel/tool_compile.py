@@ -33,10 +33,13 @@ from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.kernel import (
     ActorKind,
+    CommandConflictError,
     KernelCommand,
     ObligationKind,
     ObligationState,
     OriginKind,
+    PathConflictError,
+    ReceiptStatus,
     ReservationConflictError,
     StaleEpochError,
     UnsupportedBranchError,
@@ -51,6 +54,7 @@ from pgcompany.contracts.observation import (
 )
 from pgcompany.contracts.tools import (
     ERR_FORBIDDEN_CRUD_TOOL,
+    ERR_PATH_CASE_CONFLICT,
     ERR_RESERVATION_CONFLICT,
     ERR_UNAUTHORIZED_TOOL,
     ERR_UNKNOWN_TOOL,
@@ -154,11 +158,16 @@ class KernelCompileContext:
             return None
 
     def fetch_authorized_entity_head(self, entity_id: str) -> AuthorizedEntityHead | None:
-        # Enforce full observe() ACL + bitemporal authorization gate BEFORE reading head fields.
-        if self.read_authorized_entity(entity_id) is None:
+        # Strict bitemporal slice binding: read ONLY the exact version authorized at
+        # (observed_seq, as_of) — never peek ahead at a newer live head.
+        rec = self.read_authorized_entity(entity_id)
+        if rec is None:
             return None
-        row = tool_queries.fetch_live_entity_head_row(
-            self._cur, world_id=self.world_id, entity_id=entity_id
+        row = tool_queries.fetch_entity_version_row(
+            self._cur,
+            world_id=self.world_id,
+            entity_id=entity_id,
+            version=rec.version,
         )
         if row is None:
             return None
@@ -167,6 +176,7 @@ class KernelCompileContext:
             version=int(row[1]),
             entity_type=str(row[2]),
             parent_entity_id=str(row[3]) if row[3] is not None else None,
+            parent_title=rec.parent_title,
             title=str(row[4]),
             body_text=str(row[5]),
             metadata=dict(row[6]) if isinstance(row[6], dict) else {},
@@ -350,7 +360,9 @@ def execute_tool(
     exposed_tool_name = request.tool_name
     actor_kind_for_audit: ActorKind = "external"
     actor: ActorIdentity | None = None
-    compiled: CompiledToolAction
+    request_digest: str | None = None
+    replayed_receipt: ToolExecutionReceipt | None = None
+    compiled: CompiledToolAction = CompiledToolAction.reject(ERR_UNKNOWN_TOOL, "Uncompiled")
 
     # Phase 1: Pure read-only pre-check & deterministic compilation (< 1 ms target)
     with conn.transaction(), conn.cursor() as cur:
@@ -408,14 +420,63 @@ def execute_tool(
                     clean_args, _ignored_spoofed = profile.translate_arguments(
                         active_shell, request.arguments
                     )
-                    ctx = KernelCompileContext(
-                        conn=conn,
-                        cur=cur,
-                        request=request,
-                        actor=actor,
-                        branch=branch,
-                    )
-                    compiled = pack.compile_tool(ctx, canonical_spec.canonical_name, clean_args)
+                    if canonical_spec.kind in ("write", "long_action"):
+                        request_digest = canonical_sha256(
+                            {
+                                "world_id": request.world_id,
+                                "actor_id": actor.actor_id,
+                                "origin_kind": request.origin_kind,
+                                "observed_seq": request.observed_seq,
+                                "as_of": request.as_of,
+                                "canonical_tool_name": canonical_tool_name,
+                                "clean_args": clean_args,
+                            }
+                        )
+                        existing_row = tool_queries.fetch_command_receipt_row(
+                            cur, world_id=request.world_id, command_id=request.command_id
+                        )
+                        if existing_row is not None:
+                            stored_status = cast(ReceiptStatus, str(existing_row[0]))
+                            stored_seq = (
+                                int(existing_row[1]) if existing_row[1] is not None else None
+                            )
+                            stored_err = (
+                                str(existing_row[2]) if existing_row[2] is not None else None
+                            )
+                            stored_res = (
+                                dict(existing_row[3]) if isinstance(existing_row[3], dict) else {}
+                            )
+                            stored_req_digest = stored_res.pop("_tool_request_sha256", None)
+                            if stored_req_digest != request_digest:
+                                raise CommandConflictError(
+                                    f"command_id={request.command_id!r} already committed with "
+                                    "a different canonical tool payload"
+                                )
+                            replayed_receipt = ToolExecutionReceipt(
+                                world_id=request.world_id,
+                                command_id=request.command_id,
+                                canonical_tool_name=canonical_tool_name,
+                                exposed_tool_name=exposed_tool_name,
+                                status=stored_status,
+                                commit_seq=stored_seq,
+                                error_code=stored_err,
+                                message="OK",
+                                result=stored_res,
+                                replayed=True,
+                            )
+
+                    if replayed_receipt is None:
+                        ctx = KernelCompileContext(
+                            conn=conn,
+                            cur=cur,
+                            request=request,
+                            actor=actor,
+                            branch=branch,
+                        )
+                        compiled = pack.compile_tool(ctx, canonical_spec.canonical_name, clean_args)
+
+    if replayed_receipt is not None:
+        return replayed_receipt
 
     # Phase 2 & 3: Dispatch read / rejected / ACID commit (read-only txn is now closed)
     if compiled.kind == "read_result":
@@ -461,12 +522,17 @@ def execute_tool(
         raise RuntimeError("CompiledToolAction(kind='command') missing command or actor")
     _assert_trusted_command_invariants(compiled.command, request, actor)
 
+    persisted_extra = dict(compiled.extra_result)
+    if request_digest is not None:
+        persisted_extra["_tool_request_sha256"] = request_digest
+
     try:
         cmd_receipt = commit_command(
             conn,
             compiled.command,
             branch=branch,
             memory_revocation_mode=memory_revocation_mode,
+            extra_result=persisted_extra,
         )
     except VersionConflictError:
         if record_audit_on_reject:
@@ -510,8 +576,30 @@ def execute_tool(
             result={},
             replayed=False,
         )
+    except PathConflictError:
+        if record_audit_on_reject:
+            _record_rejected_audit(
+                conn,
+                request=request,
+                actor_kind=actor.actor_kind,
+                canonical_tool_name=canonical_tool_name,
+                is_measurable_act=compiled.is_measurable_act,
+            )
+        return ToolExecutionReceipt(
+            world_id=request.world_id,
+            command_id=request.command_id,
+            canonical_tool_name=canonical_tool_name,
+            exposed_tool_name=exposed_tool_name,
+            status="rejected",
+            commit_seq=None,
+            error_code=ERR_PATH_CASE_CONFLICT,
+            message="Concurrent case-insensitive path conflict",
+            result={},
+            replayed=False,
+        )
 
     merged_result = {**cmd_receipt.result, **compiled.extra_result}
+    merged_result.pop("_tool_request_sha256", None)
     return ToolExecutionReceipt(
         world_id=cmd_receipt.world_id,
         command_id=cmd_receipt.command_id,
