@@ -1,0 +1,28 @@
+name: ci-pg
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-pg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pg17-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install full platform + dev stack
+        run: uv sync --python 3.12 --extra platform --extra dev
+      - name: Start PostgreSQL 17 + PgBouncer and run integration gate
+        run: uv run python scripts/ci_local.py pg --down
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color

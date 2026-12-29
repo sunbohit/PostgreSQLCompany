@@ -1,0 +1,85 @@
+name: ci-fast
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dev dependencies
+        run: uv sync --python 3.12 --extra dev
+      - name: Run unified fast CI gate
+        run: uv run python scripts/ci_local.py fast
+
+  extras-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        extra: ["core", "env"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Create isolated venv for pgcompany[${{ matrix.extra }}]
+        run: |
+          uv venv --python 3.12 .venv-isolated
+          uv pip install --python .venv-isolated/bin/python ".[${{ matrix.extra }}]"
+      - name: Verify clean imports and zero heavy platform dependencies
+        run: |
+          .venv-isolated/bin/python - <<'PY'
+          import importlib
+          import importlib.util
+
+          # Heavy platform packages must NOT leak into [core] or [env]
+          for forbidden in ("fastapi", "uvicorn", "starlette"):
+              assert importlib.util.find_spec(forbidden) is None, f"Unexpected dependency: {forbidden}"
+
+          modules = [
+              "pgcompany",
+              "pgcompany.contracts",
+              "pgcompany.contracts.config",
+              "pgcompany.store",
+              "pgcompany.kernel",
+              "pgcompany.domains",
+              "pgcompany.retrieval",
+          ]
+          if "${{ matrix.extra }}" == "env":
+              modules.append("pgcompany.env_adapters")
+
+          for mod in modules:
+              importlib.import_module(mod)
+          print(f"Verified isolated import for pgcompany[${{ matrix.extra }}]: {len(modules)} modules OK")
+          PY
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install pinned gitleaks CLI
+        run: |
+          GITLEAKS_VER="8.24.2"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      - name: Run gitleaks secret detection
+        run: gitleaks detect --source . --redact --verbose

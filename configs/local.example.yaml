@@ -1,0 +1,28 @@
+# Git-tracked example configuration for local development (Schema v2)
+config_version: 2
+
+database:
+  direct_dsn: "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+  pooled_dsn: "postgresql://pgcompany_app:pgcompany_app_dev@127.0.0.1:6432/pgcompany"
+  idle_in_transaction_timeout_ms: 5000
+  statement_timeout_ms: 15000
+  pool_min_size: 2
+  pool_max_size: 20
+
+storage:
+  cas_root: ".local-data/cas"
+  max_inline_binary_bytes: 65536
+  log_spool_dir: ".local-data/log_spool"
+  log_spool_max_bytes: 268435456
+
+world_defaults:
+  domain_pack: "knowledge_collab"
+  policy_version: "v1"
+  memory_revocation_mode: "strict_revoke"
+  barrier_timeout_policy: "halt"
+  max_actors_per_world: 500
+
+budget:
+  mode: "stub_zero_cost"
+  max_usd_per_world: 0.0
+  max_tokens_per_world: 0

@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pgcompany"
+version = "0.1.0"
+description = "General-purpose organization simulation platform backed by PostgreSQL 17"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+dependencies = [
+    "pydantic>=2.9,<3",
+    "pyyaml>=6.0.2,<7",
+    "psycopg[binary]>=3.2,<4",
+]
+
+[project.optional-dependencies]
+core = []
+env = []
+platform = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+]
+dev = [
+    "pytest>=8.3,<9",
+    "pytest-socket>=0.7,<1",
+    "ruff>=0.8,<1",
+    "mypy>=1.13,<2",
+    "types-PyYAML>=6.0.12,<7",
+]
+
+[project.scripts]
+pgcompany-config-migrate = "pgcompany.contracts.config:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pgcompany"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S603"]
+"scripts/**" = ["S603"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "pg_integration: requires live PostgreSQL 17 + PgBouncer (docker compose up -d --wait)",
+]

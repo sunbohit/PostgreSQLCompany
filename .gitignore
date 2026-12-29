@@ -1,0 +1,16 @@
+# Local plans, project docs, and task card reports (not committed)
+plans/
+docs/
+reports/
+
+# Python virtual environments & tool caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+dist/
+build/
+*.egg-info/

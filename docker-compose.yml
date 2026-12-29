@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: paradedb/paradedb:0.28.4-pg17@sha256:eb163aa2c6e738f9b0b4a2f96dff2d21133bfe857684222bc4e54a3df7f05255
+    container_name: pgcompany-postgres
+    environment:
+      POSTGRES_DB: ${PGCOMPANY_DB:-pgcompany}
+      POSTGRES_USER: ${PGCOMPANY_ADMIN_USER:-pgcompany_admin}
+      POSTGRES_PASSWORD: ${PGCOMPANY_ADMIN_PASSWORD:-pgcompany_admin_dev}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    ports:
+      - "${PGCOMPANY_PG_PORT:-5432}:5432"
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - pgcompany_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGCOMPANY_ADMIN_USER:-pgcompany_admin} -d ${PGCOMPANY_DB:-pgcompany}"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p3@sha256:377dec3c0e4a66a1077ec043e16a26ed5702a6d954011a7983a1457c2e070b1d
+    container_name: pgcompany-pgbouncer
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${PGCOMPANY_DB:-pgcompany}
+      DB_USER: ${PGCOMPANY_APP_USER:-pgcompany_app}
+      DB_PASSWORD: ${PGCOMPANY_APP_PASSWORD:-pgcompany_app_dev}
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      LISTEN_ADDR: "0.0.0.0"
+      LISTEN_PORT: "5432"
+      MAX_CLIENT_CONN: "500"
+      DEFAULT_POOL_SIZE: "25"
+      MAX_PREPARED_STATEMENTS: "200"
+      IGNORE_STARTUP_PARAMETERS: "extra_float_digits,search_path"
+    ports:
+      - "${PGCOMPANY_PGBOUNCER_PORT:-6432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U ${PGCOMPANY_APP_USER:-pgcompany_app} -d ${PGCOMPANY_DB:-pgcompany}"]
+      interval: 1s
+      timeout: 3s
+      retries: 15
+      start_period: 1s
+
+volumes:
+  pgcompany_pgdata:
