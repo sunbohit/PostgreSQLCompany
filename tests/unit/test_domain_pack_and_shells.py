@@ -150,7 +150,7 @@ def test_tool_shell_profile_translates_aliases_and_strips_all_spoofable_fields()
 
 def test_registry_enforces_uniqueness_no_crud_and_role_filtered_stable_tool_lists() -> None:
     reg = build_default_registry()
-    assert reg.list_packs() == ("knowledge_collab",)
+    assert reg.list_packs() == ("knowledge_collab", "software_eng")
 
     with pytest.raises(DomainPackRegistrationError, match="already registered"):
         reg.register(KnowledgeCollabPack())

@@ -68,6 +68,7 @@ jobs:
               "pgcompany.store.readonly",
               "pgcompany.store.tool_queries",
               "pgcompany.store.kernel_repo",
+              "pgcompany.store.snapshot_fork",
               "pgcompany.kernel",
               "pgcompany.kernel.acl",
               "pgcompany.kernel.commit",
@@ -81,6 +82,9 @@ jobs:
               "pgcompany.domains.knowledge_collab",
               "pgcompany.domains.knowledge_collab.pack",
               "pgcompany.domains.knowledge_collab.shells",
+              "pgcompany.domains.software_eng",
+              "pgcompany.domains.software_eng.pack",
+              "pgcompany.domains.software_eng.shells",
               "pgcompany.retrieval",
           ]
           if "${{ matrix.extra }}" == "env":
@@ -89,16 +93,17 @@ jobs:
           for mod in modules:
               importlib.import_module(mod)
 
-          # Verify built-in DomainPack registry boots cleanly with zero CRUD tools
+          # Verify ALL built-in DomainPacks boot cleanly with zero CRUD tools
           from pgcompany.contracts.tools import is_forbidden_crud_tool_name
           from pgcompany.domains import build_default_registry
 
           reg = build_default_registry()
-          assert "knowledge_collab" in reg.list_packs()
-          kc = reg.get("knowledge_collab")
-          for spec in kc.canonical_tools():
-              assert not is_forbidden_crud_tool_name(spec.canonical_name)
-              assert not is_forbidden_crud_tool_name(spec.default_shell.exposed_name)
+          assert set(reg.list_packs()) >= {"knowledge_collab", "software_eng"}
+          for pack_id in reg.list_packs():
+              pack = reg.get(pack_id)
+              for spec in pack.canonical_tools():
+                  assert not is_forbidden_crud_tool_name(spec.canonical_name)
+                  assert not is_forbidden_crud_tool_name(spec.default_shell.exposed_name)
           print(f"Verified isolated import for pgcompany[${{ matrix.extra }}]: {len(modules)} modules OK")
           PY
 
