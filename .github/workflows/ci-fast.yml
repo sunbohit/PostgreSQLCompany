@@ -58,6 +58,7 @@ jobs:
               "pgcompany.contracts.hashing",
               "pgcompany.contracts.kernel",
               "pgcompany.contracts.observation",
+              "pgcompany.contracts.retrieval",
               "pgcompany.contracts.tools",
               "pgcompany.contracts.trajectory",
               "pgcompany.contracts.verification",
@@ -86,6 +87,10 @@ jobs:
               "pgcompany.domains.software_eng.pack",
               "pgcompany.domains.software_eng.shells",
               "pgcompany.retrieval",
+              "pgcompany.retrieval.port",
+              "pgcompany.retrieval.rerank_client",
+              "pgcompany.retrieval.embed_worker",
+              "pgcompany.retrieval.pg_hybrid",
           ]
           if "${{ matrix.extra }}" == "env":
               modules.append("pgcompany.env_adapters")

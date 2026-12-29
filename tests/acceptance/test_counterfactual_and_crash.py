@@ -15,6 +15,7 @@ from psycopg_pool import ConnectionPool
 from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.contracts.hashing import canonical_json_bytes
 from pgcompany.contracts.kernel import EntityWrite, EventSpec, KernelCommand, StaleEpochError
+from pgcompany.contracts.retrieval import RetrievalQuery
 from pgcompany.contracts.tools import ToolCallRequest
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.contracts.verification import TaskAnchor, TaskContract
@@ -22,6 +23,7 @@ from pgcompany.kernel.acl import INTERNAL_TOKEN_ID
 from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.kernel.tool_compile import execute_tool
+from pgcompany.retrieval import PgHybridRetriever
 from pgcompany.simulation.observe import observe
 from tests.acceptance.golden_fixture import (
     DEFAULT_PRIVATE_CAP,
@@ -240,74 +242,64 @@ def test_09_cf04_search_chunks_indexed_1545_minutes_zero_leak_at_1430(
 ) -> None:
     """CF-04: 15:45 minutes exist in search_chunks BM25 index yet leak 0 rows at (seq=10, 14:30)."""
     info = golden_readonly_world
-    with acc_pool.connection() as conn, conn.cursor() as cur:
-        # Prove search_chunks physically holds the 15:45 minutes already
-        cur.execute(
-            """
-            SELECT count(*)
-              FROM search_chunks
-             WHERE world_id = %s
-               AND entity_id = 'minutes:mtg:meridian_review'
-            """,
-            (info.world_id,),
-        )
-        assert cur.fetchone() == (1,)
+    with acc_pool.connection() as conn:
+        with conn.transaction(), conn.cursor() as cur:
+            # Prove search_chunks physically holds the 15:45 minutes already
+            cur.execute(
+                """
+                SELECT count(*)
+                  FROM search_chunks
+                 WHERE world_id = %s
+                   AND entity_id = 'minutes:mtg:meridian_review'
+                """,
+                (info.world_id,),
+            )
+            assert cur.fetchone() == (1,)
 
-        # Real ParadeDB BM25 query filtered by (seq=10, 14:30) MUST return 0 rows!
-        # TODO(TC-19): extend/upgrade CF-04 to also invoke production RetrievalPort once M4
-        # PostgreSQL hybrid retrieval lands.
-        cur.execute(
-            """
-            SELECT entity_id
-              FROM search_chunks
-             WHERE world_id = %s
-               AND chunk_text @@@ 'concluded'
-               AND commit_seq <= %s
-               AND available_at <= %s
-               AND (
-                   superseded_seq IS NULL
-                   OR superseded_seq > %s
-                   OR superseded_available_at > %s
-               )
-               AND acl_tokens && %s::int4[]
-            """,
-            (
-                info.world_id,
-                PRIMARY_SNAPSHOT_SEQ,
-                PRIMARY_AS_OF,
-                PRIMARY_SNAPSHOT_SEQ,
-                PRIMARY_AS_OF,
-                [INTERNAL_TOKEN_ID, info.actor_tokens["actor:maya"]],
+        # Production RetrievalPort (PgHybridRetriever) MUST leak 0 rows at (seq=10, 14:30)
+        # and return minutes:mtg:meridian_review cleanly at (seq=12, 16:05)!
+        retriever = PgHybridRetriever(allow_cache_write=False)
+        early = retriever.search(
+            conn,
+            RetrievalQuery(
+                world_id=info.world_id,
+                principal_id="actor:maya",
+                snapshot_seq=PRIMARY_SNAPSHOT_SEQ,
+                as_of=PRIMARY_AS_OF,
+                query_text="concluded",
+                enable_vector=True,
             ),
         )
-        assert cur.fetchall() == []
+        assert early.hits == ()
+        assert early.bm25_seq == PRIMARY_SNAPSHOT_SEQ
 
-        # Same BM25 query at (seq=12, 16:05) returns the minutes cleanly!
-        cur.execute(
-            """
-            SELECT entity_id
-              FROM search_chunks
-             WHERE world_id = %s
-               AND chunk_text @@@ 'concluded'
-               AND commit_seq <= %s
-               AND available_at <= %s
-               AND (
-                   superseded_seq IS NULL
-                   OR superseded_seq > %s
-                   OR superseded_available_at > %s
-               )
-               AND acl_tokens && %s::int4[]
-            """,
-            (
-                info.world_id,
-                PAIRED_LATER_SNAPSHOT_SEQ,
-                PAIRED_LATER_AS_OF,
-                PAIRED_LATER_SNAPSHOT_SEQ,
-                PAIRED_LATER_AS_OF,
-                [INTERNAL_TOKEN_ID, info.actor_tokens["actor:maya"]],
+        # Even at seq=11 (minutes already committed!) with as_of=14:30 (< 15:45), 0 leak!
+        mid_time_split = retriever.search(
+            conn,
+            RetrievalQuery(
+                world_id=info.world_id,
+                principal_id="actor:maya",
+                snapshot_seq=PRIMARY_SNAPSHOT_SEQ + 1,
+                as_of=PRIMARY_AS_OF,
+                query_text="concluded",
+                enable_vector=True,
             ),
         )
-        assert cur.fetchall() == [("minutes:mtg:meridian_review",)]
+        assert mid_time_split.hits == ()
+
+        later = retriever.search(
+            conn,
+            RetrievalQuery(
+                world_id=info.world_id,
+                principal_id="actor:maya",
+                snapshot_seq=PAIRED_LATER_SNAPSHOT_SEQ,
+                as_of=PAIRED_LATER_AS_OF,
+                query_text="concluded",
+                enable_vector=True,
+            ),
+        )
+        assert [h.entity_id for h in later.hits] == ["minutes:mtg:meridian_review"]
+        assert later.bm25_seq == PAIRED_LATER_SNAPSHOT_SEQ
 
 
 @pytest.mark.acceptance
