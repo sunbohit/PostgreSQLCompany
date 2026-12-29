@@ -350,6 +350,8 @@ class EvidenceRecord:
             raise ValueError(f"hop_distance must be >= 0, got {self.hop_distance!r}")
         if len(self.content_sha256) != 64:
             raise ValueError(f"content_sha256 must be 64 hex chars, got {self.content_sha256!r}")
+        # Enforce strictly ascending, non-overlapping excerpts matching coverage.spans (P1 #4)
+        prev_end = -1
         for ex in self.excerpts:
             expected_len = ex.span.char_end - ex.span.char_start
             if len(ex.text) != expected_len:
@@ -357,14 +359,30 @@ class EvidenceRecord:
                     f"EvidenceExcerpt text length {len(ex.text)} does not match "
                     f"span [{ex.span.char_start}, {ex.span.char_end})"
                 )
-        if self.coverage.is_full and self.coverage.total_chars > 0:
-            excerpt_cov = ReadCoverage(
-                total_chars=self.coverage.total_chars,
-                spans=tuple(ex.span for ex in self.excerpts),
-            )
-            if not excerpt_cov.is_full:
+            if self.coverage.total_chars > 0 and expected_len == 0:
                 raise ValueError(
-                    "EvidenceRecord claims full coverage but excerpts do not cover full body"
+                    f"Empty EvidenceExcerpt [{ex.span.char_start}, {ex.span.char_end}) "
+                    "is forbidden for non-empty documents"
+                )
+            if ex.span.char_start < prev_end:
+                raise ValueError(
+                    "EvidenceRecord.excerpts must be strictly ordered and non-overlapping "
+                    f"(got [{ex.span.char_start}, {ex.span.char_end}) after {prev_end})"
+                )
+            prev_end = ex.span.char_end
+
+        excerpt_spans = tuple(ex.span for ex in self.excerpts)
+        if self.coverage.total_chars == 0:
+            if excerpt_spans not in ((), (CharSpan(0, 0),)):
+                raise ValueError(
+                    "Empty document EvidenceRecord may only contain empty or [0, 0) excerpt"
+                )
+        else:
+            merged_excerpts = merge_char_spans(excerpt_spans, total_chars=self.coverage.total_chars)
+            if merged_excerpts != self.coverage.spans:
+                raise ValueError(
+                    f"EvidenceRecord.excerpts coverage {merged_excerpts!r} does not match "
+                    f"declared coverage.spans {self.coverage.spans!r}"
                 )
 
     @property
@@ -618,6 +636,7 @@ class EvidenceBundle:
     records: tuple[EvidenceRecord, ...]
     edges: tuple[EvidenceEdge, ...] = ()
     completeness_receipts: tuple[ScopeCompletenessReceipt, ...] = ()
+    graph_truncated: bool = False
     bundle_sha256: str = ""
 
     def __post_init__(self) -> None:
@@ -667,6 +686,7 @@ class EvidenceBundle:
             "policy_version": self.policy_version,
             "bm25_seq": self.bm25_seq,
             "embed_seq": self.embed_seq,
+            "graph_truncated": self.graph_truncated,
             "records": [r.to_dict() for r in self.records],
             "edges": [e.to_dict() for e in self.edges],
             "completeness_receipts": [c.to_dict() for c in self.completeness_receipts],
@@ -728,5 +748,6 @@ class EvidenceBundle:
             completeness_receipts=tuple(
                 ScopeCompletenessReceipt.from_dict(c) for c in data.get("completeness_receipts", ())
             ),
+            graph_truncated=bool(data.get("graph_truncated", False)),
             bundle_sha256=str(data.get("bundle_sha256", "")),
         )

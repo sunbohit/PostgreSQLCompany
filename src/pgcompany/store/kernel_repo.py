@@ -330,16 +330,63 @@ def apply_entity_writes(
             )
 
     if ordered_writes:
-        cur.execute(
-            """
-            INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
-            VALUES (%s, %s, 0, now())
-            ON CONFLICT (company_id)
-            DO UPDATE SET bm25_seq = GREATEST(company_index_watermarks.bm25_seq, EXCLUDED.bm25_seq),
-                          updated_at = now()
-            """,
-            (command.company_id, commit_seq),
-        )
+        if not auto_outbox:
+            # Pure logical-delete commit writes 0 new search_chunks; if no earlier chunks
+            # remain NULL, align embed_seq with bm25_seq so deletes never deadlock watermarks.
+            cur.execute(
+                """
+                INSERT INTO company_index_watermarks (
+                    company_id, bm25_seq, embed_seq, updated_at
+                )
+                VALUES (
+                    %s,
+                    %s,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM search_chunks
+                         WHERE company_id = %s AND embedding IS NULL
+                    ) THEN 0 ELSE %s END,
+                    now()
+                )
+                ON CONFLICT (company_id)
+                DO UPDATE SET
+                    bm25_seq = GREATEST(
+                        company_index_watermarks.bm25_seq, EXCLUDED.bm25_seq
+                    ),
+                    embed_seq = GREATEST(
+                        company_index_watermarks.embed_seq,
+                        CASE WHEN EXISTS (
+                            SELECT 1 FROM search_chunks
+                             WHERE company_id = %s AND embedding IS NULL
+                        ) THEN company_index_watermarks.embed_seq
+                          ELSE EXCLUDED.bm25_seq
+                        END
+                    ),
+                    updated_at = now()
+                """,
+                (
+                    command.company_id,
+                    commit_seq,
+                    command.company_id,
+                    commit_seq,
+                    command.company_id,
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO company_index_watermarks (
+                    company_id, bm25_seq, embed_seq, updated_at
+                )
+                VALUES (%s, %s, 0, now())
+                ON CONFLICT (company_id)
+                DO UPDATE SET
+                    bm25_seq = GREATEST(
+                        company_index_watermarks.bm25_seq, EXCLUDED.bm25_seq
+                    ),
+                    updated_at = now()
+                """,
+                (command.company_id, commit_seq),
+            )
 
     return written_versions, auto_outbox
 

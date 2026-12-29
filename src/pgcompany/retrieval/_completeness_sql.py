@@ -75,7 +75,16 @@ WITH RECURSIVE grp_tree(node_id, node_kind, depth, path) AS (
            OR gm.superseded_seq > %s
            OR gm.superseded_available_at > %s
        )
+      LEFT JOIN org_groups og
+        ON gm.member_kind = 'group'
+       AND og.company_id = gm.company_id
+       AND og.group_id = gm.member_id
      WHERE gt.node_kind = 'group'
+       AND (%s::boolean OR gm.member_kind = 'group')
+       AND (
+           gm.member_kind <> 'group'
+           OR (og.acl_token_id IS NOT NULL AND og.acl_token_id = ANY(%s::int4[]))
+       )
        AND NOT (gm.member_id = ANY(gt.path))
        AND gt.depth <= %s
 )
@@ -160,15 +169,29 @@ unique_scope AS (
     SELECT entity_id, MIN(depth) AS min_depth
       FROM scope_graph
      GROUP BY entity_id
+),
+depth_probe AS (
+    SELECT EXISTS (
+        SELECT 1 FROM unique_scope WHERE min_depth > %s
+    ) AS depth_truncated
+),
+filtered_rows AS (
+    SELECT ve.entity_id, ve.version, ve.entity_type, ve.parent_entity_id,
+           ve.actor_id, ve.available_at, ve.title, ve.body_text,
+           ve.metadata_json, ve.content_sha256
+      FROM unique_scope us
+      JOIN visible_entities ve ON ve.entity_id = us.entity_id
+     WHERE us.min_depth <= %s
+       AND (%s::timestamptz IS NULL OR ve.available_at >= %s::timestamptz)
+       AND (%s::timestamptz IS NULL OR ve.available_at <= %s::timestamptz)
+       AND (%s::text[] IS NULL OR ve.entity_type = ANY(%s::text[]))
+     ORDER BY ve.entity_id ASC
+     LIMIT %s
 )
-SELECT ve.entity_id, ve.version, ve.entity_type, ve.parent_entity_id,
-       ve.actor_id, ve.available_at, ve.title, ve.body_text,
-       ve.metadata_json, ve.content_sha256, us.min_depth
-  FROM unique_scope us
-  JOIN visible_entities ve ON ve.entity_id = us.entity_id
- WHERE (%s::timestamptz IS NULL OR ve.available_at >= %s::timestamptz)
-   AND (%s::timestamptz IS NULL OR ve.available_at <= %s::timestamptz)
-   AND (%s::text[] IS NULL OR ve.entity_type = ANY(%s::text[]))
- ORDER BY ve.entity_id ASC
- LIMIT %s
+SELECT fr.entity_id, fr.version, fr.entity_type, fr.parent_entity_id,
+       fr.actor_id, fr.available_at, fr.title, fr.body_text,
+       fr.metadata_json, fr.content_sha256, dp.depth_truncated
+  FROM depth_probe dp
+  LEFT JOIN filtered_rows fr ON TRUE
+ ORDER BY fr.entity_id ASC
 """

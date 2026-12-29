@@ -191,7 +191,7 @@ def test_evidence_bundle_freezing_json_roundtrip_and_tamper_rejection() -> None:
         )
 
     # Fake full coverage with truncated excerpt rejected fail-closed
-    with pytest.raises(ValueError, match="excerpts do not cover full body"):
+    with pytest.raises(ValueError, match="does not match declared coverage.spans"):
         EvidenceRecord(
             entity_id="doc:fake",
             version=1,
@@ -209,6 +209,77 @@ def test_evidence_bundle_freezing_json_roundtrip_and_tamper_rejection() -> None:
             coverage=ReadCoverage(total_chars=100, spans=(CharSpan(0, 100),)),
             excerpts=(EvidenceExcerpt(CharSpan(0, 10), "0123456789"),),
         )
+
+    # P1 #4: unordered excerpts, overlapping excerpts, and missing excerpts on partial read refused
+    with pytest.raises(ValueError, match="strictly ordered and non-overlapping"):
+        EvidenceRecord(
+            entity_id="doc:unord",
+            version=1,
+            entity_type="document",
+            title="Unordered",
+            parent_entity_id=None,
+            parent_title="",
+            commit_seq=1,
+            occurred_at=T1200,
+            available_at=T1200,
+            effective_time=None,
+            actor_id="actor:maya",
+            content_sha256=SHA_A,
+            binary_sha256=None,
+            coverage=ReadCoverage(total_chars=20, spans=(CharSpan(0, 20),)),
+            excerpts=(
+                EvidenceExcerpt(CharSpan(10, 20), "CLAUSE end"),
+                EvidenceExcerpt(CharSpan(0, 10), "ok BREACH "),
+            ),
+        )
+
+    with pytest.raises(ValueError, match="strictly ordered and non-overlapping"):
+        EvidenceRecord(
+            entity_id="doc:overlap",
+            version=1,
+            entity_type="document",
+            title="Overlap",
+            parent_entity_id=None,
+            parent_title="",
+            commit_seq=1,
+            occurred_at=T1200,
+            available_at=T1200,
+            effective_time=None,
+            actor_id="actor:maya",
+            content_sha256=SHA_A,
+            binary_sha256=None,
+            coverage=ReadCoverage(total_chars=12, spans=(CharSpan(0, 12),)),
+            excerpts=(
+                EvidenceExcerpt(CharSpan(0, 8), "abcdefAB"),
+                EvidenceExcerpt(CharSpan(6, 12), "ABghij"),
+            ),
+        )
+
+    with pytest.raises(ValueError, match="does not match declared coverage.spans"):
+        EvidenceRecord(
+            entity_id="doc:empty_ex",
+            version=1,
+            entity_type="document",
+            title="Missing Excerpt",
+            parent_entity_id=None,
+            parent_title="",
+            commit_seq=1,
+            occurred_at=T1200,
+            available_at=T1200,
+            effective_time=None,
+            actor_id="actor:maya",
+            content_sha256=SHA_A,
+            binary_sha256=None,
+            coverage=ReadCoverage(total_chars=100, spans=(CharSpan(0, 50),)),
+            excerpts=(),
+        )
+
+    # P2 #3: graph_truncated participates in bundle_sha256 and JSON round-trip
+    b_trunc = EvidenceBundle(
+        wid, "actor:maya", 10, T1430, "v1", 10, 10, (rec_a, rec_b), (edge,), graph_truncated=True
+    )
+    assert b_trunc.bundle_sha256 != b1.bundle_sha256
+    assert EvidenceBundle.from_dict(b_trunc.to_dict()) == b_trunc
 
 
 def test_partial_read_negative_proof_refused_and_topk_search_never_exhaustive() -> None:

@@ -31,6 +31,7 @@ from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.evidence import (
     EvidenceBundle,
     EvidenceEdge,
+    EvidenceError,
     EvidenceExcerpt,
     EvidenceRecord,
     InclusionReason,
@@ -462,6 +463,7 @@ def _build_evidence_bundle_on_cursor(
         eid: ("seed", 0) for eid in auth_seeds
     }
     raw_edges_seen: dict[tuple[str, str, str, int], EvidenceEdge] = {}
+    graph_truncated = False
 
     # Visible-Only BFS: NEVER enqueue an unauthorized node (blocks A -> Private B -> Public C!)
     if expand_edges and max_hops > 0 and auth_seeds:
@@ -469,7 +471,7 @@ def _build_evidence_bundle_on_cursor(
         visited: set[str] = set(frontier_ids)
 
         for hop in range(1, max_hops + 1):
-            if not frontier_ids or len(authorized_entities) >= max_entities:
+            if not frontier_ids:
                 break
             touching = _fetch_bitemporal_edges_touching(
                 cur,
@@ -506,6 +508,7 @@ def _build_evidence_bundle_on_cursor(
             next_frontier: list[str] = []
             for nid in sorted(auth_neighbors.keys()):
                 if len(authorized_entities) >= max_entities:
+                    graph_truncated = True
                     break
                 authorized_entities[nid] = auth_neighbors[nid]
                 reason: InclusionReason = (
@@ -514,6 +517,8 @@ def _build_evidence_bundle_on_cursor(
                 inclusion_meta[nid] = (reason, hop)
                 next_frontier.append(nid)
             frontier_ids = next_frontier
+            if graph_truncated:
+                break
 
         # Fetch internal edges among the final authorized frontier so intra-frontier links show up
         if frontier_ids:
@@ -640,6 +645,7 @@ def _build_evidence_bundle_on_cursor(
         records=tuple(records),
         edges=safe_edges,
         completeness_receipts=tuple(completeness_receipts),
+        graph_truncated=graph_truncated,
     )
 
 
@@ -683,6 +689,15 @@ def build_evidence_bundle(
     in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
     if in_outer_tx:
         with conn.cursor() as cur:
+            cur.execute("SHOW transaction_isolation")
+            iso_row = cur.fetchone()
+            iso = str(iso_row[0]).lower() if iso_row else ""
+            if iso not in {"repeatable read", "serializable"}:
+                raise EvidenceError(
+                    "build_evidence_bundle() requires an idle connection or an active "
+                    f"REPEATABLE READ / SERIALIZABLE transaction (got active {iso!r} "
+                    "transaction); commit or roll back prior queries first."
+                )
             return _build_evidence_bundle_on_cursor(
                 cur,
                 company_id=company_id,

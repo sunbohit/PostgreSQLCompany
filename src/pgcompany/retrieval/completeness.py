@@ -26,6 +26,7 @@ import psycopg
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.evidence import (
+    EvidenceError,
     IncompleteScopeProofError,
     ScannedEntityRef,
     ScopeCompletenessReceipt,
@@ -103,8 +104,8 @@ def _resolve_frontier_tokens_and_watermarks(
     principal_id: str,
     snapshot_seq: int,
     as_of: datetime,
-) -> tuple[bool, tuple[int, ...], int, int, int, str]:
-    """Return ``(is_live, tokens, bm25_seq, embed_seq, required_entity_seq, actor_kind)``."""
+) -> tuple[bool, tuple[int, ...], int, int, int, int, str]:
+    """Return ``(is_live, tokens, bm25_seq, embed_seq, req_bm25_seq, req_embed_seq, kind)``."""
     try:
         frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
     except Exception as exc:
@@ -155,17 +156,42 @@ def _resolve_frontier_tokens_and_watermarks(
     bm25_seq = min(int(wrow[0]), snapshot_seq) if wrow is not None else 0
     embed_seq = min(int(wrow[1]), snapshot_seq) if wrow is not None else 0
 
-    cur.execute(
-        """
-        SELECT COALESCE(MAX(commit_seq), 0)
-          FROM entity_versions
-         WHERE company_id = %s AND commit_seq <= %s
-        """,
-        (company_id, snapshot_seq),
-    )
-    m_row = cur.fetchone()
-    required_entity_seq = int(m_row[0]) if m_row is not None else 0
-    return is_live, tokens, bm25_seq, embed_seq, required_entity_seq, actor_kind
+    # ACL-scoped watermarks (P1 #3):
+    # - required_bm25_seq tracks latest authorized entity_versions commit (incl. logical deletes)
+    # - required_embed_seq tracks latest authorized search_chunks commit (excludes logical deletes
+    #   and other actors' unembedded private writes -> zero delete deadlock & zero ACL side-channel)
+    if tokens:
+        tok_list = list(tokens)
+        cur.execute(
+            """
+            SELECT COALESCE(MAX(commit_seq), 0)
+              FROM entity_versions
+             WHERE company_id = %s
+               AND commit_seq <= %s
+               AND acl_tokens && %s::int4[]
+            """,
+            (company_id, snapshot_seq, tok_list),
+        )
+        m_bm25 = cur.fetchone()
+        required_bm25_seq = int(m_bm25[0]) if m_bm25 is not None else 0
+
+        cur.execute(
+            """
+            SELECT COALESCE(MAX(commit_seq), 0)
+              FROM search_chunks
+             WHERE company_id = %s
+               AND commit_seq <= %s
+               AND acl_tokens && %s::int4[]
+            """,
+            (company_id, snapshot_seq, tok_list),
+        )
+        m_emb = cur.fetchone()
+        required_embed_seq = int(m_emb[0]) if m_emb is not None else 0
+    else:
+        required_bm25_seq = 0
+        required_embed_seq = 0
+
+    return is_live, tokens, bm25_seq, embed_seq, required_bm25_seq, required_embed_seq, actor_kind
 
 
 def _evaluate_rows_and_build_receipt(
@@ -188,7 +214,8 @@ def _evaluate_rows_and_build_receipt(
     predicate_description: str,
     bm25_seq: int,
     embed_seq: int,
-    required_entity_seq: int,
+    required_bm25_seq: int,
+    required_embed_seq: int,
     require_embed_watermark: bool,
     require_exhaustive: bool,
     depth_truncated: bool = False,
@@ -229,15 +256,16 @@ def _evaluate_rows_and_build_receipt(
         reasons.append(f"scan_truncated_at_{max_scan_records}")
     if depth_truncated:
         reasons.append(f"hierarchy_depth_truncated_at_{max_depth}")
-    if bm25_seq < required_entity_seq:
-        reasons.append(f"bm25_watermark_lagging({bm25_seq}<{required_entity_seq})")
-    if require_embed_watermark and embed_seq < required_entity_seq:
-        reasons.append(f"embed_watermark_lagging({embed_seq}<{required_entity_seq})")
+    if bm25_seq < required_bm25_seq:
+        reasons.append(f"bm25_watermark_lagging({bm25_seq}<{required_bm25_seq})")
+    if require_embed_watermark and embed_seq < required_embed_seq:
+        reasons.append(f"embed_watermark_lagging({embed_seq}<{required_embed_seq})")
 
-    watermarks_caught_up = bm25_seq >= required_entity_seq and (
-        (not require_embed_watermark) or (embed_seq >= required_entity_seq)
+    watermarks_caught_up = bm25_seq >= required_bm25_seq and (
+        (not require_embed_watermark) or (embed_seq >= required_embed_seq)
     )
     exhaustive = (not truncated) and watermarks_caught_up and (not reasons)
+    required_entity_seq = max(required_bm25_seq, required_embed_seq)
 
     receipt = ScopeCompletenessReceipt(
         company_id=company_id,
@@ -278,6 +306,15 @@ def _run_in_repeatable_readonly(
     in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
     if in_outer_tx:
         with conn.cursor() as cur:
+            cur.execute("SHOW transaction_isolation")
+            iso_row = cur.fetchone()
+            iso = str(iso_row[0]).lower() if iso_row else ""
+            if iso not in {"repeatable read", "serializable"}:
+                raise EvidenceError(
+                    "Completeness certification requires an idle connection or an active "
+                    f"REPEATABLE READ / SERIALIZABLE transaction (got active {iso!r} "
+                    "transaction); commit or roll back prior queries first."
+                )
             return fn(cur)
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -327,7 +364,7 @@ def certify_org_reporting_tree_scope(
     etypes_tuple = tuple(sorted(set(entity_types))) if entity_types is not None else None
 
     def _run(cur: psycopg.Cursor[Any]) -> ScopeCompletenessReceipt:
-        _is_live, tokens, bm25_seq, embed_seq, req_seq, actor_kind = (
+        _is_live, tokens, bm25_seq, embed_seq, req_bm25, req_embed, actor_kind = (
             _resolve_frontier_tokens_and_watermarks(
                 cur,
                 company_id=company_id,
@@ -342,6 +379,15 @@ def certify_org_reporting_tree_scope(
                     f"External principal {principal_id!r} cannot inspect org reporting tree "
                     f"for {root_actor_id!r}"
                 )
+            )
+        # Verify root_actor_id actually exists so a typo can NEVER certify proves_absence=True!
+        cur.execute(
+            "SELECT 1 FROM actors WHERE company_id = %s AND actor_id = %s",
+            (company_id, root_actor_id),
+        )
+        if cur.fetchone() is None:
+            raise AccessDeniedError(
+                audit_reason=(f"Root actor {root_actor_id!r} not found in company {company_id}")
             )
 
         # Strict bitemporal WITH RECURSIVE over entity_edges with cycle & depth-truncation probe!
@@ -405,7 +451,8 @@ def certify_org_reporting_tree_scope(
             predicate_description=predicate_description,
             bm25_seq=bm25_seq,
             embed_seq=embed_seq,
-            required_entity_seq=req_seq,
+            required_bm25_seq=req_bm25,
+            required_embed_seq=req_embed,
             require_embed_watermark=require_embed_watermark,
             require_exhaustive=require_exhaustive,
             depth_truncated=depth_truncated,
@@ -452,7 +499,7 @@ def certify_group_hierarchy_scope(
     etypes_tuple = tuple(sorted(set(entity_types))) if entity_types is not None else None
 
     def _run(cur: psycopg.Cursor[Any]) -> ScopeCompletenessReceipt:
-        _is_live, tokens, bm25_seq, embed_seq, req_seq, _actor_kind = (
+        _is_live, tokens, bm25_seq, embed_seq, req_bm25, req_embed, _actor_kind = (
             _resolve_frontier_tokens_and_watermarks(
                 cur,
                 company_id=company_id,
@@ -474,7 +521,8 @@ def certify_group_hierarchy_scope(
                 audit_reason=f"Principal {principal_id!r} denied root group scope {denied!r}"
             )
 
-        # Expand descendant groups & member actors at exact (snapshot_seq, as_of) with depth probe
+        # Visible-only WITH RECURSIVE over group_memberships: unauthorized subgroups are NEVER
+        # entered (closes both unauthorized member leakage and depth-truncation side-channel).
         cur.execute(
             GROUP_HIERARCHY_RECURSIVE_SQL,
             (
@@ -484,26 +532,19 @@ def certify_group_hierarchy_scope(
                 as_of,
                 snapshot_seq,
                 as_of,
+                include_member_authored,
+                list(tokens),
                 max_depth,
             ),
         )
         rows_tree = cur.fetchall()
         depth_truncated = any(int(r[2]) > max_depth for r in rows_tree)
-        expanded_groups = tuple(
+        visible_groups = tuple(
             sorted({str(r[0]) for r in rows_tree if r[1] == "group" and int(r[2]) <= max_depth})
         )
         expanded_actors = tuple(
             sorted({str(r[0]) for r in rows_tree if r[1] == "actor" and int(r[2]) <= max_depth})
         )
-
-        # Only retain descendant groups that the principal is authorized to see
-        auth_desc_groups = readonly.fetch_authorized_group_titles(
-            cur,
-            company_id=company_id,
-            group_ids=expanded_groups,
-            principal_tokens=tokens,
-        )
-        visible_groups = tuple(sorted(auth_desc_groups.keys()))
         scope_ids = (
             tuple(sorted(set(visible_groups) | set(expanded_actors)))
             if include_member_authored
@@ -552,7 +593,8 @@ def certify_group_hierarchy_scope(
             predicate_description=predicate_description,
             bm25_seq=bm25_seq,
             embed_seq=embed_seq,
-            required_entity_seq=req_seq,
+            required_bm25_seq=req_bm25,
+            required_embed_seq=req_embed,
             require_embed_watermark=require_embed_watermark,
             require_exhaustive=require_exhaustive,
             depth_truncated=depth_truncated,
@@ -600,7 +642,7 @@ def certify_project_graph_scope(
     etypes_tuple = tuple(sorted(set(entity_types))) if entity_types is not None else None
 
     def _run(cur: psycopg.Cursor[Any]) -> ScopeCompletenessReceipt:
-        _is_live, tokens, bm25_seq, embed_seq, req_seq, _actor_kind = (
+        _is_live, tokens, bm25_seq, embed_seq, req_bm25, req_embed, _actor_kind = (
             _resolve_frontier_tokens_and_watermarks(
                 cur,
                 company_id=company_id,
@@ -652,6 +694,8 @@ def certify_project_graph_scope(
                     list(kinds_tuple) if kinds_tuple else None,
                     list(kinds_tuple) if kinds_tuple else None,
                     max_depth,
+                    max_depth,  # depth_probe: min_depth > max_depth BEFORE outer WHERE/LIMIT
+                    max_depth,  # filtered_rows: min_depth <= max_depth
                     time_window_start,
                     time_window_start,
                     time_window_end,
@@ -662,8 +706,8 @@ def certify_project_graph_scope(
                 ),
             )
             fetched = list(cur.fetchall())
-            depth_truncated = any(int(r[10]) > max_depth for r in fetched)
-            raw_rows = [r[:10] for r in fetched if int(r[10]) <= max_depth]
+            depth_truncated = bool(fetched[0][10]) if fetched else False
+            raw_rows = [r[:10] for r in fetched if r[0] is not None]
             scanned_ids = tuple(str(r[0]) for r in raw_rows[:max_scan_records])
 
         return _evaluate_rows_and_build_receipt(
@@ -685,7 +729,8 @@ def certify_project_graph_scope(
             predicate_description=predicate_description,
             bm25_seq=bm25_seq,
             embed_seq=embed_seq,
-            required_entity_seq=req_seq,
+            required_bm25_seq=req_bm25,
+            required_embed_seq=req_embed,
             require_embed_watermark=require_embed_watermark,
             require_exhaustive=require_exhaustive,
             depth_truncated=depth_truncated,

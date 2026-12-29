@@ -9,6 +9,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from psycopg import sql as pg_sql
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.config import DatabaseConfig
@@ -35,6 +36,7 @@ from pgcompany.retrieval import (
     receipt_from_keyword_search,
     substring_predicate,
 )
+from pgcompany.retrieval._completeness_sql import ORG_REPORTING_TREE_RECURSIVE_SQL
 
 CompanyFactory = Callable[[psycopg.Connection[Any]], tuple[uuid.UUID, dict[str, int]]]
 
@@ -529,7 +531,8 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
                     sres, predicate_description="cannot certify", require_exhaustive=True
                 )
 
-        # 4. EXPLAIN (ANALYZE, BUFFERS) on 2,000 historical superseded edges -> idx_edges_dst_bitemp
+        # 4. EXPLAIN (ANALYZE, BUFFERS) on EXACT production ORG_REPORTING_TREE_RECURSIVE_SQL
+        #    over 2,000 historical superseded edges -> must use idx_edges_dst_bitemporal!
         with (
             psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=True) as dconn,
             dconn.cursor() as dcur,
@@ -548,23 +551,20 @@ def test_topk_empty_search_lagging_watermark_and_historical_edge_index_explain(
             )
             dcur.execute("ANALYZE entity_edges")
             dcur.execute(
-                """
-                EXPLAIN (ANALYZE, BUFFERS)
-                SELECT src_entity_id
-                  FROM entity_edges
-                 WHERE company_id = %s
-                   AND dst_entity_id = 'actor:mgr_7'
-                   AND edge_kind = 'reports_to'
-                   AND is_active = TRUE
-                   AND commit_seq <= 1
-                   AND available_at <= %s
-                   AND (
-                       superseded_seq IS NULL
-                       OR superseded_seq > 1
-                       OR superseded_available_at > %s
-                   )
-                """,
-                (wid, T1300, T1300),
+                pg_sql.SQL("EXPLAIN (ANALYZE, BUFFERS) {q}").format(
+                    q=pg_sql.SQL(ORG_REPORTING_TREE_RECURSIVE_SQL)
+                ),
+                (
+                    "actor:mgr_7",
+                    "actor:mgr_7",
+                    wid,
+                    ["reports_to"],
+                    1,
+                    T1300,
+                    1,
+                    T1300,
+                    8,
+                ),
             )
             plan = "\n".join(r[0] for r in dcur.fetchall())
             assert "idx_edges_dst_bitemporal" in plan or "dst_entity_id_edge_kind_commit" in plan
