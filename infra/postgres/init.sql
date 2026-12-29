@@ -1,5 +1,7 @@
--- TC-03: PostgreSQL 17 local & CI bootstrap (extensions + app role + hard timeouts)
+-- TC-03 / TC-05: PostgreSQL 17 local & CI bootstrap (extensions + least-privilege app role + hard timeouts)
 -- Note: Business entity tables are intentionally excluded here and belong to TC-05 Alembic migrations.
+-- Dev credential note: pgcompany_app password below matches the default PGCOMPANY_APP_PASSWORD in
+-- docker-compose.yml ('pgcompany_app_dev'). Keep pure .sql (not .sh) to stay immune to Windows CRLF mounts.
 
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE EXTENSION IF NOT EXISTS intarray;
@@ -20,8 +22,13 @@ ALTER ROLE pgcompany_app SET statement_timeout = '15s';
 ALTER ROLE pgcompany_app SET lock_timeout = '5s';
 ALTER ROLE pgcompany_app SET timezone = 'UTC';
 
-GRANT CONNECT ON DATABASE pgcompany TO pgcompany_app;
-GRANT USAGE, CREATE ON SCHEMA public TO pgcompany_app;
+-- Least privilege: runtime app role gets DML on public tables/sequences, NOT DDL CREATE on public.
+DO $$
+BEGIN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO pgcompany_app', current_database());
+END
+$$;
+GRANT USAGE ON SCHEMA public TO pgcompany_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO pgcompany_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public

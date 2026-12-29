@@ -37,8 +37,8 @@ def _tool_cmd(module_or_exe: str) -> list[str]:
 
 def run_fast() -> int:
     steps: list[list[str]] = [
-        [*_tool_cmd("ruff"), "check", "src", "tests", "scripts"],
-        [*_tool_cmd("ruff"), "format", "--check", "src", "tests", "scripts"],
+        [*_tool_cmd("ruff"), "check", "src", "tests", "scripts", "alembic"],
+        [*_tool_cmd("ruff"), "format", "--check", "src", "tests", "scripts", "alembic"],
         [*_tool_cmd("mypy"), "--strict", "src", "tests", "scripts"],
         [sys.executable, "scripts/check_architecture.py"],
         [
@@ -74,6 +74,16 @@ def run_pg(*, skip_compose: bool, tear_down: bool) -> int:
         started_compose = True
 
     try:
+        alembic_steps: list[list[str]] = [
+            [*_tool_cmd("alembic"), "upgrade", "head"],
+            [*_tool_cmd("alembic"), "downgrade", "base"],
+            [*_tool_cmd("alembic"), "upgrade", "head"],
+        ]
+        for step in alembic_steps:
+            rc = _run(step)
+            if rc != 0:
+                return rc
+
         rc = _run(
             [
                 *_tool_cmd("pytest"),

@@ -159,7 +159,7 @@ def parse_config_dict(raw: Any) -> AppConfig:
         )
 
     raw_version = raw.get("config_version")
-    if isinstance(raw_version, int) and raw_version < CURRENT_CONFIG_SCHEMA_VERSION:
+    if type(raw_version) is int and raw_version < CURRENT_CONFIG_SCHEMA_VERSION:
         raise ConfigValidationError(
             f"Outdated config_version={raw_version} (expected {CURRENT_CONFIG_SCHEMA_VERSION}). "
             "Run 'pgcompany-config-migrate --dry-run <file>' to upgrade."

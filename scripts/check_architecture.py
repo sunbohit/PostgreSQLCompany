@@ -1,17 +1,20 @@
-"""Static architecture redlines, .gitignore isolation, and line-count gate (TC-04).
+"""Static architecture redlines, .gitignore isolation, and line-count gate (TC-04 / TC-05).
 
-Enforces the six non-negotiable module boundaries of PostgreSQLCompany:
+Enforces the six non-negotiable module boundaries of PostgreSQLCompany using strict whitelists
+(fail-closed by default when new modules are added):
 1. ``contracts/`` has zero dependencies on any other ``pgcompany.*`` layer.
 2. ``agents/`` must never import ``store/`` (especially write interfaces).
-3. ``evaluation/`` must never import ``kernel/`` or ``store/`` write modules.
-4. ``operations/`` must never bypass ``kernel/`` by importing direct business-write store modules.
+3. ``evaluation/`` must never import ``kernel/`` or any non-readonly ``store/`` module.
+4. ``operations/`` must never bypass ``kernel/`` via non-readonly ``store/`` modules.
 5. ``domains/`` may only depend on ``contracts/`` and ``kernel/`` (plus its own pack).
-6. Core modules and Path A (``env_adapters/``) must never import Path B heavy platform modules
-   or heavy web frameworks (``fastapi``, ``uvicorn``, ``starlette``).
+6. Core modules may only import core whitelist modules (never ``env_adapters`` or Path B);
+   Path A (``env_adapters/``) may only import core whitelist + ``env_adapters/``; neither may
+   import heavy web frameworks (``fastapi``, ``uvicorn``, ``starlette``).
 
 Plus:
 - Tracked runtime code (``src/``, ``scripts/``) must never perform filesystem I/O targeting
-  local-only gitignored folders (``plans/``, ``docs/``, ``reports/``).
+  local-only gitignored folders (``plans/``, ``docs/``, ``reports/``), checking both positional
+  and keyword arguments.
 - Single-file line-count gate: ``> 800`` lines emits a warning; ``> 1,200`` lines fails CI.
 """
 
@@ -29,15 +32,15 @@ HARD_LINE_LIMIT = 1_200
 _GITIGNORED_LOCAL_DIRS: frozenset[str] = frozenset({"plans", "docs", "reports"})
 _IO_CALL_NAMES: frozenset[str] = frozenset({"open", "Path", "PurePath", "PosixPath", "WindowsPath"})
 
-_STORE_WRITE_MODULES: frozenset[str] = frozenset(
+# Explicit read-only / infrastructure whitelist inside pgcompany.store.
+# Any other pgcompany.store.<submodule> (including future write repos) is treated as write-capable.
+_STORE_READONLY_MODULES: frozenset[str] = frozenset(
     {
-        "writer",
-        "kernel_repo",
-        "entity_repo",
-        "entity_writer",
-        "commit",
-        "bulk_copy",
-        "snapshot_fork",
+        "pool",
+        "readonly",
+        "cas",
+        "log_segments",
+        "store_map",
     }
 )
 
@@ -52,29 +55,6 @@ _CORE_EXACT_MODULES: frozenset[str] = frozenset(
         "pgcompany.evaluation.sql_verifier",
         "pgcompany.evaluation.calibration",
     }
-)
-
-_PATH_B_PLATFORM_PREFIXES: tuple[str, ...] = (
-    "pgcompany.operations",
-    "pgcompany.simulation.scheduler",
-    "pgcompany.simulation.barrier",
-    "pgcompany.simulation.genesis",
-    "pgcompany.simulation.work_supply",
-    "pgcompany.simulation.arrivals",
-    "pgcompany.simulation.local_clock",
-    "pgcompany.agents.llm_gateway",
-    "pgcompany.agents.llm_adapter",
-    "pgcompany.agents.memory",
-    "pgcompany.agents.context_builder",
-    "pgcompany.agents.compaction",
-    "pgcompany.evaluation.generators",
-    "pgcompany.evaluation.slot_rewrite",
-    "pgcompany.evaluation.distribution",
-    "pgcompany.evaluation.suite_worker",
-    "pgcompany.evaluation.scorecard",
-    "pgcompany.evaluation.reliability",
-    "pgcompany.evaluation.judge_calibration",
-    "pgcompany.evaluation.health_report",
 )
 
 _HEAVY_PLATFORM_THIRD_PARTY: frozenset[str] = frozenset({"fastapi", "uvicorn", "starlette"})
@@ -102,11 +82,15 @@ def _resolve_import_targets(
     current_module: str,
     is_package_init: bool,
 ) -> list[str]:
-    targets: list[str] = []
+    """Resolve concrete imported targets without emitting misleading parent-package false hits.
+
+    Example: ``from pgcompany.simulation import observe`` yields
+    ``["pgcompany.simulation.observe"]`` (NOT bare ``"pgcompany.simulation"``), whereas
+    ``["pgcompany.simulation"]`` and ``from pgcompany.simulation import *`` yields
+    ``["pgcompany.simulation"]``.
+    """
     if isinstance(node, ast.Import):
-        for alias in node.names:
-            targets.append(alias.name)
-        return targets
+        return [alias.name for alias in node.names]
 
     if node.level == 0:
         base = node.module or ""
@@ -116,12 +100,15 @@ def _resolve_import_targets(
         prefix = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
         base = ".".join([*prefix, node.module]) if node.module else ".".join(prefix)
 
-    if base:
-        targets.append(base)
+    targets: list[str] = []
     for alias in node.names:
         if alias.name == "*":
+            if base:
+                targets.append(base)
             continue
         targets.append(f"{base}.{alias.name}" if base else alias.name)
+    if not targets and base:
+        targets.append(base)
     return targets
 
 
@@ -129,21 +116,27 @@ def _matches_prefix(target: str, prefix: str) -> bool:
     return target == prefix or target.startswith(f"{prefix}.")
 
 
-def _is_store_write_target(target: str) -> bool:
+def _is_disallowed_store_target(target: str) -> bool:
+    """Fail-closed check: only explicitly whitelisted readonly store submodules are permitted."""
     if not _matches_prefix(target, "pgcompany.store"):
         return False
     parts = target.split(".")
     if len(parts) < 3:
         return True
-    return parts[2] in _STORE_WRITE_MODULES
+    return parts[2] not in _STORE_READONLY_MODULES
 
 
-def _is_core_or_path_a(module_name: str, top_layer: str) -> bool:
-    return (
-        top_layer in _CORE_TOP_LAYERS
-        or top_layer == "env_adapters"
-        or module_name in _CORE_EXACT_MODULES
-    )
+def _is_core_module(module_name: str, top_layer: str) -> bool:
+    return top_layer in _CORE_TOP_LAYERS or module_name in _CORE_EXACT_MODULES
+
+
+def _is_allowed_pgcompany_import_for_core(target: str) -> bool:
+    if target == "pgcompany":
+        return True
+    parts = target.split(".")
+    if len(parts) >= 2 and parts[0] == "pgcompany" and parts[1] in _CORE_TOP_LAYERS:
+        return True
+    return any(_matches_prefix(target, exact) for exact in _CORE_EXACT_MODULES)
 
 
 def _check_imports_for_module(
@@ -192,9 +185,9 @@ def _check_imports_for_module(
                     )
                 )
 
-            # Rule 3: evaluation/ must not import kernel/ or store write modules
+            # Rule 3: evaluation/ must not import kernel/ or non-readonly store/ modules
             if top_layer == "evaluation" and (
-                _matches_prefix(target, "pgcompany.kernel") or _is_store_write_target(target)
+                _matches_prefix(target, "pgcompany.kernel") or _is_disallowed_store_target(target)
             ):
                 findings.append(
                     Finding(
@@ -206,8 +199,8 @@ def _check_imports_for_module(
                     )
                 )
 
-            # Rule 4: operations/ must not bypass kernel/ via direct store write modules
-            if top_layer == "operations" and _is_store_write_target(target):
+            # Rule 4: operations/ must not bypass kernel/ via non-readonly store/ modules
+            if top_layer == "operations" and _is_disallowed_store_target(target):
                 findings.append(
                     Finding(
                         "ERROR",
@@ -239,21 +232,36 @@ def _check_imports_for_module(
                         )
                     )
 
-            # Rule 6: core & Path A (env_adapters) must not import Path B heavy platform modules
-            if _is_core_or_path_a(module_name, top_layer):
+            # Rule 6 (Whitelist): core modules may only import core whitelist;
+            # Path A (env_adapters) may only import core whitelist + env_adapters.
+            is_core = _is_core_module(module_name, top_layer)
+            is_path_a = top_layer == "env_adapters"
+            if is_core or is_path_a:
                 root_pkg = target.split(".")[0]
-                if root_pkg in _HEAVY_PLATFORM_THIRD_PARTY or any(
-                    _matches_prefix(target, p) for p in _PATH_B_PLATFORM_PREFIXES
-                ):
+                if root_pkg in _HEAVY_PLATFORM_THIRD_PARTY:
                     findings.append(
                         Finding(
                             "ERROR",
                             rel_file,
                             lineno,
                             "R6-PACKAGE-DECOUPLING",
-                            f"core/env module '{module_name}' must not import Path B '{target}'",
+                            f"core/env module '{module_name}' must not import '{target}'",
                         )
                     )
+                elif _matches_prefix(target, "pgcompany"):
+                    allowed_pkg = _is_allowed_pgcompany_import_for_core(target) or (
+                        is_path_a and _matches_prefix(target, "pgcompany.env_adapters")
+                    )
+                    if not allowed_pkg:
+                        findings.append(
+                            Finding(
+                                "ERROR",
+                                rel_file,
+                                lineno,
+                                "R6-PACKAGE-DECOUPLING",
+                                f"core/env module '{module_name}' cannot import '{target}'",
+                            )
+                        )
 
     return findings
 
@@ -272,9 +280,10 @@ def _check_gitignored_runtime_io(rel_file: str, tree: ast.AST) -> list[Finding]:
         if func_name not in _IO_CALL_NAMES:
             continue
 
-        for arg in node.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                parts = [p.lower() for p in Path(arg.value).parts if p not in ("", ".")]
+        candidate_exprs: list[ast.expr] = list(node.args) + [kw.value for kw in node.keywords]
+        for expr in candidate_exprs:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                parts = [p.lower() for p in Path(expr.value).parts if p not in ("", ".")]
                 if parts and parts[0] in _GITIGNORED_LOCAL_DIRS:
                     findings.append(
                         Finding(
@@ -282,7 +291,7 @@ def _check_gitignored_runtime_io(rel_file: str, tree: ast.AST) -> list[Finding]:
                             rel_file,
                             getattr(node, "lineno", 1),
                             "R7-NO-GITIGNORED-IO",
-                            f"Tracked runtime code must not access gitignored '{arg.value}'",
+                            f"Tracked runtime code must not access gitignored '{expr.value}'",
                         )
                     )
     return findings

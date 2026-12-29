@@ -65,6 +65,16 @@ def test_real_repository_passes_under_two_seconds() -> None:
             "R4-OPS-VIA-KERNEL",
         ),
         (
+            "src/pgcompany/operations/bad_new_store_module.py",
+            "from pgcompany.store import world_mutations\n",
+            "R4-OPS-VIA-KERNEL",
+        ),
+        (
+            "src/pgcompany/evaluation/bad_new_store_module.py",
+            "from pgcompany.store import outbox_repo\n",
+            "R3-EVAL-READONLY",
+        ),
+        (
             "src/pgcompany/domains/pack_a/bad_store.py",
             "from pgcompany.store import writer\n",
             "R5-DOMAINS-ISOLATED",
@@ -85,6 +95,16 @@ def test_real_repository_passes_under_two_seconds() -> None:
             "R6-PACKAGE-DECOUPLING",
         ),
         (
+            "src/pgcompany/env_adapters/bad_unknown_platform.py",
+            "from pgcompany.simulation import new_heavy_engine\n",
+            "R6-PACKAGE-DECOUPLING",
+        ),
+        (
+            "src/pgcompany/kernel/bad_core_to_env.py",
+            "from pgcompany.env_adapters import openenv_server\n",
+            "R6-PACKAGE-DECOUPLING",
+        ),
+        (
             "src/pgcompany/retrieval/bad_sched.py",
             "from pgcompany.simulation import scheduler\n",
             "R6-PACKAGE-DECOUPLING",
@@ -92,6 +112,11 @@ def test_real_repository_passes_under_two_seconds() -> None:
         (
             "src/pgcompany/kernel/bad_io.py",
             'from pathlib import Path\nP = Path("docs/contracts/golden.md")\n',
+            "R7-NO-GITIGNORED-IO",
+        ),
+        (
+            "src/pgcompany/kernel/bad_io_kwarg.py",
+            'F = open(file="plans/README.md")\n',
             "R7-NO-GITIGNORED-IO",
         ),
     ],
@@ -104,6 +129,26 @@ def test_architecture_violations_fail_hard(
     res = _run_checker(tmp_path)
     assert res.returncode == 1, f"Expected failure for {rel_path}, stdout={res.stdout}"
     assert expected_rule in res.stderr
+
+
+def test_whitelisted_readonly_and_core_imports_are_allowed(tmp_path: Path) -> None:
+    _write_py(tmp_path, "src/pgcompany/__init__.py", "")
+    _write_py(
+        tmp_path,
+        "src/pgcompany/evaluation/sql_verifier.py",
+        "from pgcompany.store import pool, store_map\nfrom pgcompany.simulation import observe\n",
+    )
+    _write_py(
+        tmp_path,
+        "src/pgcompany/env_adapters/sandbox.py",
+        (
+            "from pgcompany.simulation import observe\n"
+            "from pgcompany.agents.env_session import EnvSession\n"
+            "from pgcompany.evaluation import sql_verifier\n"
+        ),
+    )
+    res = _run_checker(tmp_path)
+    assert res.returncode == 0, res.stderr
 
 
 def test_domains_allowed_to_import_contracts_kernel_and_own_pack(tmp_path: Path) -> None:

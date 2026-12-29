@@ -60,6 +60,12 @@ def test_retired_key_is_rejected_with_rename_hint(tmp_path: Path) -> None:
     assert "--dry-run" in msg
 
 
+def test_bool_config_version_is_rejected_as_type_error() -> None:
+    with pytest.raises(ConfigValidationError) as exc_info:
+        parse_config_dict({"config_version": False})
+    assert "Outdated config_version" not in str(exc_info.value)
+
+
 def test_inline_binary_limit_enforces_64kb_redline() -> None:
     with pytest.raises(ConfigValidationError, match="max_inline_binary_bytes"):
         parse_config_dict(
