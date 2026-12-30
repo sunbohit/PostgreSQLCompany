@@ -589,6 +589,7 @@ def fetch_actor_obligations_merged(
         active_only=False,
     )
     merged: dict[str, tuple[Any, ...]] = {str(r[0]): r for r in base_rows}
+    base_ob_ids = list(merged.keys())
 
     cur.execute(
         """
@@ -600,9 +601,13 @@ def fetch_actor_obligations_merged(
            AND branch_id = %s
            AND company_id = %s
            AND updated_commit_seq <= %s
-           AND (owner_id = %s OR requester_id = %s)
+           AND (
+               owner_id = %s
+               OR requester_id = %s
+               OR obligation_id = ANY(%s::text[])
+           )
         """,
-        (slot_id, bid, company_id, snapshot_seq, actor_id, actor_id),
+        (slot_id, bid, company_id, snapshot_seq, actor_id, actor_id, base_ob_ids),
     )
     for r in cur.fetchall():
         raw_state = str(r[5])
@@ -626,7 +631,12 @@ def fetch_actor_obligations_merged(
             dict(r[9]) if isinstance(r[9], dict) else None,
         )
 
-    out = [row for row in merged.values() if not active_only or row[5] in ("open", "waiting")]
+    out = [
+        row
+        for row in merged.values()
+        if (row[1] == actor_id or row[2] == actor_id)
+        and (not active_only or row[5] in ("open", "waiting"))
+    ]
     out.sort(key=lambda r: (r[6] is None, r[6] or as_of, r[0]))
     return out
 

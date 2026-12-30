@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import ast
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from pgcompany.contracts.branch import MAX_BRANCH_ID_LENGTH, OVERLAY_SLOT_COUNT, BranchScope
-from pgcompany.contracts.kernel import UnsupportedBranchError
-from pgcompany.store import _overlay_reads, overlay_adapter
+from pgcompany.contracts.kernel import (
+    CommandConflictError,
+    CompanyNotWritableError,
+    UnsupportedBranchError,
+    VersionConflictError,
+)
+from pgcompany.store import _overlay_reads, _overlay_writes, overlay_adapter
 from pgcompany.store.overlay_adapter import OVERLAY_TABLES, OverlayStoreAdapter
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -90,3 +96,48 @@ def test_overlay_store_modules_have_zero_domains_or_path_b_dependencies() -> Non
                 for alias in node.names:
                     for bad in forbidden:
                         assert not alias.name.startswith(bad), f"{p.name} imported {alias.name}"
+
+
+def test_validate_active_branch_registry_row_and_pipelined_versions_monotonic_meta() -> None:
+    cid = uuid.uuid4()
+    other_cid = uuid.uuid4()
+    br = BranchScope(base_company_id=cid, base_snapshot_seq=5, branch_id="br-1", slot_id=2)
+
+    with pytest.raises(CompanyNotWritableError, match="not registered"):
+        _overlay_reads.validate_active_branch_registry_row(None, company_id=cid, branch=br)
+    with pytest.raises(CommandConflictError, match="bound to"):
+        _overlay_reads.validate_active_branch_registry_row(
+            (other_cid, 5, 5, "active"), company_id=cid, branch=br
+        )
+    with pytest.raises(CommandConflictError, match="bound to"):
+        _overlay_reads.validate_active_branch_registry_row(
+            (cid, 4, 5, "active"), company_id=cid, branch=br
+        )
+    with pytest.raises(CompanyNotWritableError, match="released"):
+        _overlay_reads.validate_active_branch_registry_row(
+            (cid, 5, 6, "released"), company_id=cid, branch=br
+        )
+    assert (
+        _overlay_reads.validate_active_branch_registry_row(
+            (cid, 5, 7, "active"), company_id=cid, branch=br
+        )
+        == 7
+    )
+
+    t1 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 11, 10, 10, 0, tzinfo=UTC)
+    in_br, prev_avail = _overlay_writes.validate_pipelined_expected_versions(
+        version_rows=[
+            ("doc:a", 2, 0, t2),
+            ("doc:b", 1, 1, t1),
+        ],
+        expected_versions={"doc:a": 2, "doc:b": 1, "doc:new": 0},
+    )
+    assert in_br == {"doc:a"}
+    assert prev_avail == {"doc:a": t2, "doc:b": t1}
+
+    with pytest.raises(VersionConflictError):
+        _overlay_writes.validate_pipelined_expected_versions(
+            version_rows=[("doc:a", 2, 0, t2)],
+            expected_versions={"doc:a": 1},
+        )

@@ -27,7 +27,32 @@ from pgcompany.contracts.kernel import (
     ReservationConflictError,
     ReservationSpec,
 )
+from pgcompany.store import _overlay_reads
 from pgcompany.store._overlay_writes import require_branch_id
+
+
+def lock_and_verify_active_branch(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    branch: BranchScope,
+) -> None:
+    """Lock ``branch_overlay_registry`` row (canonical lock order #1) and verify ``active``."""
+    bid = require_branch_id(branch)
+    cur.execute(
+        """
+        SELECT base_company_id, base_snapshot_seq, current_commit_seq, status
+          FROM branch_overlay_registry
+         WHERE slot_id = %s AND branch_id = %s
+           FOR KEY SHARE
+        """,
+        (branch.slot_id, bid),
+    )
+    _overlay_reads.validate_active_branch_registry_row(
+        cur.fetchone(),
+        company_id=company_id,
+        branch=branch,
+    )
 
 
 def cancel_branch_reservations(
@@ -364,6 +389,7 @@ def insert_branch_rejected_action(
     branch: BranchScope,
 ) -> None:
     bid = require_branch_id(branch)
+    lock_and_verify_active_branch(cur, company_id=company_id, branch=branch)
     cur.execute(
         """
         INSERT INTO branch_action_ledger (
@@ -402,6 +428,7 @@ def insert_branch_visibility_receipt(
     branch: BranchScope,
 ) -> None:
     bid = require_branch_id(branch)
+    lock_and_verify_active_branch(cur, company_id=company_id, branch=branch)
     cur.execute(
         """
         INSERT INTO branch_visibility_receipts (

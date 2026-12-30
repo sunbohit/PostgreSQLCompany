@@ -29,6 +29,7 @@ from pgcompany.contracts.kernel import (
     UnsupportedBranchError,
     VersionConflictError,
 )
+from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.store import _overlay_reads, _overlay_tool_reads
 
 OVERLAY_BASE_ALLOWED_STATES: tuple[str, ...] = (
@@ -147,226 +148,31 @@ def validate_pipelined_expected_versions(
     *,
     version_rows: Sequence[tuple[Any, ...]],
     expected_versions: dict[str, int],
-) -> set[str]:
-    """Verify optimistic locking on pipelined merged version rows; return in-branch IDs."""
+) -> tuple[set[str], dict[str, datetime]]:
+    """Verify optimistic locking on pipelined merged version rows.
+
+    Returns ``(in_branch_ids, prev_available_at_by_eid)`` so ``apply_branch_entity_writes``
+    can both skip unnecessary ``UPDATE``s and enforce ``available_at >= prev_available_at``
+    with zero extra round-trips.
+    """
     if not expected_versions:
-        return set()
+        return set(), {}
     actual_versions: dict[str, int] = {}
     in_branch_ids: set[str] = set()
+    prev_available_at_by_eid: dict[str, datetime] = {}
     for r in version_rows:
         eid = str(r[0])
         actual_versions[eid] = int(r[1])
         if int(r[2]) == 0:
             in_branch_ids.add(eid)
+        if len(r) > 3 and isinstance(r[3], datetime):
+            prev_available_at_by_eid[eid] = r[3]
     for eid in sorted(expected_versions.keys()):
         exp = expected_versions[eid]
         act = actual_versions.get(eid, 0)
         if act != exp:
             raise VersionConflictError(eid, exp, act)
-    return in_branch_ids
-
-
-def verify_base_company_and_lock_branch(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    worker_epoch: int,
-    branch: BranchScope,
-) -> int:
-    """Verify frozen base company without locking ``companies``, then lock ONLY the branch row."""
-    if branch.branch_id is None:
-        raise ValueError("Expected isolated BranchScope with non-None branch_id")
-
-    # Plain SELECT (zero FOR UPDATE lock on companies -> 64+ concurrent rollouts never contend!)
-    cur.execute(
-        """
-        SELECT current_epoch, lifecycle_state, current_commit_seq
-          FROM companies
-         WHERE company_id = %s
-        """,
-        (company_id,),
-    )
-    crow = cur.fetchone()
-    if crow is None:
-        raise CompanyNotWritableError(f"Base company {company_id} does not exist")
-    cur_epoch = int(crow[0])
-    lifecycle = str(crow[1])
-    base_live_seq = int(crow[2])
-
-    if cur_epoch != worker_epoch:
-        raise StaleEpochError(company_id, worker_epoch, cur_epoch)
-    if lifecycle not in OVERLAY_BASE_ALLOWED_STATES:
-        raise CompanyNotWritableError(
-            f"Base company {company_id} is in lifecycle_state={lifecycle!r}; cannot branch overlay"
-        )
-    if branch.base_snapshot_seq > base_live_seq:
-        raise CompanyNotWritableError(
-            f"BranchScope.base_snapshot_seq={branch.base_snapshot_seq} exceeds "
-            f"base current_commit_seq={base_live_seq}"
-        )
-
-    # Ensure branch registry row exists AND acquire row lock in ONE single round-trip!
-    cur.execute(
-        """
-        INSERT INTO branch_overlay_registry (
-            slot_id, branch_id, base_company_id, base_snapshot_seq, current_commit_seq, status
-        )
-        VALUES (%s, %s, %s, %s, %s, 'active')
-        ON CONFLICT (slot_id, branch_id)
-        DO UPDATE SET updated_at = now()
-        RETURNING base_company_id, base_snapshot_seq, current_commit_seq, status
-        """,
-        (
-            branch.slot_id,
-            branch.branch_id,
-            company_id,
-            branch.base_snapshot_seq,
-            branch.base_snapshot_seq,
-        ),
-    )
-    brow = cur.fetchone()
-    if brow is None:
-        raise CompanyNotWritableError(f"Failed to lock branch {branch.branch_id!r}")
-    reg_company, reg_seq, reg_cur_seq, reg_status = (
-        brow[0],
-        int(brow[1]),
-        int(brow[2]),
-        str(brow[3]),
-    )
-    if reg_company != company_id or reg_seq != branch.base_snapshot_seq:
-        raise CommandConflictError(
-            f"Branch ({branch.slot_id}, {branch.branch_id!r}) is bound to "
-            f"({reg_company}, seq={reg_seq}), not ({company_id}, seq={branch.base_snapshot_seq})"
-        )
-    if reg_status != "active":
-        raise CompanyNotWritableError(
-            f"Branch {branch.branch_id!r} in slot {branch.slot_id} is already {reg_status!r}"
-        )
-    return reg_cur_seq
-
-
-def fetch_existing_branch_receipt(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    command_id: str,
-    payload_sha256: str,
-    branch: BranchScope,
-) -> CommandReceipt | None:
-    """Check idempotency in ``branch_command_receipts`` (and base receipts <= base_seq)."""
-    bid = require_branch_id(branch)
-    cur.execute(
-        """
-        SELECT payload_sha256, status, commit_seq, error_code, result_json
-          FROM (
-              SELECT 0 AS prio, payload_sha256, status, commit_seq, error_code, result_json
-                FROM branch_command_receipts
-               WHERE slot_id = %s AND branch_id = %s AND company_id = %s AND command_id = %s
-              UNION ALL
-              SELECT 1 AS prio, payload_sha256, status, commit_seq, error_code, result_json
-                FROM command_receipts
-               WHERE company_id = %s AND command_id = %s
-                 AND (commit_seq IS NULL OR commit_seq <= %s)
-          ) merged
-         ORDER BY prio ASC
-         LIMIT 1
-        """,
-        (
-            branch.slot_id,
-            bid,
-            company_id,
-            command_id,
-            company_id,
-            command_id,
-            branch.base_snapshot_seq,
-        ),
-    )
-    row = cur.fetchone()
-    if row is None:
-        return None
-    stored_digest = str(row[0])
-    if stored_digest != payload_sha256:
-        raise CommandConflictError(
-            f"Command ID {command_id!r} already committed with digest {stored_digest}, "
-            f"cannot reuse for different payload digest {payload_sha256}"
-        )
-    result_json: dict[str, Any] = dict(row[4]) if isinstance(row[4], dict) else {}
-    return CommandReceipt(
-        company_id=company_id,
-        command_id=command_id,
-        payload_sha256=stored_digest,
-        status=row[1],
-        commit_seq=int(row[2]) if row[2] is not None else None,
-        error_code=str(row[3]) if row[3] is not None else None,
-        event_ordinals=tuple(int(x) for x in result_json.get("event_ordinals", ())),
-        written_versions={
-            str(k): int(v) for k, v in (result_json.get("written_versions") or {}).items()
-        },
-        result=result_json,
-        replayed=True,
-    )
-
-
-def verify_branch_expected_versions(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    expected_versions: dict[str, int],
-    branch: BranchScope,
-) -> tuple[dict[str, int], set[str]]:
-    """Verify optimistic locking over merged ``base(base_seq) ⊕ branch_entity_versions``.
-
-    Returns ``(actual_versions, existing_in_branch_ids)`` in ONE single round-trip.
-    """
-    if not expected_versions:
-        return {}, set()
-    bid = require_branch_id(branch)
-    ordered_ids = sorted(expected_versions.keys())
-
-    cur.execute(
-        """
-        SELECT DISTINCT ON (entity_id) entity_id, version, prio
-          FROM (
-              SELECT 0 AS prio, entity_id, version
-                FROM branch_entity_versions
-               WHERE slot_id = %s
-                 AND branch_id = %s
-                 AND company_id = %s
-                 AND entity_id = ANY(%s)
-                 AND superseded_seq IS NULL
-              UNION ALL
-              SELECT 1 AS prio, entity_id, version
-                FROM entity_versions
-               WHERE company_id = %s
-                 AND entity_id = ANY(%s)
-                 AND commit_seq <= %s
-          ) merged
-         ORDER BY entity_id ASC, prio ASC, version DESC
-        """,
-        (
-            branch.slot_id,
-            bid,
-            company_id,
-            ordered_ids,
-            company_id,
-            ordered_ids,
-            branch.base_snapshot_seq,
-        ),
-    )
-    actual_versions: dict[str, int] = {}
-    in_branch_ids: set[str] = set()
-    for r in cur.fetchall():
-        eid = str(r[0])
-        actual_versions[eid] = int(r[1])
-        if int(r[2]) == 0:
-            in_branch_ids.add(eid)
-
-    for eid in ordered_ids:
-        exp = expected_versions[eid]
-        act = actual_versions.get(eid, 0)
-        if act != exp:
-            raise VersionConflictError(eid, exp, act)
-    return actual_versions, in_branch_ids
+    return in_branch_ids, prev_available_at_by_eid
 
 
 def advance_branch_commit_seq(
@@ -398,6 +204,7 @@ def apply_branch_entity_writes(
     commit_seq: int,
     branch: BranchScope,
     existing_in_branch_ids: set[str] | None = None,
+    prev_available_at_by_eid: dict[str, datetime] | None = None,
 ) -> dict[str, int]:
     """Write entity updates/tombstones to ``branch_entity_versions`` & ``branch_search_chunks``."""
     bid = require_branch_id(branch)
@@ -405,6 +212,13 @@ def apply_branch_entity_writes(
     ordered_writes = sorted(command.entity_writes, key=lambda w: w.entity_id)
 
     for ew in ordered_writes:
+        if prev_available_at_by_eid is not None and ew.entity_id in prev_available_at_by_eid:
+            prev_avail = prev_available_at_by_eid[ew.entity_id]
+            if ew.available_at < prev_avail:
+                raise CommandConflictError(
+                    f"branch_entity_versions available_at must be monotonic non-decreasing for "
+                    f"{ew.entity_id!r} ({ew.available_at.isoformat()} < {prev_avail.isoformat()})"
+                )
         raw_path = ew.metadata.get("path")
         if (
             not ew.is_deleted
@@ -555,6 +369,138 @@ def apply_branch_entity_writes(
     return written_versions
 
 
+def invalidate_branch_actor_memories_for_lost_access(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    actor_id: str,
+    current_tokens: Sequence[int],
+    commit_seq: int,
+    effective_at: datetime,
+    branch: BranchScope,
+) -> int:
+    """Write branch-local ``strict_revoke`` tombstones for memories losing container access."""
+    bid = require_branch_id(branch)
+    cur.execute(
+        """
+        SELECT memory_id, memory_kind, content_text, confidence,
+               observed_seq, observed_at, source_entity_refs, metadata_json
+          FROM branch_actor_memories
+         WHERE slot_id = %s AND branch_id = %s AND company_id = %s
+           AND actor_id = %s
+           AND invalidated_at_seq IS NULL
+           AND cardinality(source_entity_refs) > 0
+        UNION ALL
+        SELECT am.memory_id, am.memory_kind, am.content_text, am.confidence,
+               am.observed_seq, am.observed_at, am.source_entity_refs, am.metadata_json
+          FROM actor_memories am
+         WHERE am.company_id = %s
+           AND am.actor_id = %s
+           AND am.observed_seq <= %s
+           AND (am.invalidated_at_seq IS NULL OR am.invalidated_at_seq > %s)
+           AND cardinality(am.source_entity_refs) > 0
+           AND NOT EXISTS (
+               SELECT 1 FROM branch_actor_memories bm
+                WHERE bm.slot_id = %s AND bm.branch_id = %s
+                  AND bm.company_id = am.company_id
+                  AND bm.actor_id = am.actor_id
+                  AND bm.memory_id = am.memory_id
+           )
+        """,
+        (
+            branch.slot_id,
+            bid,
+            company_id,
+            actor_id,
+            company_id,
+            actor_id,
+            branch.base_snapshot_seq,
+            branch.base_snapshot_seq,
+            branch.slot_id,
+            bid,
+        ),
+    )
+    mem_rows = cur.fetchall()
+    if not mem_rows:
+        return 0
+
+    all_ref_ids = sorted({str(eid) for r in mem_rows for eid in (r[6] or ())})
+    if not all_ref_ids:
+        return 0
+
+    cur.execute(
+        """
+        SELECT DISTINCT ON (entity_id) entity_id, is_deleted, acl_tokens
+          FROM (
+              SELECT 0 AS prio, entity_id, version, is_deleted, acl_tokens
+                FROM branch_entity_versions
+               WHERE slot_id = %s AND branch_id = %s AND company_id = %s
+                 AND entity_id = ANY(%s) AND superseded_seq IS NULL
+              UNION ALL
+              SELECT 1 AS prio, entity_id, version, is_deleted, acl_tokens
+                FROM entity_versions
+               WHERE company_id = %s AND entity_id = ANY(%s) AND commit_seq <= %s
+          ) merged
+         ORDER BY entity_id ASC, prio ASC, version DESC
+        """,
+        (
+            branch.slot_id,
+            bid,
+            company_id,
+            all_ref_ids,
+            company_id,
+            all_ref_ids,
+            branch.base_snapshot_seq,
+        ),
+    )
+    tok_set = {int(t) for t in current_tokens}
+    lost_refs: set[str] = set()
+    for hr in cur.fetchall():
+        row_toks = {int(t) for t in (hr[2] or ())}
+        if bool(hr[1]) or not (row_toks & tok_set):
+            lost_refs.add(str(hr[0]))
+
+    if not lost_refs:
+        return 0
+
+    invalidated = 0
+    for r in mem_rows:
+        refs = [str(e) for e in (r[6] or ())]
+        if not (set(refs) & lost_refs):
+            continue
+        cur.execute(
+            """
+            INSERT INTO branch_actor_memories (
+                slot_id, branch_id, company_id, actor_id, memory_id, memory_kind,
+                content_text, confidence, observed_seq, observed_at, source_entity_refs,
+                invalidated_at_seq, invalidated_at_time, metadata_json
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (slot_id, branch_id, actor_id, memory_id)
+            DO UPDATE SET
+                invalidated_at_seq = EXCLUDED.invalidated_at_seq,
+                invalidated_at_time = EXCLUDED.invalidated_at_time
+            """,
+            (
+                branch.slot_id,
+                bid,
+                company_id,
+                actor_id,
+                r[0],
+                str(r[1]),
+                str(r[2]),
+                r[3],
+                int(r[4]),
+                r[5],
+                refs,
+                commit_seq,
+                effective_at,
+                Jsonb(dict(r[7]) if isinstance(r[7], dict) else {}),
+            ),
+        )
+        invalidated += 1
+    return invalidated
+
+
 def apply_branch_group_memberships(
     cur: psycopg.Cursor[Any],
     *,
@@ -562,6 +508,7 @@ def apply_branch_group_memberships(
     commit_seq: int,
     writes: Sequence[GroupMembershipWrite],
     branch: BranchScope,
+    memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
 ) -> None:
     bid = require_branch_id(branch)
     ordered = sorted(writes, key=lambda g: not g.is_active)
@@ -603,6 +550,49 @@ def apply_branch_group_memberships(
                 gmw.is_active,
                 gmw.role_in_group,
             ),
+        )
+
+    if memory_revocation_mode != "strict_revoke":
+        return
+
+    revoked_actors: dict[str, datetime] = {}
+    for gmw in ordered:
+        if gmw.is_active:
+            continue
+        if gmw.member_kind == "actor":
+            affected: tuple[str, ...] = (gmw.member_id,)
+        else:
+            affected = _overlay_reads.fetch_group_actor_members_merged(
+                cur,
+                company_id=company_id,
+                group_ids=(gmw.member_id,),
+                snapshot_seq=commit_seq,
+                as_of=gmw.available_at,
+                branch=branch,
+            )
+        for aid in affected:
+            prev_t = revoked_actors.get(aid)
+            if prev_t is None or gmw.available_at > prev_t:
+                revoked_actors[aid] = gmw.available_at
+
+    for aid in sorted(revoked_actors):
+        eff_at = revoked_actors[aid]
+        updated_tokens = _overlay_reads.resolve_branch_principal_tokens(
+            cur,
+            company_id=company_id,
+            principal_id=aid,
+            snapshot_seq=commit_seq,
+            as_of=eff_at,
+            branch=branch,
+        )
+        invalidate_branch_actor_memories_for_lost_access(
+            cur,
+            company_id=company_id,
+            actor_id=aid,
+            current_tokens=updated_tokens,
+            commit_seq=commit_seq,
+            effective_at=eff_at,
+            branch=branch,
         )
 
 

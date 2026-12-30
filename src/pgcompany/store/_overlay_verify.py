@@ -246,12 +246,14 @@ def fetch_branch_observed_terminal_state(
         for r in cur.fetchall():
             mutated_groups.append(MutatedGroupRef(str(r[0]), str(r[1]), str(r[2]), bool(r[3])))
 
-    # 5. Terminal entity states over base(eff_base_seq) ⊕ branch_entity_versions
+    # 5. Terminal entity states over base(eff_base_seq) ⊕ branch_entity_versions:
+    #    Only session-written commits bypass available_at <= as_of (matching verify_queries.py);
+    #    pre-existing future-effective branch versions never leak into an earlier as_of slice!
     terminal_entities: dict[str, TerminalEntityRow] = {}
     unique_targets = sorted(set(target_entity_ids))
     max_sess_seq = max(session_seqs) if session_seqs else snapshot_seq
+    sess_seq_list = list(session_seqs)
     if unique_targets:
-        # First take latest branch version <= max_sess_seq (including is_deleted=TRUE tombstones!)
         cur.execute(
             """
             SELECT DISTINCT ON (entity_id)
@@ -263,9 +265,10 @@ def fetch_branch_observed_terminal_state(
                AND company_id = %s
                AND entity_id = ANY(%s::text[])
                AND commit_seq <= %s
+               AND (commit_seq = ANY(%s::bigint[]) OR available_at <= %s)
              ORDER BY entity_id ASC, version DESC
             """,
-            (slot_id, bid, company_id, unique_targets, max_sess_seq),
+            (slot_id, bid, company_id, unique_targets, max_sess_seq, sess_seq_list, as_of),
         )
         for r in cur.fetchall():
             terminal_entities[str(r[0])] = TerminalEntityRow(
@@ -313,7 +316,7 @@ def fetch_branch_observed_terminal_state(
                     available_at=r[8],
                 )
 
-    # 6. Terminal obligations, edges, and reservations (base ⊕ branch)
+    # 6. Terminal obligations, edges, and reservations (base ⊕ branch, bounded by max_sess_seq)
     terminal_obligations: dict[str, TerminalObligationRow] = {}
     if target_obligation_ids:
         target_ob_list = sorted(set(target_obligation_ids))
@@ -324,18 +327,27 @@ def fetch_branch_observed_terminal_state(
               FROM branch_obligations
              WHERE slot_id = %s AND branch_id = %s AND company_id = %s
                AND obligation_id = ANY(%s::text[])
+               AND updated_commit_seq <= %s
             """,
-            (slot_id, bid, company_id, target_ob_list),
+            (slot_id, bid, company_id, target_ob_list, max_sess_seq),
         )
         for r in cur.fetchall():
+            raw_state = str(r[5])
+            raw_wit = int(r[6]) if r[6] is not None else None
+            if raw_wit is not None and raw_wit > max_sess_seq:
+                eff_state = "open" if raw_state in ("done", "cancelled", "missed") else raw_state
+                eff_wit_b: int | None = None
+            else:
+                eff_state = raw_state
+                eff_wit_b = raw_wit
             terminal_obligations[str(r[0])] = TerminalObligationRow(
                 obligation_id=str(r[0]),
                 owner_id=str(r[1]),
                 requester_id=str(r[2]) if r[2] is not None else None,
                 source_entity_id=str(r[3]) if r[3] is not None else None,
                 obligation_kind=str(r[4]),
-                state=str(r[5]),
-                witness_commit_seq=int(r[6]) if r[6] is not None else None,
+                state=eff_state,
+                witness_commit_seq=eff_wit_b,
             )
 
         rem_obs = [oid for oid in target_ob_list if oid not in terminal_obligations]
@@ -402,15 +414,20 @@ def fetch_branch_observed_terminal_state(
                AND edge_kind = ANY(%s::text[])
                AND dst_entity_id = ANY(%s::text[])
                AND commit_seq <= %s
+               AND (commit_seq = ANY(%s::bigint[]) OR available_at <= %s)
              ORDER BY src_entity_id ASC, edge_kind ASC, dst_entity_id ASC, commit_seq DESC
             """,
-            (slot_id, bid, company_id, srcs, kinds, dsts, max_sess_seq),
+            (slot_id, bid, company_id, srcs, kinds, dsts, max_sess_seq, sess_seq_list, as_of),
         )
         for r in cur.fetchall():
             ek = (str(r[0]), str(r[1]), str(r[2]))
             seen_edge_keys.add(ek)
             sup_seq = int(r[6]) if r[6] is not None else None
-            is_sup = sup_seq is not None and (sup_seq in session_seq_set or sup_seq <= max_sess_seq)
+            sup_av = r[7]
+            is_sup = sup_seq is not None and (
+                sup_seq in session_seq_set
+                or (sup_seq <= max_sess_seq and (sup_av is None or sup_av <= as_of))
+            )
             terminal_edges.append(
                 TerminalEdgeRow(ek[0], ek[1], ek[2], int(r[3]), r[4], bool(r[5]) and not is_sup)
             )
@@ -456,21 +473,25 @@ def fetch_branch_observed_terminal_state(
               FROM branch_resource_reservations
              WHERE slot_id = %s AND branch_id = %s AND company_id = %s
                AND resource_id = ANY(%s::text[])
+               AND created_commit_seq <= %s
              ORDER BY resource_id ASC, created_commit_seq ASC, reservation_id ASC
             """,
-            (slot_id, bid, company_id, res_list),
+            (slot_id, bid, company_id, res_list, max_sess_seq),
         )
         for r in cur.fetchall():
             branch_res_ids.add(r[0])
+            cseq_b = int(r[6]) if r[6] is not None else None
+            eff_act_b = True if (cseq_b is not None and cseq_b > max_sess_seq) else bool(r[4])
+            eff_cseq_b = None if (cseq_b is not None and cseq_b > max_sess_seq) else cseq_b
             terminal_reservations.append(
                 TerminalReservationRow(
                     reservation_id=r[0],
                     resource_id=str(r[1]),
                     activity_kind=str(r[2]),
                     owner_event_id=str(r[3]),
-                    is_active=bool(r[4]),
+                    is_active=eff_act_b,
                     created_commit_seq=int(r[5]),
-                    cancelled_commit_seq=int(r[6]) if r[6] is not None else None,
+                    cancelled_commit_seq=eff_cseq_b,
                 )
             )
         cur.execute(
@@ -549,14 +570,23 @@ def fetch_branch_observed_terminal_state(
             future_only.add(eid)
     cur.execute(
         """
-        SELECT DISTINCT entity_id
+        SELECT entity_id, MIN(commit_seq), MIN(available_at)
           FROM branch_entity_versions
          WHERE slot_id = %s AND branch_id = %s AND company_id = %s
+         GROUP BY entity_id
         """,
         (slot_id, bid, company_id),
     )
-    for (eid_raw,) in cur.fetchall():
-        all_existing.add(str(eid_raw))
+    for eid_raw, b_first_seq, b_first_avail in cur.fetchall():
+        eid = str(eid_raw)
+        was_in_base = eid in all_existing
+        all_existing.add(eid)
+        if (
+            not was_in_base
+            and eid not in session_written_eids
+            and (int(b_first_seq) > max_sess_seq or b_first_avail > as_of)
+        ):
+            future_only.add(eid)
     unauthorized_existing = (all_existing - authorized_eids) - session_written_eids
 
     cur.execute(

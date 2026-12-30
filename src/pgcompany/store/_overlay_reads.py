@@ -16,7 +16,11 @@ from uuid import UUID
 import psycopg
 
 from pgcompany.contracts.branch import BranchScope
-from pgcompany.contracts.kernel import UnsupportedBranchError
+from pgcompany.contracts.kernel import (
+    CommandConflictError,
+    CompanyNotWritableError,
+    UnsupportedBranchError,
+)
 from pgcompany.store import readonly, tool_queries
 
 
@@ -36,6 +40,57 @@ def _branch_key(branch: BranchScope) -> tuple[int, str, int]:
     if branch.branch_id is None:
         raise UnsupportedBranchError("Expected isolated BranchScope with non-None branch_id")
     return branch.slot_id, branch.branch_id, branch.base_snapshot_seq
+
+
+def fetch_branch_registry_row(
+    cur: psycopg.Cursor[Any],
+    *,
+    branch: BranchScope,
+) -> tuple[UUID, int, int, str] | None:
+    """Read ``(base_company_id, base_snapshot_seq, current_commit_seq, status)`` for a branch."""
+    slot_id, bid, _base_seq = _branch_key(branch)
+    cur.execute(
+        """
+        SELECT base_company_id, base_snapshot_seq, current_commit_seq, status
+          FROM branch_overlay_registry
+         WHERE slot_id = %s AND branch_id = %s
+        """,
+        (slot_id, bid),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    return (row[0], int(row[1]), int(row[2]), str(row[3]))
+
+
+def validate_active_branch_registry_row(
+    row: tuple[Any, ...] | None,
+    *,
+    company_id: UUID,
+    branch: BranchScope,
+) -> int:
+    """Fail closed unless ``row`` is an active registered branch matching ``branch``."""
+    _slot_id, bid, base_seq = _branch_key(branch)
+    if row is None:
+        raise CompanyNotWritableError(
+            f"Overlay branch {bid!r} in slot {branch.slot_id} is not registered"
+        )
+    reg_company, reg_seq, reg_cur_seq, reg_status = (
+        row[0],
+        int(row[1]),
+        int(row[2]),
+        str(row[3]),
+    )
+    if reg_company != company_id or reg_seq != base_seq:
+        raise CommandConflictError(
+            f"Branch ({branch.slot_id}, {bid!r}) is bound to "
+            f"({reg_company}, seq={reg_seq}), not ({company_id}, seq={base_seq})"
+        )
+    if reg_status != "active":
+        raise CompanyNotWritableError(
+            f"Branch {bid!r} in slot {branch.slot_id} is already {reg_status!r}"
+        )
+    return reg_cur_seq
 
 
 def resolve_branch_principal_tokens(

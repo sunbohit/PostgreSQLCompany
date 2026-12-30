@@ -433,8 +433,31 @@ def load_session_bootstrap_cur(
     *,
     company_id: UUID,
     principal_id: str,
+    branch: BranchScope | None = None,
+    snapshot_seq: int | None = None,
 ) -> tuple[str, ActorIdentity]:
-    """Load ``(domain_pack, ActorIdentity)`` using an existing read-only cursor."""
+    """Load ``(domain_pack, ActorIdentity)`` using an existing read-only cursor.
+
+    When an isolated ``branch`` is provided, verifies (locking ``branch_overlay_registry``
+    first) that the branch is registered, ``active``, bound to ``(company_id, base_snapshot_seq)``,
+    and that ``snapshot_seq`` lies within ``[base_snapshot_seq, current_commit_seq]``.
+    """
+    iso_branch = _overlay_reads.validate_branch_for_company(branch, company_id)
+    if iso_branch is not None:
+        reg_row = _overlay_reads.fetch_branch_registry_row(cur, branch=iso_branch)
+        reg_cur_seq = _overlay_reads.validate_active_branch_registry_row(
+            reg_row,
+            company_id=company_id,
+            branch=iso_branch,
+        )
+        if snapshot_seq is not None and not (
+            iso_branch.base_snapshot_seq <= snapshot_seq <= reg_cur_seq
+        ):
+            raise ValueError(
+                f"anchor.snapshot_seq={snapshot_seq} is outside isolated branch "
+                f"{iso_branch.branch_id!r} timeline "
+                f"[{iso_branch.base_snapshot_seq}, {reg_cur_seq}]"
+            )
     company_meta = tool_queries.fetch_company_tool_meta(cur, company_id=company_id)
     if company_meta is None:
         raise CompanyNotWritableError(f"Company {company_id} does not exist")
@@ -496,6 +519,15 @@ def execute_tool(
     with conn.transaction(), conn.cursor() as cur:
         with conn.pipeline():
             cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            c_branch = (
+                conn.execute(
+                    "SELECT base_company_id, base_snapshot_seq, current_commit_seq, status "
+                    "FROM branch_overlay_registry WHERE slot_id = %s AND branch_id = %s",
+                    (iso_branch.slot_id, iso_branch.branch_id),
+                )
+                if iso_branch is not None
+                else None
+            )
             c_meta = conn.execute(
                 "SELECT domain_pack, lifecycle_state, current_epoch, current_commit_seq "
                 "FROM companies WHERE company_id = %s",
@@ -505,6 +537,12 @@ def execute_tool(
                 "SELECT actor_id, actor_kind, display_name, role_title, timezone, "
                 "profile_json, is_active FROM actors WHERE company_id = %s AND actor_id = %s",
                 (request.company_id, request.actor_id),
+            )
+        if iso_branch is not None and c_branch is not None:
+            _overlay_reads.validate_active_branch_registry_row(
+                c_branch.fetchone(),
+                company_id=request.company_id,
+                branch=iso_branch,
             )
         meta_row = c_meta.fetchone()
         if meta_row is None:
@@ -683,7 +721,13 @@ def execute_tool(
             memory_revocation_mode=memory_revocation_mode,
             extra_result=persisted_extra,
         )
-    except VersionConflictError:
+    except (VersionConflictError, ReservationConflictError, PathConflictError) as exc:
+        if isinstance(exc, VersionConflictError):
+            err_code, err_msg = ERR_VERSION_CONFLICT, "Optimistic lock version conflict"
+        elif isinstance(exc, ReservationConflictError):
+            err_code, err_msg = ERR_RESERVATION_CONFLICT, "Resource reservation time range conflict"
+        else:
+            err_code, err_msg = ERR_PATH_CASE_CONFLICT, "Concurrent case-insensitive path conflict"
         if record_audit_on_reject:
             _record_rejected_audit(
                 conn,
@@ -691,7 +735,7 @@ def execute_tool(
                 actor_kind=actor.actor_kind,
                 canonical_tool_name=canonical_tool_name,
                 is_measurable_act=compiled.is_measurable_act,
-                error_code=ERR_VERSION_CONFLICT,
+                error_code=err_code,
                 branch=iso_branch,
             )
         return ToolExecutionReceipt(
@@ -701,54 +745,8 @@ def execute_tool(
             exposed_tool_name=exposed_tool_name,
             status="rejected",
             commit_seq=None,
-            error_code=ERR_VERSION_CONFLICT,
-            message="Optimistic lock version conflict",
-            result={},
-            replayed=False,
-        )
-    except ReservationConflictError:
-        if record_audit_on_reject:
-            _record_rejected_audit(
-                conn,
-                request=request,
-                actor_kind=actor.actor_kind,
-                canonical_tool_name=canonical_tool_name,
-                is_measurable_act=compiled.is_measurable_act,
-                error_code=ERR_RESERVATION_CONFLICT,
-                branch=iso_branch,
-            )
-        return ToolExecutionReceipt(
-            company_id=request.company_id,
-            command_id=request.command_id,
-            canonical_tool_name=canonical_tool_name,
-            exposed_tool_name=exposed_tool_name,
-            status="rejected",
-            commit_seq=None,
-            error_code=ERR_RESERVATION_CONFLICT,
-            message="Resource reservation time range conflict",
-            result={},
-            replayed=False,
-        )
-    except PathConflictError:
-        if record_audit_on_reject:
-            _record_rejected_audit(
-                conn,
-                request=request,
-                actor_kind=actor.actor_kind,
-                canonical_tool_name=canonical_tool_name,
-                is_measurable_act=compiled.is_measurable_act,
-                error_code=ERR_PATH_CASE_CONFLICT,
-                branch=iso_branch,
-            )
-        return ToolExecutionReceipt(
-            company_id=request.company_id,
-            command_id=request.command_id,
-            canonical_tool_name=canonical_tool_name,
-            exposed_tool_name=exposed_tool_name,
-            status="rejected",
-            commit_seq=None,
-            error_code=ERR_PATH_CASE_CONFLICT,
-            message="Concurrent case-insensitive path conflict",
+            error_code=err_code,
+            message=err_msg,
             result={},
             replayed=False,
         )

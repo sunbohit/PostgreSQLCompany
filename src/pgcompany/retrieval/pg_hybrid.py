@@ -50,6 +50,7 @@ from pgcompany.retrieval._query_compiler import (
     matches_exact_phrases,
     parse_search_query,
     score_visible_candidates_bm25,
+    tokenize_text,
 )
 from pgcompany.retrieval.port import RetrievalConfig
 from pgcompany.retrieval.rerank_client import (
@@ -603,19 +604,24 @@ class PgHybridRetriever:
                         candidates.pop(cid, None)
                         vec_scores.pop(cid, None)
 
-                query_terms = [t.lower() for t in parsed.all_highlight_tokens]
+                free_term_set = frozenset(parsed.free_terms)
                 for brow in branch_rows:
                     cand = _row_to_candidate(brow[:13])
                     if parsed.exact_phrase_token_seqs and not matches_exact_phrases(
                         cand.title_text, cand.chunk_text, parsed
                     ):
                         continue
-                    low_text = f"{cand.title_text}\n{cand.chunk_text}".lower()
-                    lex_hit = (not query_terms) or any(term in low_text for term in query_terms)
+                    cand_tokens = set(tokenize_text(cand.title_text)) | set(
+                        tokenize_text(cand.chunk_text)
+                    )
+                    lex_hit = bool(parsed.exact_phrase_token_seqs) or bool(
+                        free_term_set & cand_tokens
+                    )
                     sim = float(brow[13]) if brow[13] is not None else None
-                    if lex_hit or (sim is not None and sim > 0.0):
+                    vec_hit = sim is not None and sim >= self._config.min_vec_score
+                    if lex_hit or vec_hit:
                         candidates[cand.chunk_id] = cand
-                        if sim is not None and sim > 0.0:
+                        if vec_hit and sim is not None:
                             vec_scores[cand.chunk_id] = sim
 
             # Whole-envelope parent pruning (same ACL rule as observe.py): never leak

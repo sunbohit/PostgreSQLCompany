@@ -26,6 +26,7 @@ from psycopg import sql
 from pgcompany.contracts.branch import OVERLAY_SLOT_COUNT, BranchScope
 from pgcompany.contracts.kernel import (
     ActorKind,
+    CommandConflictError,
     CommandReceipt,
     CompanyNotWritableError,
     KernelCommand,
@@ -157,14 +158,14 @@ def commit_branch_command(
             c_vers = (
                 conn.execute(
                     """
-                    SELECT DISTINCT ON (entity_id) entity_id, version, prio
+                    SELECT DISTINCT ON (entity_id) entity_id, version, prio, available_at
                       FROM (
-                          SELECT 0 AS prio, entity_id, version
+                          SELECT 0 AS prio, entity_id, version, available_at
                             FROM branch_entity_versions
                            WHERE slot_id = %s AND branch_id = %s AND company_id = %s
                              AND entity_id = ANY(%s) AND superseded_seq IS NULL
                           UNION ALL
-                          SELECT 1 AS prio, entity_id, version
+                          SELECT 1 AS prio, entity_id, version, available_at
                             FROM entity_versions
                            WHERE company_id = %s AND entity_id = ANY(%s) AND commit_seq <= %s
                       ) merged
@@ -200,9 +201,11 @@ def commit_branch_command(
         if existing is not None:
             return existing
 
-        existing_in_branch_ids = _overlay_writes.validate_pipelined_expected_versions(
-            version_rows=c_vers.fetchall() if c_vers is not None else (),
-            expected_versions=command.expected_versions,
+        existing_in_branch_ids, prev_available_at_by_eid = (
+            _overlay_writes.validate_pipelined_expected_versions(
+                version_rows=c_vers.fetchall() if c_vers is not None else (),
+                expected_versions=command.expected_versions,
+            )
         )
 
         # 4. Advance per-branch monotonic commit_seq (starts at base_snapshot_seq)
@@ -215,6 +218,7 @@ def commit_branch_command(
             commit_seq=commit_seq,
             branch=iso,
             existing_in_branch_ids=existing_in_branch_ids,
+            prev_available_at_by_eid=prev_available_at_by_eid,
         )
         if command.group_membership_writes:
             _overlay_writes.apply_branch_group_memberships(
@@ -223,6 +227,7 @@ def commit_branch_command(
                 commit_seq=commit_seq,
                 writes=command.group_membership_writes,
                 branch=iso,
+                memory_revocation_mode=memory_revocation_mode,
             )
 
         if memory_revocation_mode == "strict_revoke":
@@ -259,12 +264,19 @@ def commit_branch_command(
 
         event_ordinals = tuple(range(len(command.events)))
         written_ob_ids = sorted({ob.obligation_id for ob in command.obligation_writes})
+        # Ephemeral frozen-company rollouts intentionally suppress sim_event_queue enqueueing
+        # so the frozen base company's discrete-event queue is never mutated.
         result_payload: dict[str, Any] = {
             "commit_seq": commit_seq,
             "event_ordinals": list(event_ordinals),
             "written_versions": written_versions,
             "written_obligation_ids": written_ob_ids,
             "outbox_count": 0,
+            **(
+                {"scheduled_events_suppressed": len(command.scheduled_events)}
+                if command.scheduled_events
+                else {}
+            ),
             **(
                 {"cancelled_reservation_count": cancelled_res_count}
                 if command.cancel_reservation_ids
@@ -488,7 +500,7 @@ class OverlayStoreAdapter:
 
     @staticmethod
     def release_branch(conn: psycopg.Connection[Any], branch: BranchScope) -> None:
-        """Mark one branch as ``'released'`` so it rejects any further writes."""
+        """Mark one branch as ``'released'`` (verifying ``base_company_id`` ownership)."""
         if not branch.is_isolated or branch.branch_id is None:
             return
         with conn.transaction(), conn.cursor() as cur:
@@ -496,10 +508,28 @@ class OverlayStoreAdapter:
                 """
                 UPDATE branch_overlay_registry
                    SET status = 'released', updated_at = now()
-                 WHERE slot_id = %s AND branch_id = %s
+                 WHERE slot_id = %s
+                   AND branch_id = %s
+                   AND base_company_id = %s
+                RETURNING status
                 """,
-                (branch.slot_id, branch.branch_id),
+                (branch.slot_id, branch.branch_id, branch.base_company_id),
             )
+            if cur.fetchone() is None:
+                cur.execute(
+                    """
+                    SELECT base_company_id
+                      FROM branch_overlay_registry
+                     WHERE slot_id = %s AND branch_id = %s
+                    """,
+                    (branch.slot_id, branch.branch_id),
+                )
+                owner = cur.fetchone()
+                if owner is not None and owner[0] != branch.base_company_id:
+                    raise CommandConflictError(
+                        f"Cannot release branch ({branch.slot_id}, {branch.branch_id!r}): "
+                        f"owned by company {owner[0]}, not {branch.base_company_id}"
+                    )
 
     @staticmethod
     def truncate_slot(
@@ -518,13 +548,9 @@ class OverlayStoreAdapter:
 
     @staticmethod
     def truncate_all_slots(conn: psycopg.Connection[Any], *, force: bool = False) -> None:
-        """O(1) ``TRUNCATE`` across all ``OVERLAY_SLOT_COUNT`` pre-created slots."""
-        with conn.transaction(), conn.cursor() as cur:
-            for sid in range(OVERLAY_SLOT_COUNT):
-                cur.execute(
-                    "SELECT pgcompany_truncate_overlay_slot(%s::int2, %s::boolean)",
-                    (sid, force),
-                )
+        """O(1) ``TRUNCATE`` across all ``OVERLAY_SLOT_COUNT`` slots via per-slot transactions."""
+        for sid in range(OVERLAY_SLOT_COUNT):
+            OverlayStoreAdapter.truncate_slot(conn, sid, force=force)
 
     @staticmethod
     def slot_stats(conn: psycopg.Connection[Any], slot_id: int) -> OverlaySlotStats:

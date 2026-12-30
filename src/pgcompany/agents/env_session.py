@@ -407,7 +407,11 @@ class LocalEnvSession:
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 domain_pack_id, actor = load_session_bootstrap_cur(
-                    cur, company_id=anchor.company_id, principal_id=anchor.principal_id
+                    cur,
+                    company_id=anchor.company_id,
+                    principal_id=anchor.principal_id,
+                    branch=branch,
+                    snapshot_seq=anchor.snapshot_seq,
                 )
                 visible_tools = self._registry.list_visible_tools(
                     domain_pack_id, actor, shell_profile=self._shell_profile
