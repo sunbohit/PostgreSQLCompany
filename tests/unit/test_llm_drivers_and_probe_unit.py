@@ -12,19 +12,26 @@ from typing import Any
 import httpx
 import pytest
 
-from pgcompany.contracts.config import LLMConfig, LLMProfileConfig, LLMProviderConfig
+from pgcompany.contracts.config import (
+    LLMConfig,
+    LLMPricingConfig,
+    LLMProfileConfig,
+    LLMProviderConfig,
+)
 from pgcompany.contracts.llm import (
     LLMMessage,
     LLMProtocolCapabilityError,
     LLMRequest,
     LLMToolCall,
     LLMTransientServerError,
+    LLMUsage,
 )
 from pgcompany.contracts.retrieval import EMBEDDING_DIMENSIONS
 from pgcompany.contracts.tools import ToolShellSpec
 from pgcompany.llm import LLMRegistry, run_profile_probe
 from pgcompany.llm.drivers._http import (
     _extract_safe_error_message,
+    compute_cost_usd,
     parse_retry_after,
     resolve_endpoint_url,
 )
@@ -295,6 +302,39 @@ def test_resolve_endpoint_url_errors_and_leading_slash_and_error_secret_redactio
     msg_plain = _extract_safe_error_message(resp_plain)
     assert fake_sk not in msg_plain
     assert "<REDACTED>" in msg_plain
+
+
+def test_pricing_cache_write_defaults_to_input_rate_and_rejects_underpricing() -> None:
+    """Azure/OpenAI Responses API reports non-zero cache_write_tokens on cold fills.
+
+    Omitting cache_write must bill cache_write_tokens at 1.0x input (never $0.00), while
+    explicitly setting cache_write < input when input > 0 fails closed at config parse time.
+    """
+    azure_pricing = LLMPricingConfig(input=2.0, cached_input=0.5, output=8.0)
+    assert azure_pricing.effective_cache_write == 2.0
+    assert azure_pricing.effective_cached_input == 0.5
+
+    cold_usage = LLMUsage(
+        input_tokens=2_181,
+        cached_tokens=0,
+        cache_write_tokens=2_178,
+        output_tokens=23,
+    )
+    # 3 uncached * $2 + 2178 cache_write * $2 + 23 out * $8 = $0.004546 (NOT $0.000190!)
+    assert compute_cost_usd(cold_usage, azure_pricing) == pytest.approx(0.004546)
+
+    # Omitting cached_input falls back conservatively to input rate
+    simple_pricing = LLMPricingConfig(input=2.0, output=8.0)
+    warm_usage = LLMUsage(input_tokens=1_000, cached_tokens=800, output_tokens=100)
+    assert compute_cost_usd(warm_usage, simple_pricing) == pytest.approx(0.0028)
+
+    # Anthropic explicit 1.25x cache_write rate works cleanly
+    anth_pricing = LLMPricingConfig(input=3.0, cached_input=0.3, cache_write=3.75, output=15.0)
+    assert anth_pricing.effective_cache_write == 3.75
+
+    # Accidentally passing cache_write=0.0 when input > 0 fails closed!
+    with pytest.raises(ValueError, match="TOTAL per-1M token rate"):
+        LLMPricingConfig(input=2.0, cached_input=0.5, cache_write=0.0, output=8.0)
 
 
 # ---------------------------------------------------------------------------

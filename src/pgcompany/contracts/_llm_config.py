@@ -171,12 +171,36 @@ class LLMProfileCapabilities(_StrictLLMModel):
 
 
 class LLMPricingConfig(_StrictLLMModel):
-    """Per-1M-token USD pricing including cached reads and Anthropic cache writes."""
+    """Per-1M-token USD TOTAL pricing including cached reads and cache writes.
+
+    ``cached_input`` and ``cache_write`` default to ``None``, which inherits ``input`` (exact
+    for OpenAI/Azure/vLLM implicit prefix caching where cache writes cost 1.0x ``input``).
+    Specify ``cache_write`` explicitly only when a vendor charges a distinct total write rate
+    (e.g. Anthropic 1.25x ``input``).
+    """
 
     input: float = Field(default=0.0, ge=0.0)
-    cached_input: float = Field(default=0.0, ge=0.0)
-    cache_write: float = Field(default=0.0, ge=0.0)
+    cached_input: float | None = Field(default=None, ge=0.0)
+    cache_write: float | None = Field(default=None, ge=0.0)
     output: float = Field(default=0.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_cache_write_rate(self) -> LLMPricingConfig:
+        if self.input > 0.0 and self.cache_write is not None and self.cache_write < self.input:
+            raise ValueError(
+                "pricing_per_1m_usd.cache_write is a TOTAL per-1M token rate (not an extra "
+                "surcharge) and cannot be lower than input when input > 0; omit cache_write "
+                "to bill cache-creation tokens at the standard input rate"
+            )
+        return self
+
+    @property
+    def effective_cached_input(self) -> float:
+        return self.input if self.cached_input is None else self.cached_input
+
+    @property
+    def effective_cache_write(self) -> float:
+        return self.input if self.cache_write is None else self.cache_write
 
 
 class LLMProfileConfig(_StrictLLMModel):

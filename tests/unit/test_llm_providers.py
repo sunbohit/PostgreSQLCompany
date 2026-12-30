@@ -142,7 +142,6 @@ def _base_llm_dict() -> dict[str, Any]:
                 "pricing_per_1m_usd": {
                     "input": 2.0,
                     "cached_input": 0.5,
-                    "cache_write": 0.0,
                     "output": 8.0,
                 },
                 "fallbacks": ["fallback_chat"],
@@ -160,7 +159,6 @@ def _base_llm_dict() -> dict[str, Any]:
                 "pricing_per_1m_usd": {
                     "input": 2.0,
                     "cached_input": 0.5,
-                    "cache_write": 0.0,
                     "output": 8.0,
                 },
             },

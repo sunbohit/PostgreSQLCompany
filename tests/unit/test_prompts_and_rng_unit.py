@@ -197,6 +197,7 @@ def test_packaged_prompt_quality_contracts_and_wait_marker_parsing() -> None:
         "VERSION_CONFLICT",
         "RESERVATION_CONFLICT",
         "obligations",
+        "close_obligation_id",
         "Subjective",
         "owner",
         "requester",

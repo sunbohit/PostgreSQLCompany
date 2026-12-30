@@ -218,8 +218,8 @@ def compute_cost_usd(usage: LLMUsage, pricing: LLMPricingConfig) -> float:
     """Compute exact estimated USD cost using normalized total/cached/cache_write/output tokens."""
     cost = (
         usage.uncached_input_tokens * pricing.input
-        + usage.cached_tokens * pricing.cached_input
-        + usage.cache_write_tokens * pricing.cache_write
+        + usage.cached_tokens * pricing.effective_cached_input
+        + usage.cache_write_tokens * pricing.effective_cache_write
         + usage.output_tokens * pricing.output
     ) / 1_000_000.0
     return round(max(0.0, cost), 8)
