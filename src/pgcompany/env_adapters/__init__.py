@@ -4,6 +4,11 @@ Strictly adheres to ``R6-PACKAGE-DECOUPLING``: imports ONLY ``pgcompany[core]`` 
 ``pgcompany.env_adapters`` (zero Path B simulation/Director/LLM/web dependencies).
 """
 
+from pgcompany.env_adapters._episode_manager import (
+    AsyncRLVREpisodeManager,
+    EpisodeManagerConfig,
+    GymProtocolError,
+)
 from pgcompany.env_adapters.counterfactual_factory import (
     CalibratedTaskCase,
     FailureFocus,
@@ -13,6 +18,12 @@ from pgcompany.env_adapters.counterfactual_factory import (
     build_counterfactual_tasks_for_company,
     extract_rl_tasks_from_company,
     screen_task_with_mutation_calibration,
+)
+from pgcompany.env_adapters.mcp_gateway import (
+    MCP_PROTOCOL_VERSION,
+    AsyncMCPClient,
+    MCPClientError,
+    MCPToolGateway,
 )
 from pgcompany.env_adapters.model_diagnostics import (
     FIVE_FAILURE_CATEGORIES,
@@ -28,6 +39,15 @@ from pgcompany.env_adapters.model_diagnostics import (
     evaluate_tasks_sync,
     summarize_diagnostic_outcomes,
 )
+from pgcompany.env_adapters.openenv_server import (
+    OPENENV_PROTOCOL_VERSION,
+    AsyncOpenEnvClient,
+    AsyncOpenEnvWSSession,
+    OpenEnvClientError,
+    OpenEnvServer,
+    OpenEnvServerConfig,
+    build_openenv_schema,
+)
 from pgcompany.env_adapters.procedural_synth import (
     DEFAULT_TCP0_BOUNDS,
     ProceduralSynthesisConfig,
@@ -37,6 +57,21 @@ from pgcompany.env_adapters.procedural_synth import (
     synthesize_light_companies,
     synthesize_one_light_company,
     verify_company_structural_closure,
+)
+from pgcompany.env_adapters.split_firewall import (
+    DecomposedRLVRReward,
+    ManifestFramework,
+    PairedParetoSummary,
+    ParetoObservation,
+    RegisteredTaskEntry,
+    ServiceAccessMode,
+    SplitProtectionError,
+    SplitTagFirewall,
+    TaskCatalog,
+    compute_paired_pareto_stats,
+    decompose_verification_reward,
+    export_rlvr_prompt_manifest,
+    normalize_split_tag,
 )
 from pgcompany.store.overlay_adapter import (
     OVERLAY_SLOT_COUNT,
@@ -48,31 +83,58 @@ from pgcompany.store.overlay_adapter import (
 __all__ = [
     "DEFAULT_TCP0_BOUNDS",
     "FIVE_FAILURE_CATEGORIES",
+    "MCP_PROTOCOL_VERSION",
+    "OPENENV_PROTOCOL_VERSION",
     "OVERLAY_SLOT_COUNT",
     "OVERLAY_TABLES",
+    "AsyncMCPClient",
+    "AsyncOpenEnvClient",
+    "AsyncOpenEnvWSSession",
+    "AsyncRLVREpisodeManager",
     "CalibratedTaskCase",
     "CrossDomainDiagnosticReport",
+    "DecomposedRLVRReward",
     "DiagnosticAgentRunner",
     "DiagnosticCategory",
     "DomainDiagnosticSummary",
+    "EpisodeManagerConfig",
     "FailureFocus",
     "FaultInjectingStubRunner",
     "GoldenStubRunner",
+    "GymProtocolError",
+    "MCPClientError",
+    "MCPToolGateway",
+    "ManifestFramework",
+    "OpenEnvClientError",
+    "OpenEnvServer",
+    "OpenEnvServerConfig",
     "OverlaySlotStats",
     "OverlayStoreAdapter",
+    "PairedParetoSummary",
+    "ParetoObservation",
     "ProceduralSynthesisConfig",
+    "RegisteredTaskEntry",
+    "ServiceAccessMode",
+    "SplitProtectionError",
+    "SplitTagFirewall",
     "StructuralClosureReport",
     "SynthesizedCompany",
     "SynthesizedScenarioAnchors",
+    "TaskCatalog",
     "TaskDiagnosticOutcome",
     "TaskSourceKind",
     "TaskSynthesisBatch",
     "build_counterfactual_tasks_for_batch",
     "build_counterfactual_tasks_for_company",
+    "build_openenv_schema",
     "classify_task_failure",
+    "compute_paired_pareto_stats",
+    "decompose_verification_reward",
     "evaluate_tasks_async",
     "evaluate_tasks_sync",
+    "export_rlvr_prompt_manifest",
     "extract_rl_tasks_from_company",
+    "normalize_split_tag",
     "screen_task_with_mutation_calibration",
     "summarize_diagnostic_outcomes",
     "synthesize_light_companies",
