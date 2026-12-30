@@ -10,6 +10,9 @@ concurrency:
   group: ci-pg-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  UV_EXCLUDE_NEWER: "2026-12-30T23:59:59Z"
+
 jobs:
   pg17-integration:
     runs-on: ubuntu-latest

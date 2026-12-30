@@ -180,17 +180,32 @@ def _check_imports_for_module(
                     )
                 )
 
-            # Rule 2: agents/ must not import store/
-            if top_layer == "agents" and _matches_prefix(target, "pgcompany.store"):
-                findings.append(
-                    Finding(
-                        "ERROR",
-                        rel_file,
-                        lineno,
-                        "R2-AGENTS-NO-STORE",
-                        f"agents/ must not import '{target}' (use simulation.observe() only)",
+            # Rule 2: agents/ must not import store/ or raw HTTP/LLM/web transport SDKs
+            if top_layer == "agents":
+                root_pkg = target.split(".")[0]
+                if _matches_prefix(target, "pgcompany.store"):
+                    findings.append(
+                        Finding(
+                            "ERROR",
+                            rel_file,
+                            lineno,
+                            "R2-AGENTS-NO-STORE",
+                            f"agents/ must not import '{target}' (use simulation.observe() only)",
+                        )
                     )
-                )
+                elif root_pkg in (_LLM_TRANSPORT_THIRD_PARTY | _HEAVY_PLATFORM_THIRD_PARTY):
+                    findings.append(
+                        Finding(
+                            "ERROR",
+                            rel_file,
+                            lineno,
+                            "R2-AGENTS-NO-TRANSPORT",
+                            (
+                                f"agents/ must not import transport/web package '{target}' "
+                                "(route all LLM calls through pgcompany.contracts.llm.LLMProvider)"
+                            ),
+                        )
+                    )
 
             # Rule 3: evaluation/ must not import kernel/ or non-readonly store/ modules
             if top_layer == "evaluation" and (

@@ -196,8 +196,14 @@ def scan_initial_spool_state(
     object_store: LogObjectStore,
     writer_id: str,
     boot_stamp: str,
+    resume_remote_seq: bool = False,
 ) -> tuple[int, dict[Path, SealedSpoolMeta], dict[UUID, int], int]:
-    """One-time boot scan for O(1) hot-path accounting and fixed-boot_stamp seq resume."""
+    """One-time boot scan for O(1) hot-path accounting and optional fixed-boot_stamp seq resume.
+
+    By default (``resume_remote_seq=False``), strictly scans ONLY local ``spool_dir`` to honor
+    ``store_map.py``'s ``download_on_boot=False`` invariant and avoid full-bucket remote
+    ``ListObjectsV2`` on every worker boot with a fresh random ``boot_stamp``.
+    """
     total = 0
     sealed_index: dict[Path, SealedSpoolMeta] = {}
     next_seq: dict[UUID, int] = {}
@@ -245,15 +251,20 @@ def scan_initial_spool_state(
                 sealed_order=order_counter,
             )
 
-    # Best-effort remote seq resume for callers reusing a fixed boot_stamp across restarts
-    try:
-        remote_keys = object_store.list_segments()
-    except Exception:
-        remote_keys = ()
-    for rel_path in remote_keys:
-        parsed = SegmentKey.parse(rel_path)
-        if parsed is not None and parsed.writer_id == writer_id and parsed.boot_stamp == boot_stamp:
-            next_seq[parsed.company_id] = max(next_seq.get(parsed.company_id, 0), parsed.seq)
+    # Optional best-effort remote seq resume ONLY when explicitly reusing a fixed boot_stamp
+    if resume_remote_seq:
+        try:
+            remote_keys = object_store.list_segments()
+        except Exception:
+            remote_keys = ()
+        for rel_path in remote_keys:
+            parsed = SegmentKey.parse(rel_path)
+            if (
+                parsed is not None
+                and parsed.writer_id == writer_id
+                and parsed.boot_stamp == boot_stamp
+            ):
+                next_seq[parsed.company_id] = max(next_seq.get(parsed.company_id, 0), parsed.seq)
 
     return total, sealed_index, next_seq, order_counter
 

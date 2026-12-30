@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from pgcompany.agents.env_session import LocalEnvSession
+from pgcompany.agents.env_session import EnvSession
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.llm import (
     LLMError,
@@ -32,9 +32,11 @@ from pgcompany.contracts.llm import (
     ReasoningEffort,
 )
 from pgcompany.contracts.observation import ObservationEnvelope
+from pgcompany.contracts.tools import ToolShellSpec
 from pgcompany.contracts.trajectory import (
     ActionProposal,
     InfraErrorInfo,
+    SessionStateSnapshot,
     StepOutcome,
 )
 from pgcompany.contracts.verification import StepMode, TaskAnchor
@@ -49,14 +51,74 @@ def _is_truncated_stop_reason(stop_reason: str) -> bool:
     return low in _TRUNCATED_STOP_REASONS or low.startswith("incomplete:")
 
 
+class AdapterEnvSession(EnvSession, Protocol):
+    """Structural session protocol satisfied by ``LocalEnvSession`` and Path A / offline fakes."""
+
+    @property
+    def system_prompt_text(self) -> str: ...
+
+    @property
+    def prefix_sha256(self) -> str: ...
+
+    @property
+    def visible_tools(self) -> tuple[ToolShellSpec, ...]: ...
+
+    @property
+    def done(self) -> bool: ...
+
+    async def reset(
+        self,
+        anchor: TaskAnchor,
+        branch: BranchScope | None = None,
+        step_mode: StepMode | None = None,
+    ) -> ObservationEnvelope: ...
+
+    def snapshot_state(self) -> SessionStateSnapshot: ...
+
+    def record_infra_error(self, infra: InfraErrorInfo, /) -> object: ...
+
+    def record_parse_error_turn(
+        self,
+        *,
+        raw_text: str,
+        tool_name: str,
+        raw_arguments_json: str,
+        error_message: str,
+        token_ids: tuple[int, ...] | None = None,
+        logprobs: tuple[float, ...] | None = None,
+    ) -> object: ...
+
+    def terminate_episode_without_response(
+        self,
+        reason: str,
+        *,
+        stop_reason: str | None = None,
+        token_ids: tuple[int, ...] | None = None,
+        logprobs: tuple[float, ...] | None = None,
+    ) -> object: ...
+
+
 class ContextBuilder(Protocol):
-    """Optional context/compaction seam for TC-12 (3-tier memory + stable prefix + compaction).
+    """Optional sync context/compaction seam for TC-12 (3-tier memory + prefix + compaction).
 
     Returns ``(optional_system_prefix_override, messages_for_turn)``; returning ``None`` for the
     first element reuses ``session.system_prompt_text`` unchanged.
     """
 
     def build_turn_context(
+        self,
+        *,
+        obs: ObservationEnvelope,
+        task_prompt: str,
+        history: Sequence[LLMMessage],
+        turn_number: int,
+    ) -> tuple[str | None, tuple[LLMMessage, ...]]: ...
+
+
+class AsyncContextBuilder(Protocol):
+    """Async context/compaction seam (used automatically when ``abuild_turn_context`` exists)."""
+
+    async def abuild_turn_context(
         self,
         *,
         obs: ObservationEnvelope,
@@ -181,7 +243,7 @@ class LLMDecisionAdapter:
         pinned: bool | None = None,
         max_turns: int = 12,
         max_parse_retries: int = 2,
-        context_builder: ContextBuilder | None = None,
+        context_builder: ContextBuilder | AsyncContextBuilder | None = None,
     ) -> None:
         if max_turns < 1:
             raise ValueError("LLMDecisionAdapter.max_turns must be >= 1")
@@ -197,11 +259,11 @@ class LLMDecisionAdapter:
         self._pinned = pinned
         self._max_turns = max_turns
         self._max_parse_retries = max_parse_retries
-        self._context_builder = context_builder
+        self._context_builder: ContextBuilder | AsyncContextBuilder | None = context_builder
 
     async def run_episode(
         self,
-        session: LocalEnvSession,
+        session: AdapterEnvSession,
         anchor: TaskAnchor,
         task_prompt: str,
         *,
@@ -226,12 +288,22 @@ class LLMDecisionAdapter:
             turn_tools = session.visible_tools
             turn_messages: tuple[LLMMessage, ...] = tuple(messages)
             if self._context_builder is not None:
-                sys_override, turn_messages = self._context_builder.build_turn_context(
-                    obs=current_obs,
-                    task_prompt=task_prompt,
-                    history=messages,
-                    turn_number=turn_num,
-                )
+                abuild = getattr(self._context_builder, "abuild_turn_context", None)
+                if callable(abuild):
+                    sys_override, turn_messages = await abuild(
+                        obs=current_obs,
+                        task_prompt=task_prompt,
+                        history=messages,
+                        turn_number=turn_num,
+                    )
+                else:
+                    sync_build = getattr(self._context_builder, "build_turn_context")  # noqa: B009
+                    sys_override, turn_messages = sync_build(
+                        obs=current_obs,
+                        task_prompt=task_prompt,
+                        history=messages,
+                        turn_number=turn_num,
+                    )
                 if sys_override is not None:
                     sys_prefix = sys_override
                 static_bundle = getattr(self._context_builder, "static_prefix", None)
@@ -490,7 +562,9 @@ class LLMDecisionAdapter:
 
 __all__ = [
     "AdapterCallTelemetry",
+    "AdapterEnvSession",
     "AdapterEpisodeResult",
+    "AsyncContextBuilder",
     "ContextBuilder",
     "LLMDecisionAdapter",
     "ParseErrorRecord",

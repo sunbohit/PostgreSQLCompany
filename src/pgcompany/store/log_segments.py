@@ -88,6 +88,7 @@ class LogSegmentWriter:
         object_store: LogObjectStore,
         writer_id: str,
         boot_stamp: str | None = None,
+        resume_remote_seq: bool | None = None,
         config: SpoolConfig | None = None,
         clock: ClockFn = time.monotonic,
         wall_now: WallNowFn = default_wall_now,
@@ -97,9 +98,11 @@ class LogSegmentWriter:
         self._spool_dir.mkdir(parents=True, exist_ok=True)
         self._object_store = object_store
         self._writer_id = validate_safe_segment_token(writer_id, "writer_id")
+        explicit_boot = boot_stamp is not None
         self._boot_stamp = validate_safe_segment_token(
             boot_stamp or default_boot_stamp(), "boot_stamp"
         )
+        should_resume_remote = explicit_boot if resume_remote_seq is None else resume_remote_seq
         self._cfg = config or SpoolConfig()
         self._clock = clock
         self._wall_now = wall_now
@@ -127,6 +130,7 @@ class LogSegmentWriter:
             object_store=self._object_store,
             writer_id=self._writer_id,
             boot_stamp=self._boot_stamp,
+            resume_remote_seq=should_resume_remote,
         )
 
     @classmethod
@@ -137,6 +141,7 @@ class LogSegmentWriter:
         object_store: LogObjectStore,
         writer_id: str,
         boot_stamp: str | None = None,
+        resume_remote_seq: bool | None = None,
         max_segment_bytes: int = DEFAULT_MAX_SEGMENT_BYTES,
         max_segment_age_seconds: float = DEFAULT_MAX_SEGMENT_AGE_SECONDS,
         clock: ClockFn = time.monotonic,
@@ -148,6 +153,7 @@ class LogSegmentWriter:
             object_store=object_store,
             writer_id=writer_id,
             boot_stamp=boot_stamp,
+            resume_remote_seq=resume_remote_seq,
             config=SpoolConfig(
                 max_segment_bytes=max_segment_bytes,
                 max_segment_age_seconds=max_segment_age_seconds,

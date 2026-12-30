@@ -543,15 +543,12 @@ class HierarchicalContextBuilder:
             compaction_res=compaction_res,
         )
 
-    def build_turn_context(
+    def _compute_turn_context_plan(
         self,
         *,
         obs: ObservationEnvelope,
-        task_prompt: str,
-        history: Sequence[LLMMessage],
         turn_number: int,
-    ) -> tuple[str | None, tuple[LLMMessage, ...]]:
-        """``ContextBuilder`` Protocol hook for ``LLMDecisionAdapter``."""
+    ) -> tuple[tuple[ObservedObligation, ...], str, bool, bool]:
         eff_obs = (
             tuple(self._obligations_fetcher(obs)) if self._obligations_fetcher is not None else ()
         )
@@ -564,31 +561,55 @@ class HierarchicalContextBuilder:
                 "obligations": [(o.obligation_id, o.state, o.witness_commit_seq) for o in eff_obs],
             }
         )
-
         if turn_number == 1:
             self._rendered_record_versions = {}
             self._rendered_memory_ids = set()
-            assembled = self.assemble(
-                obs=obs,
-                task_prompt=task_prompt,
-                dialog_history=(),
-                obligations=eff_obs,
-                append_dynamic_tail=True,
-                delta_mode=False,
-            )
-            self._last_tail_fingerprint = tail_fp
-            return self._static_prefix.system_text, assembled.messages
-
-        # Turn 2+: preserve prefix of quasi-stable history verbatim for KV Cache hits;
-        # append compact Dynamic Tail DELTA ONLY when authoritative state / clock changed!
+            return eff_obs, tail_fp, True, False
         state_changed = tail_fp != self._last_tail_fingerprint
+        return eff_obs, tail_fp, state_changed, True
+
+    def build_turn_context(
+        self,
+        *,
+        obs: ObservationEnvelope,
+        task_prompt: str,
+        history: Sequence[LLMMessage],
+        turn_number: int,
+    ) -> tuple[str | None, tuple[LLMMessage, ...]]:
+        """Sync ``ContextBuilder`` Protocol hook for ``LLMDecisionAdapter``."""
+        eff_obs, tail_fp, append_tail, delta_mode = self._compute_turn_context_plan(
+            obs=obs, turn_number=turn_number
+        )
         assembled = self.assemble(
             obs=obs,
             task_prompt=task_prompt,
-            dialog_history=history,
+            dialog_history=() if turn_number == 1 else history,
             obligations=eff_obs,
-            append_dynamic_tail=state_changed,
-            delta_mode=True,
+            append_dynamic_tail=append_tail,
+            delta_mode=delta_mode,
+        )
+        self._last_tail_fingerprint = tail_fp
+        return self._static_prefix.system_text, assembled.messages
+
+    async def abuild_turn_context(
+        self,
+        *,
+        obs: ObservationEnvelope,
+        task_prompt: str,
+        history: Sequence[LLMMessage],
+        turn_number: int,
+    ) -> tuple[str | None, tuple[LLMMessage, ...]]:
+        """Async ``ContextBuilder`` hook routing compaction through ``aassemble()``."""
+        eff_obs, tail_fp, append_tail, delta_mode = self._compute_turn_context_plan(
+            obs=obs, turn_number=turn_number
+        )
+        assembled = await self.aassemble(
+            obs=obs,
+            task_prompt=task_prompt,
+            dialog_history=() if turn_number == 1 else history,
+            obligations=eff_obs,
+            append_dynamic_tail=append_tail,
+            delta_mode=delta_mode,
         )
         self._last_tail_fingerprint = tail_fp
         return self._static_prefix.system_text, assembled.messages

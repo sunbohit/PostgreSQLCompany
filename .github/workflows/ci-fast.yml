@@ -10,6 +10,9 @@ concurrency:
   group: ci-fast-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  UV_EXCLUDE_NEWER: "2026-12-30T23:59:59Z"
+
 jobs:
   static-and-unit:
     runs-on: ubuntu-latest
@@ -30,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        extra: ["core", "env"]
+        extra: ["core", "env", "llm"]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
@@ -40,72 +43,61 @@ jobs:
         run: |
           uv venv --python 3.12 .venv-isolated
           uv pip install --python .venv-isolated/bin/python ".[${{ matrix.extra }}]"
-      - name: Verify clean imports and zero heavy platform dependencies
+      - name: Verify clean imports, CLI entrypoint, and zero dependency leakage
         run: |
           .venv-isolated/bin/python - <<'PY'
           import importlib
           import importlib.util
+          import pkgutil
+          import subprocess
 
-          # Heavy platform packages and HTTP LLM transport must NOT leak into [core] or [env]
-          for forbidden in ("fastapi", "uvicorn", "starlette", "httpx"):
-              assert importlib.util.find_spec(forbidden) is None, f"Unexpected dependency: {forbidden}"
+          extra = "${{ matrix.extra }}"
+          forbidden = ["fastapi", "uvicorn", "starlette", "pytest"]
+          if extra in ("core", "env"):
+              forbidden.append("httpx")
+          for pkg in forbidden:
+              assert importlib.util.find_spec(pkg) is None, f"Unexpected dependency in [{extra}]: {pkg}"
+          if extra == "llm":
+              assert importlib.util.find_spec("httpx") is not None, "pgcompany[llm] must install httpx"
 
-          modules = [
-              "pgcompany",
+          def walk_pkg(pkg_name: str) -> list[str]:
+              pkg = importlib.import_module(pkg_name)
+              found = [pkg_name]
+              pkg_path = getattr(pkg, "__path__", None)
+              if pkg_path is not None:
+                  for mod_info in pkgutil.walk_packages(pkg_path, prefix=f"{pkg_name}."):
+                      found.append(mod_info.name)
+              return found
+
+          modules: list[str] = ["pgcompany"]
+          for top in (
               "pgcompany.contracts",
-              "pgcompany.contracts.branch",
-              "pgcompany.contracts.config",
-              "pgcompany.contracts.evidence",
-              "pgcompany.contracts.hashing",
-              "pgcompany.contracts.kernel",
-              "pgcompany.contracts.llm",
-              "pgcompany.contracts.observation",
-              "pgcompany.contracts.retrieval",
-              "pgcompany.contracts.tools",
-              "pgcompany.contracts.trajectory",
-              "pgcompany.contracts.verification",
               "pgcompany.store",
-              "pgcompany.store.pool",
-              "pgcompany.store.cas",
-              "pgcompany.store.log_segments",
-              "pgcompany.store.store_map",
-              "pgcompany.store.readonly",
-              "pgcompany.store.tool_queries",
-              "pgcompany.store.verify_queries",
-              "pgcompany.store.kernel_repo",
-              "pgcompany.store.snapshot_fork",
               "pgcompany.kernel",
-              "pgcompany.kernel.acl",
-              "pgcompany.kernel.commit",
-              "pgcompany.kernel.domain_pack",
-              "pgcompany.kernel.memories",
-              "pgcompany.kernel.reservations",
-              "pgcompany.kernel.tool_compile",
-              "pgcompany.simulation.observe",
-              "pgcompany.evaluation.contract",
-              "pgcompany.evaluation.sql_verifier",
-              "pgcompany.evaluation.calibration",
-              "pgcompany.agents.env_session",
               "pgcompany.domains",
-              "pgcompany.domains.knowledge_collab",
-              "pgcompany.domains.knowledge_collab.pack",
-              "pgcompany.domains.knowledge_collab.shells",
-              "pgcompany.domains.software_eng",
-              "pgcompany.domains.software_eng.pack",
-              "pgcompany.domains.software_eng.shells",
               "pgcompany.retrieval",
-              "pgcompany.retrieval.port",
-              "pgcompany.retrieval.rerank_client",
-              "pgcompany.retrieval.embed_worker",
-              "pgcompany.retrieval.pg_hybrid",
-              "pgcompany.retrieval.record_reader",
-              "pgcompany.retrieval.evidence_bundle",
-              "pgcompany.retrieval.completeness",
-          ]
-          if "${{ matrix.extra }}" == "env":
-              modules.append("pgcompany.env_adapters")
+          ):
+              modules.extend(walk_pkg(top))
 
-          for mod in modules:
+          modules.extend(
+              [
+                  "pgcompany.simulation.observe",
+                  "pgcompany.agents.env_session",
+                  "pgcompany.evaluation.contract",
+                  "pgcompany.evaluation.sql_verifier",
+                  "pgcompany.evaluation._verifier_guards",
+                  "pgcompany.evaluation.calibration",
+              ]
+          )
+          if extra == "env":
+              modules.extend(walk_pkg("pgcompany.env_adapters"))
+          elif extra == "llm":
+              modules.extend(walk_pkg("pgcompany.llm"))
+
+          # Preserve order while deduplicating
+          unique_modules = list(dict.fromkeys(modules))
+          assert len(unique_modules) >= 35, f"Too few discovered modules: {len(unique_modules)}"
+          for mod in unique_modules:
               importlib.import_module(mod)
 
           # Verify ALL built-in DomainPacks boot cleanly with zero CRUD tools
@@ -119,7 +111,18 @@ jobs:
               for spec in pack.canonical_tools():
                   assert not is_forbidden_crud_tool_name(spec.canonical_name)
                   assert not is_forbidden_crud_tool_name(spec.default_shell.exposed_name)
-          print(f"Verified isolated import for pgcompany[${{ matrix.extra }}]: {len(modules)} modules OK")
+
+          if extra == "llm":
+              help_res = subprocess.run(
+                  [".venv-isolated/bin/pgcompany-llm-probe", "--help"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert help_res.returncode == 0, help_res.stderr
+              assert "--confirm-live" in help_res.stdout
+
+          print(f"Verified isolated import for pgcompany[{extra}]: {len(unique_modules)} modules OK")
           PY
 
   secret-scan:
@@ -129,10 +132,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Install pinned gitleaks CLI
+      - name: Install pinned gitleaks CLI (with SHA-256 verification)
         run: |
           GITLEAKS_VER="8.24.2"
+          GITLEAKS_SHA256="fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
           gitleaks version

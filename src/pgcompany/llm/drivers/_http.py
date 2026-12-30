@@ -23,6 +23,22 @@ from pgcompany.contracts.llm import (
 )
 
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}"), r"\1<REDACTED>"),
+    (
+        re.compile(r"(?i)((?:api[-_]?key|x-api-key|authorization)\s*[:=]\s*)\S+"),
+        r"\1<REDACTED>",
+    ),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{12,}\b"), "<REDACTED>"),
+)
+
+
+def _redact_error_snippet(text: str) -> str:
+    """Scrub echoed Bearer tokens / API keys before putting upstream text into ``LLMError``."""
+    redacted = text
+    for pattern, repl in _SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
 
 
 def resolve_endpoint_url(
@@ -115,17 +131,17 @@ def _extract_safe_error_message(resp: httpx.Response) -> str:
             if isinstance(err, dict):
                 msg = err.get("message") or err.get("code") or ""
                 if isinstance(msg, str) and msg.strip():
-                    return msg.strip()[:300]
+                    return _redact_error_snippet(msg.strip())[:300]
             if isinstance(err, str) and err.strip():
-                return err.strip()[:300]
+                return _redact_error_snippet(err.strip())[:300]
             top_msg = data.get("message") or data.get("detail")
             if isinstance(top_msg, str) and top_msg.strip():
-                return top_msg.strip()[:300]
+                return _redact_error_snippet(top_msg.strip())[:300]
     except ValueError:
         # Upstream returned plain text / HTML instead of JSON; fall back to bounded text snippet.
-        snippet = resp.text.strip().replace("\n", " ")[:240]
+        snippet = _redact_error_snippet(resp.text.strip().replace("\n", " "))[:240]
         return snippet or f"HTTP {resp.status_code}"
-    snippet = resp.text.strip().replace("\n", " ")[:240]
+    snippet = _redact_error_snippet(resp.text.strip().replace("\n", " "))[:240]
     return snippet or f"HTTP {resp.status_code}"
 
 

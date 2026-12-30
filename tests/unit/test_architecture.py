@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / "scripts" / "check_architecture.py"
+
+
+def _load_checker_module() -> Any:
+    spec = importlib.util.spec_from_file_location("pgc_check_architecture", CHECKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CHECKER_MOD = _load_checker_module()
 
 
 def _run_checker(root: Path) -> subprocess.CompletedProcess[str]:
@@ -36,6 +50,14 @@ def test_real_repository_passes_under_two_seconds() -> None:
     assert elapsed < 2.0, f"Architecture check took {elapsed:.2f}s (expected < 2.0s)"
 
 
+def test_cli_subprocess_exits_nonzero_on_violation(tmp_path: Path) -> None:
+    _write_py(tmp_path, "src/pgcompany/__init__.py", "")
+    _write_py(tmp_path, "src/pgcompany/agents/bad_httpx.py", "import httpx\n")
+    res = _run_checker(tmp_path)
+    assert res.returncode == 1
+    assert "R2-AGENTS-NO-TRANSPORT" in res.stderr
+
+
 @pytest.mark.parametrize(
     ("rel_path", "code", "expected_rule"),
     [
@@ -53,6 +75,26 @@ def test_real_repository_passes_under_two_seconds() -> None:
             "src/pgcompany/agents/bad_relative.py",
             "from ..store import writer\n",
             "R2-AGENTS-NO-STORE",
+        ),
+        (
+            "src/pgcompany/agents/bad_httpx.py",
+            "import httpx\n",
+            "R2-AGENTS-NO-TRANSPORT",
+        ),
+        (
+            "src/pgcompany/agents/bad_openai.py",
+            "from openai import AsyncOpenAI\n",
+            "R2-AGENTS-NO-TRANSPORT",
+        ),
+        (
+            "src/pgcompany/agents/bad_anthropic.py",
+            "import anthropic\n",
+            "R2-AGENTS-NO-TRANSPORT",
+        ),
+        (
+            "src/pgcompany/agents/bad_fastapi.py",
+            "from fastapi import APIRouter\n",
+            "R2-AGENTS-NO-TRANSPORT",
         ),
         (
             "src/pgcompany/evaluation/bad.py",
@@ -171,9 +213,10 @@ def test_architecture_violations_fail_hard(
 ) -> None:
     _write_py(tmp_path, "src/pgcompany/__init__.py", "")
     _write_py(tmp_path, rel_path, code)
-    res = _run_checker(tmp_path)
-    assert res.returncode == 1, f"Expected failure for {rel_path}, stdout={res.stdout}"
-    assert expected_rule in res.stderr
+    findings = _CHECKER_MOD.check_repository(tmp_path)
+    errors = [f for f in findings if f.severity == "ERROR"]
+    assert errors, f"Expected failure for {rel_path}, got 0 errors"
+    assert any(f.rule == expected_rule for f in errors), f"Got rules {[f.rule for f in errors]}"
 
 
 def test_whitelisted_readonly_and_core_imports_are_allowed(tmp_path: Path) -> None:
@@ -197,8 +240,8 @@ def test_whitelisted_readonly_and_core_imports_are_allowed(tmp_path: Path) -> No
         "src/pgcompany/llm/good_driver.py",
         "import httpx\nfrom pgcompany.contracts.llm import LLMRequest\n",
     )
-    res = _run_checker(tmp_path)
-    assert res.returncode == 0, res.stderr
+    findings = _CHECKER_MOD.check_repository(tmp_path)
+    assert not [f for f in findings if f.severity == "ERROR"]
 
 
 def test_domains_allowed_to_import_contracts_kernel_and_own_pack(tmp_path: Path) -> None:
@@ -212,18 +255,17 @@ def test_domains_allowed_to_import_contracts_kernel_and_own_pack(tmp_path: Path)
             "from pgcompany.domains.knowledge_collab import rules\n"
         ),
     )
-    res = _run_checker(tmp_path)
-    assert res.returncode == 0, res.stderr
+    findings = _CHECKER_MOD.check_repository(tmp_path)
+    assert not [f for f in findings if f.severity == "ERROR"]
 
 
 def test_line_count_warning_and_hard_limit(tmp_path: Path) -> None:
     _write_py(tmp_path, "src/pgcompany/__init__.py", "")
     _write_py(tmp_path, "src/pgcompany/kernel/warn_file.py", "x = 1\n" * 801)
-    res_warn = _run_checker(tmp_path)
-    assert res_warn.returncode == 0, res_warn.stderr
-    assert "R8-LINE-WARN" in res_warn.stdout
+    findings_warn = _CHECKER_MOD.check_repository(tmp_path)
+    assert not [f for f in findings_warn if f.severity == "ERROR"]
+    assert any(f.rule == "R8-LINE-WARN" for f in findings_warn)
 
     _write_py(tmp_path, "src/pgcompany/kernel/too_big.py", "x = 1\n" * 1_201)
-    res_fail = _run_checker(tmp_path)
-    assert res_fail.returncode == 1
-    assert "R8-LINE-LIMIT" in res_fail.stderr
+    findings_fail = _CHECKER_MOD.check_repository(tmp_path)
+    assert any(f.severity == "ERROR" and f.rule == "R8-LINE-LIMIT" for f in findings_fail)

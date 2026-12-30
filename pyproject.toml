@@ -35,12 +35,17 @@ platform = [
 ]
 dev = [
     "httpx>=0.28,<1",
-    "pytest>=8.3,<9",
-    "pytest-socket>=0.7,<1",
-    "ruff>=0.8,<1",
-    "mypy>=1.13,<2",
+    "pytest==8.4.2",
+    "pytest-socket==0.8.1",
+    "ruff==0.17.8",
+    "mypy==1.20.2",
     "types-PyYAML>=6.0.12,<7",
 ]
+
+[tool.uv]
+# Freeze PyPI candidate resolution at a verified date so zero-change PRs cannot break on
+# silent upstream releases while preserving open semver ranges for OSS library consumers.
+exclude-newer = "2026-12-30T23:59:59Z"
 
 [project.scripts]
 pgcompany-config-migrate = "pgcompany.contracts.config:main"
@@ -69,6 +74,7 @@ mypy_path = "src"
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+filterwarnings = ["error"]
 markers = [
     "pg_integration: requires live PostgreSQL 17 + PgBouncer (docker compose up -d --wait)",
     "acceptance: permanent M1+ black-box golden counterfactual and crash-injection regression gate",
