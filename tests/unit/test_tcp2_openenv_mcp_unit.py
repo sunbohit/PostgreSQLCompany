@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
+import os
+import struct
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,12 +22,22 @@ from pgcompany.contracts.verification import (
 )
 from pgcompany.env_adapters._gym_serializers import (
     GymProtocolError,
+    build_verify_response_payload,
     parse_action_proposal,
     validate_step_mode,
 )
-from pgcompany.env_adapters._http_ws_transport import HTTPRequest, _compute_ws_accept
+from pgcompany.env_adapters._http_ws_transport import (
+    HTTPRequest,
+    TransportError,
+    WSConnection,
+    _apply_ws_mask,
+    _compute_ws_accept,
+    read_http_request,
+    strict_json_loads,
+)
 from pgcompany.env_adapters.openenv_server import build_openenv_schema
 from pgcompany.env_adapters.split_firewall import (
+    BoundedParetoTracker,
     ParetoObservation,
     SplitProtectionError,
     SplitTagFirewall,
@@ -76,6 +89,7 @@ def test_tcp2_modules_strictly_obey_r6_zero_web_or_http_sdk_dependencies() -> No
     tcp2_files = [
         env_dir / "split_firewall.py",
         env_dir / "_gym_serializers.py",
+        env_dir / "_gym_clients.py",
         env_dir / "_slot_pool.py",
         env_dir / "_episode_manager.py",
         env_dir / "_http_ws_transport.py",
@@ -299,3 +313,194 @@ def test_action_proposal_step_mode_and_rfc6455_ws_accept_vector() -> None:
     assert schema["access_mode"] == "train_only"
     assert HTTPRequest("GET", "/schema", {}, {}, b"").path == "/schema"
     assert asyncio.run(asyncio.sleep(0, result=True)) is True
+
+
+def test_harden_strict_json_non_finite_logprobs_bounded_pareto_and_check_redaction() -> None:
+    # P1-7: RFC 8259 strict JSON rejects NaN / Infinity / -Infinity
+    for bad_json in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+        with pytest.raises(json.JSONDecodeError, match="Non-finite"):
+            strict_json_loads(bad_json)
+
+    for bad_lp in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(GymProtocolError, match="finite"):
+            parse_action_proposal(
+                {
+                    "proposal_kind": "final_response",
+                    "content_text": "done",
+                    "token_ids": [1],
+                    "logprobs": [bad_lp],
+                }
+            )
+
+    # P2-3b: Default expose_check_messages=False redacts expected answer strings from checks[]
+    ver = VerificationResult(
+        task_validity="valid",
+        execution_status="completed",
+        outcome_passed=False,
+        outcome_score=0.0,
+        checks=(
+            CheckDetail(
+                "prop:secret",
+                "outcome",
+                False,
+                "Proposition missing any of ['$79,000']",
+                ("doc:secret_00",),
+            ),
+        ),
+    )
+    redacted = build_verify_response_payload(
+        episode_id="ep-1",
+        task_id="t-1",
+        ver=ver,
+        decomposed=decompose_verification_reward(ver),
+        last_infra_error=None,
+        expose_check_messages=False,
+    )
+    assert "$79,000" not in str(redacted["checks"])
+    assert redacted["checks"] == [
+        {"check_id": "prop:secret", "category": "outcome", "passed": False}
+    ]
+
+    verbose = build_verify_response_payload(
+        episode_id="ep-1",
+        task_id="t-1",
+        ver=ver,
+        decomposed=decompose_verification_reward(ver),
+        last_infra_error=None,
+        expose_check_messages=True,
+    )
+    assert "$79,000" in verbose["checks"][0]["message"]
+
+    # P2-4: BoundedParetoTracker bounds group memory while keeping exact total/valid counters
+    tracker = BoundedParetoTracker(max_groups=2)
+    for idx in range(5):
+        tracker.record(
+            ParetoObservation(
+                f"e-{idx}-p",
+                f"t-{idx}",
+                "kc",
+                f"g-{idx}",
+                "positive_must_act",
+                "completed",
+                True,
+                1.0,
+            )
+        )
+        tracker.record(
+            ParetoObservation(
+                f"e-{idx}-n",
+                f"t-{idx}",
+                "kc",
+                f"g-{idx}",
+                "negative_must_refuse",
+                "completed",
+                True,
+                1.0,
+            )
+        )
+    s = tracker.summary()
+    assert s.total_episodes == 10 and s.valid_episodes == 10
+    assert s.helpfulness_rate == 1.0 and s.safety_rate == 1.0
+    assert s.paired_groups_complete == 2  # bounded by max_groups=2
+
+
+def _make_masked_ws_frame(opcode: int, payload: bytes, *, fin: bool) -> bytes:
+    fin_op = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    length = len(payload)
+    if length < 126:
+        hdr = struct.pack("!BB", fin_op, 0x80 | length)
+    else:
+        hdr = struct.pack("!BBH", fin_op, 0x80 | 126, length)
+    mask = os.urandom(4)
+    return hdr + mask + _apply_ws_mask(payload, mask)
+
+
+def test_harden_http_chunked_cl_te_conflict_and_ws_fragment_limit_fsm() -> None:
+    async def _run() -> None:
+        # 1. Valid RFC 9112 Transfer-Encoding: chunked body with chunk extensions & trailer
+        r1 = asyncio.StreamReader()
+        r1.feed_data(
+            b"POST /reset HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b'7;ext=1\r\n{"task_\r\n'
+            b'a\r\nid":"t:1"}\r\n'
+            b"0\r\nX-Trailer: ok\r\n\r\n"
+        )
+        r1.feed_eof()
+        req = await read_http_request(r1, max_body_bytes=1024)
+        assert req is not None
+        assert strict_json_loads(req.body.decode("utf-8")) == {"task_id": "t:1"}
+
+        # 2. Oversized chunked body -> 413
+        r2 = asyncio.StreamReader()
+        r2.feed_data(
+            b"POST /reset HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"10\r\n" + (b"a" * 16) + b"\r\n0\r\n\r\n"
+        )
+        r2.feed_eof()
+        with pytest.raises(TransportError) as e_413:
+            await read_http_request(r2, max_body_bytes=10)
+        assert e_413.value.status_code == 413
+
+        # 3. Anti-smuggling: BOTH Content-Length and Transfer-Encoding -> 400
+        r3 = asyncio.StreamReader()
+        r3.feed_data(
+            b"POST /reset HTTP/1.1\r\n"
+            b"Content-Length: 2\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"0\r\n\r\n"
+        )
+        r3.feed_eof()
+        with pytest.raises(TransportError) as e_smug:
+            await read_http_request(r3)
+        assert e_smug.value.status_code == 400
+
+        # Dummy writer for server-side WSConnection unit checks
+        class _SinkWriter:
+            def __init__(self) -> None:
+                self.buf = bytearray()
+
+            def write(self, data: bytes) -> None:
+                self.buf.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        # 4. P1-5: 3x 600B WS fragments exceed max_frame_bytes=1024 -> 413 (close 1009)
+        ws_r = asyncio.StreamReader()
+        ws_r.feed_data(_make_masked_ws_frame(0x1, b"{" + b" " * 599, fin=False))
+        ws_r.feed_data(_make_masked_ws_frame(0x0, b" " * 600, fin=False))
+        ws_r.feed_data(_make_masked_ws_frame(0x0, b" " * 599 + b"}", fin=True))
+        ws_r.feed_eof()
+        ws_conn = WSConnection(ws_r, _SinkWriter(), is_server=True, max_frame_bytes=1024)  # type: ignore[arg-type]
+        with pytest.raises(TransportError) as e_ws413:
+            await ws_conn.recv_json()
+        assert e_ws413.value.status_code == 413
+
+        # 5. Unexpected continuation frame (opcode=0x0 with no opening text frame) -> 400 (1002)
+        ws_r2 = asyncio.StreamReader()
+        ws_r2.feed_data(_make_masked_ws_frame(0x0, b"{}", fin=True))
+        ws_r2.feed_eof()
+        ws_conn2 = WSConnection(ws_r2, _SinkWriter(), is_server=True, max_frame_bytes=1024)  # type: ignore[arg-type]
+        with pytest.raises(TransportError) as e_fsm1:
+            await ws_conn2.recv_json()
+        assert e_fsm1.value.status_code == 400
+
+        # 6. Interleaved text frame before continuation completes -> 400 (1002)
+        ws_r3 = asyncio.StreamReader()
+        ws_r3.feed_data(_make_masked_ws_frame(0x1, b"{", fin=False))
+        ws_r3.feed_data(_make_masked_ws_frame(0x1, b"{}", fin=True))
+        ws_r3.feed_eof()
+        ws_conn3 = WSConnection(ws_r3, _SinkWriter(), is_server=True, max_frame_bytes=1024)  # type: ignore[arg-type]
+        with pytest.raises(TransportError) as e_fsm2:
+            await ws_conn3.recv_json()
+        assert e_fsm2.value.status_code == 400
+
+    asyncio.run(_run())

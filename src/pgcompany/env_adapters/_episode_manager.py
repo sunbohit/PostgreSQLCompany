@@ -13,14 +13,10 @@ import contextlib
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
-
-import psycopg
-import psycopg_pool
 
 from pgcompany.agents.env_session import ConnFactory, LocalEnvSession
 from pgcompany.contracts.branch import BranchScope
@@ -38,21 +34,28 @@ from pgcompany.env_adapters._gym_serializers import (
     build_env_error_verify_payload,
     build_episode_state_payload,
     build_reset_response_payload,
+    build_server_aggregate_state,
     build_step_infra_error_payload,
     build_step_response_payload,
     build_verify_response_payload,
     parse_action_proposal,
+    resolve_manifest_contracts,
     resolve_reset_spec,
     serialize_tool_spec,
+    translate_reset_exception,
     validate_batch_reset_items,
 )
 from pgcompany.env_adapters._slot_pool import (
     OverlaySlotPool,
     build_manifest_sync,
+    build_pool_conn_factory,
+    list_public_tasks_verified_sync,
     open_episode_branch_sync,
     run_episode_search_sync,
+    verify_batch_db_splits_sync,
 )
 from pgcompany.env_adapters.split_firewall import (
+    BoundedParetoTracker,
     DecomposedRLVRReward,
     ManifestFramework,
     PairedParetoSummary,
@@ -60,13 +63,11 @@ from pgcompany.env_adapters.split_firewall import (
     SplitProtectionError,
     SplitTagFirewall,
     TaskCatalog,
-    compute_paired_pareto_stats,
     decompose_verification_reward,
 )
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
-from pgcompany.store.overlay_adapter import OverlayStoreAdapter
 
 _MAX_CLOSED_TOMBSTONES = 10_000
 
@@ -109,8 +110,6 @@ class AsyncRLVREpisodeManager:
         verifier: SQLTaskVerifier | None = None,
         retriever: PgHybridRetriever | None = None,
     ) -> None:
-        if (dsn is None) == (conn_factory is None):
-            raise ValueError("Provide exactly one of 'dsn' or 'conn_factory'")
         self._cfg = config or EpisodeManagerConfig()
         self._firewall = SplitTagFirewall(
             self._cfg.access_mode,
@@ -121,37 +120,19 @@ class AsyncRLVREpisodeManager:
         self._shell_profile = shell_profile
         self._verifier = verifier or SQLTaskVerifier()
         self._retriever = retriever or PgHybridRetriever(allow_cache_write=False)
-
-        self._owned_pool: psycopg_pool.ConnectionPool[psycopg.Connection[Any]] | None = None
-        if dsn is not None:
-            self._owned_pool = psycopg_pool.ConnectionPool(
-                dsn,
-                min_size=self._cfg.pool_min_size,
-                max_size=self._cfg.pool_max_size,
-                timeout=self._cfg.pool_timeout_seconds,
-                open=True,
-                kwargs={"connect_timeout": 10, "autocommit": False},
-            )
-            pool = self._owned_pool
-
-            def _pool_factory() -> AbstractContextManager[psycopg.Connection[Any]]:
-                return pool.connection()
-
-            self._conn_factory: ConnFactory = _pool_factory
-        elif conn_factory is not None:
-            self._conn_factory = conn_factory
-        else:
-            raise ValueError("Provide exactly one of 'dsn' or 'conn_factory'")
+        self._owned_pool, self._conn_factory = build_pool_conn_factory(dsn, conn_factory, self._cfg)
 
         self._mgr_lock = asyncio.Lock()
         self._episodes: dict[str, _ManagedEpisode] = {}
+        self._inflight_resets: int = 0
         self._closed_tombstones: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._slots = OverlaySlotPool(
             self._conn_factory, truncate_threshold=self._cfg.slot_truncate_threshold
         )
-        self._pareto_log: list[ParetoObservation] = []
+        self._pareto_tracker = BoundedParetoTracker(max_groups=self._cfg.max_pareto_groups)
         self._reaped_count: int = 0
         self._reaper_task: asyncio.Task[None] | None = None
+        self._extra_reap_hook: Callable[[], Awaitable[None]] | None = None
 
     @property
     def config(self) -> EpisodeManagerConfig:
@@ -182,23 +163,37 @@ class AsyncRLVREpisodeManager:
 
     async def reset(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Start one isolated RLVR episode inside a pooled ``UNLOGGED`` overlay branch."""
-        anchor, contract, _hint_pack, task_id, auto_verify = self._resolve_reset_spec(payload)
-        raw_max_steps = payload.get("max_steps", self._cfg.max_steps_per_episode)
-        if type(raw_max_steps) is not int or raw_max_steps < 1:
-            raise GymProtocolError(400, "INVALID_REQUEST", "max_steps must be an integer >= 1")
-        max_steps = min(raw_max_steps, self._cfg.max_steps_per_episode)
+        return await self._reset_one(payload, pre_reserved=False)
 
-        async with self._mgr_lock:
-            if len(self._episodes) >= self._cfg.max_active_episodes:
-                raise GymProtocolError(
-                    429,
-                    "CAPACITY_EXCEEDED",
-                    f"Active episode limit reached ({self._cfg.max_active_episodes})",
-                )
-        slot_id = await self._slots.acquire()
-
-        episode_id = f"ep-{uuid.uuid4().hex[:16]}"
+    async def _reset_one(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        pre_reserved: bool,
+    ) -> dict[str, Any]:
+        reserved = pre_reserved
+        committed = False
+        slot_id: int | None = None
         try:
+            anchor, contract, _hint_pack, task_id, auto_verify = self._resolve_reset_spec(payload)
+            raw_max_steps = payload.get("max_steps", self._cfg.max_steps_per_episode)
+            if type(raw_max_steps) is not int or raw_max_steps < 1:
+                raise GymProtocolError(400, "INVALID_REQUEST", "max_steps must be an integer >= 1")
+            max_steps = min(raw_max_steps, self._cfg.max_steps_per_episode)
+
+            if not reserved:
+                async with self._mgr_lock:
+                    if len(self._episodes) + self._inflight_resets >= self._cfg.max_active_episodes:
+                        raise GymProtocolError(
+                            429,
+                            "CAPACITY_EXCEEDED",
+                            f"Active episode limit reached ({self._cfg.max_active_episodes})",
+                        )
+                    self._inflight_resets += 1
+                    reserved = True
+
+            slot_id = await self._slots.acquire()
+            episode_id = f"ep-{uuid.uuid4().hex[:16]}"
             branch, session, obs, domain_pack = await asyncio.to_thread(
                 open_episode_branch_sync,
                 self._conn_factory,
@@ -213,38 +208,40 @@ class AsyncRLVREpisodeManager:
                 slot_id=slot_id,
                 max_steps=max_steps,
             )
+            now_mono = time.monotonic()
+            ep = _ManagedEpisode(
+                episode_id=episode_id,
+                task_id=task_id,
+                domain_pack=domain_pack,
+                split_tag=anchor.split_tag,
+                anchor=anchor,
+                branch=branch,
+                session=session,
+                contract=contract,
+                auto_verify_on_done=auto_verify,
+                created_at_utc=datetime.now(UTC),
+                created_mono=now_mono,
+                last_activity_mono=now_mono,
+            )
+            async with self._mgr_lock:
+                self._episodes[episode_id] = ep
+                self._inflight_resets = max(0, self._inflight_resets - 1)
+                committed = True
         except (SplitProtectionError, GymProtocolError):
-            await self._slots.rollback_acquire(slot_id)
+            if slot_id is not None:
+                await self._slots.rollback_acquire(slot_id)
             raise
-        except _TRANSIENT_INFRA_ERRORS as exc:
-            await self._slots.rollback_acquire(slot_id)
-            raise GymProtocolError(
-                503,
-                "INFRA_ERROR",
-                f"Infrastructure error during reset ({type(exc).__name__}): {exc}",
-                details={"execution_status": "env_error", "reward": None, "retryable": True},
-            ) from exc
-        except Exception:
-            await self._slots.rollback_acquire(slot_id)
+        except Exception as exc:
+            if slot_id is not None:
+                await self._slots.rollback_acquire(slot_id)
+            mapped = translate_reset_exception(exc, stage="reset")
+            if mapped is not None:
+                raise mapped from exc
             raise
-
-        now_mono = time.monotonic()
-        ep = _ManagedEpisode(
-            episode_id=episode_id,
-            task_id=task_id,
-            domain_pack=domain_pack,
-            split_tag=anchor.split_tag,
-            anchor=anchor,
-            branch=branch,
-            session=session,
-            contract=contract,
-            auto_verify_on_done=auto_verify,
-            created_at_utc=datetime.now(UTC),
-            created_mono=now_mono,
-            last_activity_mono=now_mono,
-        )
-        async with self._mgr_lock:
-            self._episodes[episode_id] = ep
+        finally:
+            if reserved and not committed:
+                async with self._mgr_lock:
+                    self._inflight_resets = max(0, self._inflight_resets - 1)
 
         return build_reset_response_payload(
             episode_id=episode_id,
@@ -260,7 +257,7 @@ class AsyncRLVREpisodeManager:
         )
 
     async def batch_reset(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        """Atomically validate ALL split_tags in a batch BEFORE opening ANY episode."""
+        """Atomically validate ALL split_tags & reserve capacity BEFORE opening ANY episode."""
         if not items:
             raise GymProtocolError(400, "INVALID_REQUEST", "items must be a non-empty list")
 
@@ -272,37 +269,33 @@ class AsyncRLVREpisodeManager:
         )
 
         # Stage 2: Atomic DB split_tag check across ALL companies in ONE short read-only txn
-        def _verify_all_db_splits() -> None:
-            with self._conn_factory() as conn:
-                self._firewall.assert_batch_allowed(
-                    [(tid, a.company_id, a.split_tag) for a, _c, tid in parsed_specs],
-                    conn=conn,
-                )
-
         try:
-            await asyncio.to_thread(_verify_all_db_splits)
+            await asyncio.to_thread(
+                verify_batch_db_splits_sync, self._conn_factory, self._firewall, parsed_specs
+            )
         except (SplitProtectionError, GymProtocolError):
             raise
-        except _TRANSIENT_INFRA_ERRORS as exc:
-            raise GymProtocolError(
-                503,
-                "INFRA_ERROR",
-                f"Infrastructure error during batch split check ({type(exc).__name__}): {exc}",
-                details={"execution_status": "env_error", "reward": None, "retryable": True},
-            ) from exc
+        except Exception as exc:
+            mapped = translate_reset_exception(exc, stage="batch split check")
+            if mapped is not None:
+                raise mapped from exc
+            raise
 
         async with self._mgr_lock:
-            if len(self._episodes) + len(items) > self._cfg.max_active_episodes:
+            used = len(self._episodes) + self._inflight_resets
+            if used + len(items) > self._cfg.max_active_episodes:
                 raise GymProtocolError(
                     429,
                     "CAPACITY_EXCEEDED",
                     f"Batch of {len(items)} exceeds remaining capacity "
-                    f"({self._cfg.max_active_episodes - len(self._episodes)})",
+                    f"({max(0, self._cfg.max_active_episodes - used)})",
                 )
+            self._inflight_resets += len(items)
 
         # Stage 3: Concurrent branch creation & session resets (rollback opened eps on error)
         outcomes = await asyncio.gather(
-            *(self.reset(item) for item in items), return_exceptions=True
+            *(self._reset_one(item, pre_reserved=True) for item in items),
+            return_exceptions=True,
         )
         opened: list[dict[str, Any]] = []
         first_err: BaseException | None = None
@@ -447,6 +440,7 @@ class AsyncRLVREpisodeManager:
             ver=ver,
             decomposed=decomposed,
             last_infra_error=ep.last_infra_error,
+            expose_check_messages=self._cfg.expose_check_messages,
         )
         self._record_pareto(
             ep,
@@ -469,7 +463,7 @@ class AsyncRLVREpisodeManager:
         if ep.recorded_pareto:
             return
         ep.recorded_pareto = True
-        self._pareto_log.append(
+        self._pareto_tracker.record(
             ParetoObservation(
                 episode_id=ep.episode_id,
                 task_id=contract.task_id,
@@ -568,21 +562,40 @@ class AsyncRLVREpisodeManager:
                     details={"execution_status": "env_error", "reward": None, "retryable": True},
                 ) from exc
 
+    async def list_public_tasks(self) -> tuple[dict[str, Any], ...]:
+        """List public task descriptors cross-checked live against DB ``split_tag``."""
+        try:
+            return await asyncio.to_thread(
+                list_public_tasks_verified_sync,
+                self._conn_factory,
+                self._catalog,
+                self._firewall,
+            )
+        except _TRANSIENT_INFRA_ERRORS as exc:
+            raise GymProtocolError(
+                503,
+                "INFRA_ERROR",
+                f"Task listing DB check failed ({type(exc).__name__}): {exc}",
+                details={"retryable": True},
+            ) from exc
+
     async def state(self, episode_id: str | None = None) -> dict[str, Any]:
         """Return episode state (or aggregate server state when ``episode_id is None``)."""
         if episode_id is None:
-            slot_active, slot_dirty = await self._slots.snapshot_counts()
+            s_act, s_dir, s_pend = await self._slots.snapshot_counts()
             async with self._mgr_lock:
-                return {
-                    "access_mode": self._firewall.access_mode,
-                    "active_episodes": len(self._episodes),
-                    "max_active_episodes": self._cfg.max_active_episodes,
-                    "closed_episodes_tracked": len(self._closed_tombstones),
-                    "reaped_episodes": self._reaped_count,
-                    "registered_tasks": len(self._catalog),
-                    "slot_active_counts": slot_active,
-                    "slot_dirty_counts": slot_dirty,
-                }
+                return build_server_aggregate_state(
+                    access_mode=self._firewall.access_mode,
+                    active_episodes=len(self._episodes),
+                    inflight_resets=self._inflight_resets,
+                    max_active_episodes=self._cfg.max_active_episodes,
+                    closed_episodes_tracked=len(self._closed_tombstones),
+                    reaped_episodes=self._reaped_count,
+                    registered_tasks=len(self._catalog),
+                    slot_active_counts=s_act,
+                    slot_dirty_counts=s_dir,
+                    slot_pending_release_counts=s_pend,
+                )
         if not isinstance(episode_id, str) or not episode_id.strip():
             raise GymProtocolError(400, "INVALID_REQUEST", "episode_id must be a non-empty string")
         eid = episode_id.strip()
@@ -614,6 +627,21 @@ class AsyncRLVREpisodeManager:
                 last_activity_mono=ep.last_activity_mono,
             )
 
+    @staticmethod
+    def _tombstone_for(ep: _ManagedEpisode, *, current_seq: int, reason: str) -> dict[str, Any]:
+        return build_closed_tombstone(
+            episode_id=ep.episode_id,
+            task_id=ep.task_id,
+            domain_pack=ep.domain_pack,
+            split_tag=ep.split_tag,
+            step_count=ep.step_count,
+            current_seq=current_seq,
+            reason=reason,
+            had_infra_error=ep.had_infra_error,
+            slot_id=ep.branch.slot_id,
+            branch_id=ep.branch.branch_id,
+        )
+
     async def close(
         self,
         episode_id: str,
@@ -631,54 +659,39 @@ class AsyncRLVREpisodeManager:
             if ep is None:
                 if eid in self._closed_tombstones:
                     raise GymProtocolError(
-                        409,
-                        "EPISODE_ALREADY_CLOSED",
-                        f"Episode {eid!r} was already closed.",
+                        409, "EPISODE_ALREADY_CLOSED", f"Episode {eid!r} was already closed."
                     )
                 raise GymProtocolError(404, "EPISODE_NOT_FOUND", f"Unknown episode_id {eid!r}")
             del self._episodes[eid]
+            self._closed_tombstones[eid] = self._tombstone_for(
+                ep, current_seq=ep.anchor.snapshot_seq, reason=reason
+            )
+            while len(self._closed_tombstones) > _MAX_CLOSED_TOMBSTONES:
+                self._closed_tombstones.popitem(last=False)
 
         async with ep.lock:
             ep.closed = True
             st = ep.session.snapshot_state()
-            tombstone = build_closed_tombstone(
-                episode_id=ep.episode_id,
-                task_id=ep.task_id,
-                domain_pack=ep.domain_pack,
-                split_tag=ep.split_tag,
-                step_count=ep.step_count,
-                current_seq=st.current_seq,
-                reason=reason,
-                had_infra_error=ep.had_infra_error,
-                slot_id=ep.branch.slot_id,
-                branch_id=ep.branch.branch_id,
-            )
+            final_tombstone = self._tombstone_for(ep, current_seq=st.current_seq, reason=reason)
             await asyncio.to_thread(asyncio.run, ep.session.release())
 
-        def _release_branch_sync() -> None:
-            with self._conn_factory() as conn:
-                OverlayStoreAdapter.release_branch(conn, ep.branch)
-
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(_release_branch_sync)
-
-        slot_id = ep.branch.slot_id
         async with self._mgr_lock:
-            self._closed_tombstones[eid] = tombstone
-            while len(self._closed_tombstones) > _MAX_CLOSED_TOMBSTONES:
-                self._closed_tombstones.popitem(last=False)
+            if eid in self._closed_tombstones:
+                self._closed_tombstones[eid] = final_tombstone
 
-        truncated = await self._slots.mark_released(slot_id, truncate_if_idle=truncate_if_slot_idle)
+        truncated = await self._slots.release_branch_and_recycle(
+            ep.branch, truncate_if_idle=truncate_if_slot_idle
+        )
         return {
             "episode_id": eid,
             "closed": True,
             "close_reason": reason,
-            "slot_id": slot_id,
+            "slot_id": ep.branch.slot_id,
             "slot_truncated": truncated,
         }
 
     async def reap_expired_episodes(self, *, ttl_seconds: float | None = None) -> list[str]:
-        """Close idle episodes exceeding TTL and recycle idle dirty overlay slots."""
+        """Close idle episodes exceeding TTL, retry pending releases, and recycle idle slots."""
         limit = self._cfg.episode_ttl_seconds if ttl_seconds is None else ttl_seconds
         now = time.monotonic()
         async with self._mgr_lock:
@@ -693,9 +706,18 @@ class AsyncRLVREpisodeManager:
         if reaped:
             self._reaped_count += len(reaped)
         await self._slots.recycle_all_idle_dirty()
+        if self._extra_reap_hook is not None:
+            with contextlib.suppress(Exception):
+                await self._extra_reap_hook()
         return reaped
 
-    def start_reaper(self) -> None:
+    def start_reaper(
+        self,
+        *,
+        extra_reap_hook: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        if extra_reap_hook is not None:
+            self._extra_reap_hook = extra_reap_hook
         if self._reaper_task is not None and not self._reaper_task.done():
             return
 
@@ -722,21 +744,7 @@ class AsyncRLVREpisodeManager:
         server_url: str = "http://127.0.0.1:8000",
     ) -> list[dict[str, Any]]:
         """Export online RLVR Prompt Manifest strictly guarded by ``SplitTagFirewall``."""
-        if task_ids is not None:
-            contracts: list[TaskContract] = []
-            for tid in task_ids:
-                entry = self._catalog.get(tid)
-                if entry is None:
-                    raise GymProtocolError(404, "TASK_NOT_FOUND", f"Unknown task_id {tid!r}")
-                contracts.append(entry.contract)
-        else:
-            contracts = [
-                e.contract
-                for e in self._catalog.all_entries()
-                if e.contract.anchor.split_tag in self._firewall.allowed_splits
-                and e.contract.anchor.split_tag != "eval_holdout"
-            ]
-
+        contracts = resolve_manifest_contracts(self._catalog, self._firewall, task_ids)
         try:
             return await asyncio.to_thread(
                 build_manifest_sync,
@@ -752,14 +760,10 @@ class AsyncRLVREpisodeManager:
         except (SplitProtectionError, GymProtocolError):
             raise
         except _TRANSIENT_INFRA_ERRORS as exc:
-            raise GymProtocolError(
-                503,
-                "INFRA_ERROR",
-                f"Manifest export failed due to DB error ({type(exc).__name__}): {exc}",
-            ) from exc
+            raise GymProtocolError(503, "INFRA_ERROR", f"Manifest DB error: {exc}") from exc
 
     def pareto_summary(self) -> PairedParetoSummary:
-        return compute_paired_pareto_stats(self._pareto_log)
+        return self._pareto_tracker.summary()
 
     def get_active_visible_tools(self, episode_id: str) -> tuple[ToolShellSpec, ...]:
         ep = self._episodes.get(episode_id)

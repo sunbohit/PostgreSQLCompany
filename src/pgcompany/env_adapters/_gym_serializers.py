@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from pgcompany.contracts.tools import ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import ActionProposal, InfraErrorInfo, StepOutcome, WaitReason
 from pgcompany.contracts.verification import StepMode, TaskAnchor, TaskContract, VerificationResult
 from pgcompany.env_adapters.split_firewall import (
+    CompanyNotFoundError,
     DecomposedRLVRReward,
     ServiceAccessMode,
     SplitProtectionError,
@@ -97,6 +99,9 @@ class EpisodeManagerConfig:
     pool_timeout_seconds: float = 10.0
     record_shown_receipts: bool = False
     refresh_observation_on_write: bool = True
+    expose_check_messages: bool = False
+    max_pareto_groups: int = 10_000
+    mcp_session_ttl_seconds: float = 600.0
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke"
     system_instructions: str = _DEFAULT_SYSTEM_INSTRUCTIONS
 
@@ -111,6 +116,10 @@ class EpisodeManagerConfig:
             raise ValueError("reaper_interval_seconds must be > 0")
         if self.slot_truncate_threshold < 1:
             raise ValueError("slot_truncate_threshold must be >= 1")
+        if self.max_pareto_groups < 1:
+            raise ValueError("max_pareto_groups must be >= 1")
+        if self.mcp_session_ttl_seconds <= 0:
+            raise ValueError("mcp_session_ttl_seconds must be > 0")
 
 
 def serialize_observation(obs: ObservationEnvelope | None) -> dict[str, Any] | None:
@@ -232,8 +241,12 @@ def parse_action_proposal(raw: Mapping[str, Any]) -> ActionProposal:
     logprobs: tuple[float, ...] | None = None
     if raw.get("logprobs") is not None:
         raw_lps = raw["logprobs"]
-        if not isinstance(raw_lps, list) or any(type(x) not in (int, float) for x in raw_lps):
-            raise GymProtocolError(400, "INVALID_REQUEST", "logprobs must be a list of numbers")
+        if not isinstance(raw_lps, list) or any(
+            type(x) not in (int, float) or not math.isfinite(float(x)) for x in raw_lps
+        ):
+            raise GymProtocolError(
+                400, "INVALID_REQUEST", "logprobs must be a list of finite numbers"
+            )
         logprobs = tuple(float(x) for x in raw_lps)
 
     if token_ids is not None and logprobs is not None and len(token_ids) != len(logprobs):
@@ -585,7 +598,15 @@ def build_verify_response_payload(
     ver: VerificationResult,
     decomposed: DecomposedRLVRReward | None,
     last_infra_error: InfraErrorInfo | None,
+    expose_check_messages: bool = False,
 ) -> dict[str, Any]:
+    checks_out = (
+        [c.to_dict() for c in ver.checks]
+        if expose_check_messages
+        else [
+            {"check_id": c.check_id, "category": c.category, "passed": c.passed} for c in ver.checks
+        ]
+    )
     return {
         "episode_id": episode_id,
         "task_id": task_id,
@@ -595,7 +616,7 @@ def build_verify_response_payload(
         "outcome_score": ver.outcome_score,
         "reward": decomposed.to_dict() if decomposed is not None else None,
         "infra_error": serialize_infra_error(last_infra_error),
-        "checks": [c.to_dict() for c in ver.checks],
+        "checks": checks_out,
     }
 
 
@@ -669,6 +690,71 @@ def validate_batch_reset_items(
     return parsed_specs
 
 
+def resolve_manifest_contracts(
+    catalog: TaskCatalog,
+    firewall: SplitTagFirewall,
+    task_ids: Sequence[str] | None,
+) -> list[TaskContract]:
+    """Select contracts for manifest export (raising 404 on unknown explicit task_id)."""
+    if task_ids is not None:
+        contracts: list[TaskContract] = []
+        for tid in task_ids:
+            entry = catalog.get(tid)
+            if entry is None:
+                raise GymProtocolError(404, "TASK_NOT_FOUND", f"Unknown task_id {tid!r}")
+            contracts.append(entry.contract)
+        return contracts
+    return [
+        e.contract
+        for e in catalog.all_entries()
+        if e.contract.anchor.split_tag in firewall.allowed_splits
+        and e.contract.anchor.split_tag != "eval_holdout"
+    ]
+
+
+def translate_reset_exception(exc: Exception, *, stage: str = "reset") -> GymProtocolError | None:
+    """Map DB/company exceptions during reset into typed HTTP status codes."""
+    if isinstance(exc, CompanyNotFoundError):
+        return GymProtocolError(404, "COMPANY_NOT_FOUND", str(exc), details={"retryable": False})
+    if isinstance(exc, CompanyNotWritableError):
+        return GymProtocolError(409, "COMPANY_NOT_WRITABLE", str(exc), details={"retryable": False})
+    if isinstance(exc, TRANSIENT_INFRA_ERRORS):
+        return GymProtocolError(
+            503,
+            "INFRA_ERROR",
+            f"Infrastructure error during {stage} ({type(exc).__name__}): {exc}",
+            details={"execution_status": "env_error", "reward": None, "retryable": True},
+        )
+    return None
+
+
+def build_server_aggregate_state(
+    *,
+    access_mode: str,
+    active_episodes: int,
+    inflight_resets: int,
+    max_active_episodes: int,
+    closed_episodes_tracked: int,
+    reaped_episodes: int,
+    registered_tasks: int,
+    slot_active_counts: list[int],
+    slot_dirty_counts: list[int],
+    slot_pending_release_counts: list[int],
+) -> dict[str, Any]:
+    return {
+        "access_mode": access_mode,
+        "active_episodes": active_episodes,
+        "inflight_resets": inflight_resets,
+        "max_active_episodes": max_active_episodes,
+        "closed_episodes_tracked": closed_episodes_tracked,
+        "reaped_episodes": reaped_episodes,
+        "registered_tasks": registered_tasks,
+        "slot_active_counts": slot_active_counts,
+        "slot_dirty_counts": slot_dirty_counts,
+        "slot_pending_release_counts": slot_pending_release_counts,
+    }
+
+
 __all__ = [
     "TRANSIENT_INFRA_ERRORS",
     "EpisodeManagerConfig",
@@ -678,15 +764,18 @@ __all__ = [
     "build_episode_state_payload",
     "build_reset_response_payload",
     "build_search_response_payload",
+    "build_server_aggregate_state",
     "build_step_infra_error_payload",
     "build_step_response_payload",
     "build_verify_response_payload",
     "parse_action_proposal",
+    "resolve_manifest_contracts",
     "resolve_reset_spec",
     "serialize_infra_error",
     "serialize_observation",
     "serialize_receipt",
     "serialize_tool_spec",
+    "translate_reset_exception",
     "validate_batch_reset_items",
     "validate_step_mode",
 ]

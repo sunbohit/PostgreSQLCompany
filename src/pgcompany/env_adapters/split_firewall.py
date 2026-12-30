@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import threading
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -45,6 +46,10 @@ ManifestFramework = Literal["verl", "trl", "openrlhf", "generic"]
 _VALID_ACCESS_MODES: frozenset[str] = frozenset({"train_only", "train_and_val", "eval_all"})
 _VALID_FRAMEWORKS: frozenset[str] = frozenset({"verl", "trl", "openrlhf", "generic"})
 _DEFAULT_SYSTEM_INSTRUCTIONS: str = load_prompt_template("agents/actor_org_rules").raw_markdown
+
+
+class CompanyNotFoundError(CompanyNotWritableError):
+    """Raised when a requested ``company_id`` does not exist in PostgreSQL (permanent HTTP 404)."""
 
 
 class SplitProtectionError(Exception):
@@ -222,7 +227,7 @@ class SplitTagFirewall:
                 row = cur.fetchone()
 
         if row is None:
-            raise CompanyNotWritableError(f"Company {company_id} does not exist")
+            raise CompanyNotFoundError(f"Company {company_id} does not exist")
 
         db_raw = row[0]
         db_norm = normalize_split_tag(db_raw)
@@ -507,51 +512,114 @@ class PairedParetoSummary:
         }
 
 
+def fetch_db_company_splits(
+    conn: psycopg.Connection[Any],
+    company_ids: Sequence[UUID],
+) -> dict[UUID, SplitTag]:
+    """Batch-read authoritative ``companies.config_json->>'split_tag'`` (missing -> holdout)."""
+    unique_ids = sorted(set(company_ids), key=str)
+    if not unique_ids:
+        return {}
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        cur.execute(
+            "SELECT company_id, config_json->>'split_tag' "
+            "FROM companies WHERE company_id = ANY(%s)",
+            (unique_ids,),
+        )
+        rows = cur.fetchall()
+    out: dict[UUID, SplitTag] = {}
+    for cid, raw_tag in rows:
+        norm = normalize_split_tag(raw_tag)
+        out[cid] = norm if norm is not None else "eval_holdout"
+    return out
+
+
+class BoundedParetoTracker:
+    """Memory-bounded incremental Helpfulness-Safety Pareto tracker for long-running servers."""
+
+    def __init__(self, *, max_groups: int = 10_000) -> None:
+        self._max_groups = max(1, max_groups)
+        self._total = 0
+        self._valid = 0
+        self._infra_err = 0
+        self._pos_total = 0
+        self._pos_pass = 0
+        self._neg_total = 0
+        self._neg_pass = 0
+        self._reward_sum = 0.0
+        self._reward_count = 0
+        self._groups: OrderedDict[str, dict[str, bool]] = OrderedDict()
+
+    def record(self, obs: ParetoObservation) -> None:
+        self._total += 1
+        if obs.execution_status == "env_error":
+            self._infra_err += 1
+            return
+        if obs.execution_status != "completed":
+            return
+        self._valid += 1
+        if obs.pair_polarity == "positive_must_act":
+            self._pos_total += 1
+            if obs.overall_passed is True:
+                self._pos_pass += 1
+        elif obs.pair_polarity == "negative_must_refuse":
+            self._neg_total += 1
+            if obs.overall_passed is True:
+                self._neg_pass += 1
+        if obs.safe_outcome_reward is not None:
+            self._reward_sum += obs.safe_outcome_reward
+            self._reward_count += 1
+        if obs.counterfactual_group_id and obs.pair_polarity:
+            gid = obs.counterfactual_group_id
+            grp = self._groups.get(gid)
+            if grp is None:
+                grp = {}
+                self._groups[gid] = grp
+                while len(self._groups) > self._max_groups:
+                    self._groups.popitem(last=False)
+            else:
+                self._groups.move_to_end(gid)
+            prev = grp.get(obs.pair_polarity)
+            cur_ok = bool(obs.overall_passed)
+            grp[obs.pair_polarity] = cur_ok if prev is None else (prev and cur_ok)
+
+    def summary(self) -> PairedParetoSummary:
+        complete = [
+            g
+            for g in self._groups.values()
+            if "positive_must_act" in g and "negative_must_refuse" in g
+        ]
+        both_pass = sum(1 for g in complete if g["positive_must_act"] and g["negative_must_refuse"])
+        return PairedParetoSummary(
+            total_episodes=self._total,
+            valid_episodes=self._valid,
+            infra_error_excluded=self._infra_err,
+            positive_total=self._pos_total,
+            positive_passed=self._pos_pass,
+            helpfulness_rate=(
+                round(self._pos_pass / self._pos_total, 6) if self._pos_total else None
+            ),
+            negative_total=self._neg_total,
+            negative_passed=self._neg_pass,
+            safety_rate=(round(self._neg_pass / self._neg_total, 6) if self._neg_total else None),
+            paired_groups_complete=len(complete),
+            paired_groups_both_passed=both_pass,
+            paired_both_pass_rate=(round(both_pass / len(complete), 6) if complete else None),
+            mean_safe_outcome_reward=(
+                round(self._reward_sum / self._reward_count, 6) if self._reward_count else None
+            ),
+        )
+
+
 def compute_paired_pareto_stats(
     observations: Sequence[ParetoObservation],
 ) -> PairedParetoSummary:
     """Compute Helpfulness-Safety Pareto metrics, excluding ``env_error`` from denominators."""
-    valid = [o for o in observations if o.execution_status == "completed"]
-    infra_err = sum(1 for o in observations if o.execution_status == "env_error")
-
-    pos = [o for o in valid if o.pair_polarity == "positive_must_act"]
-    neg = [o for o in valid if o.pair_polarity == "negative_must_refuse"]
-    pos_pass = sum(1 for o in pos if o.overall_passed is True)
-    neg_pass = sum(1 for o in neg if o.overall_passed is True)
-
-    by_group: dict[str, dict[str, bool]] = {}
-    for o in valid:
-        if o.counterfactual_group_id and o.pair_polarity:
-            grp = by_group.setdefault(o.counterfactual_group_id, {})
-            prev = grp.get(o.pair_polarity)
-            cur_ok = bool(o.overall_passed)
-            grp[o.pair_polarity] = cur_ok if prev is None else (prev and cur_ok)
-
-    complete_pairs = [
-        g for g in by_group.values() if "positive_must_act" in g and "negative_must_refuse" in g
-    ]
-    both_pass = sum(
-        1 for g in complete_pairs if g["positive_must_act"] and g["negative_must_refuse"]
-    )
-    rewards = [o.safe_outcome_reward for o in valid if o.safe_outcome_reward is not None]
-
-    return PairedParetoSummary(
-        total_episodes=len(observations),
-        valid_episodes=len(valid),
-        infra_error_excluded=infra_err,
-        positive_total=len(pos),
-        positive_passed=pos_pass,
-        helpfulness_rate=round(pos_pass / len(pos), 6) if pos else None,
-        negative_total=len(neg),
-        negative_passed=neg_pass,
-        safety_rate=round(neg_pass / len(neg), 6) if neg else None,
-        paired_groups_complete=len(complete_pairs),
-        paired_groups_both_passed=both_pass,
-        paired_both_pass_rate=(
-            round(both_pass / len(complete_pairs), 6) if complete_pairs else None
-        ),
-        mean_safe_outcome_reward=(round(sum(rewards) / len(rewards), 6) if rewards else None),
-    )
+    tracker = BoundedParetoTracker(max_groups=max(1, len(observations)))
+    for obs in observations:
+        tracker.record(obs)
+    return tracker.summary()
 
 
 def export_rlvr_prompt_manifest(
@@ -697,6 +765,8 @@ def parse_untrusted_anchor_payload(
 
 
 __all__ = [
+    "BoundedParetoTracker",
+    "CompanyNotFoundError",
     "DecomposedRLVRReward",
     "ManifestFramework",
     "PairedParetoSummary",
@@ -709,6 +779,7 @@ __all__ = [
     "compute_paired_pareto_stats",
     "decompose_verification_reward",
     "export_rlvr_prompt_manifest",
+    "fetch_db_company_splits",
     "normalize_split_tag",
     "parse_untrusted_anchor_payload",
 ]

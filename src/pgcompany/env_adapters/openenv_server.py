@@ -15,14 +15,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
-from urllib.parse import urlencode
 
 from pgcompany.env_adapters._episode_manager import (
     AsyncRLVREpisodeManager,
     GymProtocolError,
+)
+from pgcompany.env_adapters._gym_clients import (
+    AsyncOpenEnvClient,
+    AsyncOpenEnvWSSession,
+    OpenEnvClientError,
 )
 from pgcompany.env_adapters._http_ws_transport import (
     HTTPRequest,
@@ -30,11 +34,10 @@ from pgcompany.env_adapters._http_ws_transport import (
     TransportError,
     WSConnection,
     accept_websocket,
-    http_json_request,
     is_websocket_upgrade,
     read_http_request,
+    strict_json_loads,
     write_http_response,
-    ws_connect,
 )
 from pgcompany.env_adapters.split_firewall import ManifestFramework, SplitProtectionError
 
@@ -50,6 +53,8 @@ _MANIFEST_FRAMEWORK_MAP: dict[str, ManifestFramework] = {
 
 class _MCPHTTPMount(Protocol):
     async def handle_http(self, req: HTTPRequest) -> HTTPResponse: ...
+
+    async def reap_expired_sessions(self, *, ttl_seconds: float | None = None) -> list[str]: ...
 
 
 @dataclass(frozen=True)
@@ -125,7 +130,7 @@ def _parse_json_body(req: HTTPRequest) -> dict[str, Any]:
     if not req.body:
         return {}
     try:
-        parsed = json.loads(req.body.decode("utf-8"))
+        parsed = strict_json_loads(req.body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise GymProtocolError(400, "INVALID_JSON", f"Malformed JSON body: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -177,7 +182,15 @@ class OpenEnvServer:
             self._bound_host = str(sockname[0])
             self._bound_port = int(sockname[1])
         if self._cfg.auto_start_reaper:
-            self._manager.start_reaper()
+            mcp_mount = self._mcp_gateway
+
+            async def _reap_mcp() -> None:
+                if mcp_mount is not None:
+                    await mcp_mount.reap_expired_sessions(
+                        ttl_seconds=self._manager.config.mcp_session_ttl_seconds
+                    )
+
+            self._manager.start_reaper(extra_reap_hook=_reap_mcp if mcp_mount is not None else None)
         return self._bound_host, self._bound_port
 
     async def stop(self) -> None:
@@ -252,10 +265,10 @@ class OpenEnvServer:
 
     async def dispatch_http(self, req: HTTPRequest) -> HTTPResponse:
         """Pure HTTP dispatcher (also callable directly in offline tests without sockets)."""
-        if req.path == "/mcp" and self._mcp_gateway is not None:
-            return await self._mcp_gateway.handle_http(req)
-
         try:
+            if req.path == "/mcp" and self._mcp_gateway is not None:
+                return await self._mcp_gateway.handle_http(req)
+
             if req.method == "GET" and req.path == "/health":
                 st = await self._manager.state(None)
                 return HTTPResponse.json(200, {"status": "ok", **st})
@@ -266,7 +279,7 @@ class OpenEnvServer:
                 )
 
             if req.method == "GET" and req.path == "/tasks":
-                tasks = self._manager.catalog.list_public_tasks(self._manager.firewall)
+                tasks = await self._manager.list_public_tasks()
                 return HTTPResponse.json(200, {"count": len(tasks), "tasks": list(tasks)})
 
             if req.method == "GET" and req.path == "/pareto":
@@ -426,7 +439,20 @@ class OpenEnvServer:
         current_episode_id: str | None = None
         try:
             while True:
-                msg = await ws.recv_json()
+                try:
+                    msg = await ws.recv_json()
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "status_code": 400,
+                            "error_code": "INVALID_JSON",
+                            "message": f"Malformed JSON WebSocket frame: {exc}",
+                        }
+                    )
+                    continue
+                except TransportError:
+                    return
                 if msg is None:
                     return
                 if not isinstance(msg, dict):
@@ -466,9 +492,11 @@ class OpenEnvServer:
                                 400, "INVALID_REQUEST", "verify requires active episode_id"
                             )
                         tid = msg.get("task_id")
-                        data = await self._manager.verify(
-                            eid_raw, task_id=str(tid) if tid is not None else None
-                        )
+                        if tid is not None and not isinstance(tid, str):
+                            raise GymProtocolError(
+                                400, "INVALID_REQUEST", "task_id must be a string"
+                            )
+                        data = await self._manager.verify(eid_raw, task_id=tid)
                         await ws.send_json({"type": "verification", "request_id": req_id, **data})
                     elif msg_type == "state":
                         eid_raw = msg.get("episode_id", current_episode_id)
@@ -482,11 +510,26 @@ class OpenEnvServer:
                             raise GymProtocolError(
                                 400, "INVALID_REQUEST", "search requires active episode_id"
                             )
+                        raw_q = msg.get("query_text", "")
+                        if not isinstance(raw_q, str):
+                            raise GymProtocolError(
+                                400, "INVALID_REQUEST", "query_text must be a string"
+                            )
+                        raw_limit = msg.get("limit", 10)
+                        if type(raw_limit) is not int:
+                            raise GymProtocolError(
+                                400, "INVALID_REQUEST", "limit must be an integer"
+                            )
+                        raw_vec = msg.get("enable_vector", False)
+                        if type(raw_vec) is not bool:
+                            raise GymProtocolError(
+                                400, "INVALID_REQUEST", "enable_vector must be a boolean"
+                            )
                         data = await self._manager.search_episode(
                             eid_raw,
-                            query_text=str(msg.get("query_text", "")),
-                            limit=int(msg.get("limit", 10)),
-                            enable_vector=bool(msg.get("enable_vector", False)),
+                            query_text=raw_q,
+                            limit=raw_limit,
+                            enable_vector=raw_vec,
                         )
                         await ws.send_json({"type": "search_result", "request_id": req_id, **data})
                     elif msg_type == "close":
@@ -522,6 +565,16 @@ class OpenEnvServer:
                             "message": str(exc),
                         }
                     )
+                except Exception as exc:
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "request_id": req_id,
+                            "status_code": 500,
+                            "error_code": "INTERNAL_ERROR",
+                            "message": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
         finally:
             await ws.close()
             for leaked_eid in list(owned_episodes):
@@ -529,187 +582,6 @@ class OpenEnvServer:
                     await self._manager.close(
                         leaked_eid, reason="ws_disconnect", truncate_if_slot_idle=True
                     )
-
-
-class OpenEnvClientError(RuntimeError):
-    """Typed client error raised when OpenEnv server returns non-2xx or WS error frame."""
-
-    def __init__(
-        self,
-        status_code: int,
-        error_code: str,
-        message: str,
-        payload: dict[str, Any] | None = None,
-    ) -> None:
-        self.status_code = status_code
-        self.error_code = error_code
-        self.payload = payload or {}
-        super().__init__(f"[{status_code} {error_code}] {message}")
-
-
-class AsyncOpenEnvWSSession:
-    """Persistent WebSocket client session returned by ``AsyncOpenEnvClient.websocket()``."""
-
-    def __init__(self, ws: WSConnection) -> None:
-        self._ws = ws
-        self._seq = 0
-
-    async def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
-        self._seq += 1
-        req = {"request_id": f"req-{self._seq}", **payload}
-        await self._ws.send_json(req)
-        resp = await self._ws.recv_json()
-        if not isinstance(resp, dict):
-            raise OpenEnvClientError(503, "CONNECTION_CLOSED", "WebSocket closed unexpectedly")
-        if resp.get("type") == "error":
-            raise OpenEnvClientError(
-                int(resp.get("status_code", 400)),
-                str(resp.get("error_code", "ERROR")),
-                str(resp.get("message", "OpenEnv WebSocket error")),
-                resp,
-            )
-        return resp
-
-    async def reset(self, **kwargs: Any) -> dict[str, Any]:
-        return await self._rpc({"type": "reset", **kwargs})
-
-    async def step(
-        self, action: Mapping[str, Any], *, episode_id: str | None = None
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"type": "step", "action": dict(action)}
-        if episode_id is not None:
-            payload["episode_id"] = episode_id
-        return await self._rpc(payload)
-
-    async def verify(
-        self, *, episode_id: str | None = None, task_id: str | None = None
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"type": "verify"}
-        if episode_id is not None:
-            payload["episode_id"] = episode_id
-        if task_id is not None:
-            payload["task_id"] = task_id
-        return await self._rpc(payload)
-
-    async def state(self, *, episode_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"type": "state"}
-        if episode_id is not None:
-            payload["episode_id"] = episode_id
-        return await self._rpc(payload)
-
-    async def search(
-        self, query_text: str, *, episode_id: str | None = None, limit: int = 10
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"type": "search", "query_text": query_text, "limit": limit}
-        if episode_id is not None:
-            payload["episode_id"] = episode_id
-        return await self._rpc(payload)
-
-    async def close(self, *, episode_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"type": "close"}
-        if episode_id is not None:
-            payload["episode_id"] = episode_id
-        return await self._rpc(payload)
-
-    async def disconnect(self) -> None:
-        await self._ws.close()
-
-    async def __aenter__(self) -> AsyncOpenEnvWSSession:
-        return self
-
-    async def __aexit__(self, *_exc: object) -> None:
-        await self.disconnect()
-
-
-class AsyncOpenEnvClient:
-    """Zero-dependency standard OpenEnv async client (HTTP/1.1 + WebSocket)."""
-
-    def __init__(self, host: str, port: int, *, timeout: float = 30.0) -> None:
-        self._host = host
-        self._port = port
-        self._timeout = timeout
-
-    async def _req(self, method: str, path: str, body: Any | None = None) -> dict[str, Any]:
-        status, _hdrs, data = await http_json_request(
-            self._host, self._port, method, path, body=body, timeout=self._timeout
-        )
-        if status >= 400:
-            err_dict = data if isinstance(data, dict) else {}
-            raise OpenEnvClientError(
-                status,
-                str(err_dict.get("error_code", "HTTP_ERROR")),
-                str(err_dict.get("message", f"HTTP {status}")),
-                err_dict,
-            )
-        return data if isinstance(data, dict) else {"data": data}
-
-    async def health(self) -> dict[str, Any]:
-        return await self._req("GET", "/health")
-
-    async def schema(self) -> dict[str, Any]:
-        return await self._req("GET", "/schema")
-
-    async def list_tasks(self) -> dict[str, Any]:
-        return await self._req("GET", "/tasks")
-
-    async def pareto(self) -> dict[str, Any]:
-        return await self._req("GET", "/pareto")
-
-    async def reset(self, **kwargs: Any) -> dict[str, Any]:
-        return await self._req("POST", "/reset", kwargs)
-
-    async def batch_reset(self, items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        return await self._req("POST", "/reset/batch", {"items": [dict(i) for i in items]})
-
-    async def step(self, episode_id: str, action: Mapping[str, Any]) -> dict[str, Any]:
-        return await self._req("POST", "/step", {"episode_id": episode_id, "action": dict(action)})
-
-    async def verify(self, episode_id: str, *, task_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"episode_id": episode_id}
-        if task_id is not None:
-            payload["task_id"] = task_id
-        return await self._req("POST", "/verify", payload)
-
-    async def state(self, episode_id: str | None = None) -> dict[str, Any]:
-        qs = f"?{urlencode({'episode_id': episode_id})}" if episode_id is not None else ""
-        return await self._req("GET", f"/state{qs}")
-
-    async def close(self, episode_id: str) -> dict[str, Any]:
-        return await self._req("POST", "/close", {"episode_id": episode_id})
-
-    async def search(
-        self,
-        episode_id: str,
-        query_text: str,
-        *,
-        limit: int = 10,
-        enable_vector: bool = False,
-    ) -> dict[str, Any]:
-        return await self._req(
-            "POST",
-            "/search",
-            {
-                "episode_id": episode_id,
-                "query_text": query_text,
-                "limit": limit,
-                "enable_vector": enable_vector,
-            },
-        )
-
-    async def manifest(
-        self,
-        *,
-        task_ids: Sequence[str] | None = None,
-        framework: ManifestFramework = "generic",
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"framework": framework}
-        if task_ids is not None:
-            payload["task_ids"] = list(task_ids)
-        return await self._req("POST", "/manifest", payload)
-
-    async def connect_ws(self, path: str = "/ws") -> AsyncOpenEnvWSSession:
-        ws = await ws_connect(self._host, self._port, path=path, timeout=self._timeout)
-        return AsyncOpenEnvWSSession(ws)
 
 
 __all__ = [

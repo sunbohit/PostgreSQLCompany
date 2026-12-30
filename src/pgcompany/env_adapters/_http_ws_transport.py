@@ -46,6 +46,17 @@ class TransportError(RuntimeError):
         super().__init__(message)
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise json.JSONDecodeError(
+        f"Non-finite JSON constant {token!r} is forbidden by RFC 8259", token, 0
+    )
+
+
+def strict_json_loads(text: str) -> Any:
+    """Parse JSON strictly per RFC 8259 (rejects ``NaN``, ``Infinity``, ``-Infinity``)."""
+    return json.loads(text, parse_constant=_reject_non_finite_constant)
+
+
 @dataclass(frozen=True)
 class HTTPRequest:
     method: str
@@ -71,7 +82,9 @@ class HTTPResponse:
         *,
         headers: dict[str, str] | None = None,
     ) -> HTTPResponse:
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         return cls(
             status=status,
             body=raw,
@@ -87,6 +100,49 @@ class HTTPResponse:
             content_type="",
             headers=dict(headers) if headers else {},
         )
+
+
+async def _read_chunked_body(
+    reader: asyncio.StreamReader,
+    *,
+    max_body_bytes: int,
+    timeout: float,
+) -> bytes:
+    """Decode an RFC 9112 ``Transfer-Encoding: chunked`` body with strict size cap."""
+    buf = bytearray()
+    while True:
+        try:
+            raw_size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=timeout)
+        except (asyncio.IncompleteReadError, TimeoutError, asyncio.LimitOverrunError) as exc:
+            raise TransportError(400, "Malformed or incomplete chunked size line") from exc
+        size_token = raw_size_line[:-2].decode("latin-1").split(";", 1)[0].strip()
+        if not size_token:
+            raise TransportError(400, "Empty chunk size line")
+        try:
+            chunk_size = int(size_token, 16)
+        except ValueError as exc:
+            raise TransportError(400, f"Invalid hex chunk size: {size_token!r}") from exc
+        if chunk_size < 0:
+            raise TransportError(400, "Negative chunk size")
+        if chunk_size == 0:
+            # Consume optional trailer headers up to final CRLF
+            while True:
+                try:
+                    trailer = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=timeout)
+                except (asyncio.IncompleteReadError, TimeoutError, asyncio.LimitOverrunError) as e:
+                    raise TransportError(400, "Incomplete chunked trailer section") from e
+                if trailer == b"\r\n":
+                    return bytes(buf)
+        if len(buf) + chunk_size > max_body_bytes:
+            raise TransportError(413, f"Chunked request body exceeds {max_body_bytes} bytes")
+        try:
+            chunk = await asyncio.wait_for(reader.readexactly(chunk_size), timeout=timeout)
+            crlf = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+        except (asyncio.IncompleteReadError, TimeoutError) as exc:
+            raise TransportError(400, "Incomplete chunked body payload") from exc
+        if crlf != b"\r\n":
+            raise TransportError(400, "Missing CRLF after chunk payload")
+        buf.extend(chunk)
 
 
 async def read_http_request(
@@ -119,11 +175,29 @@ async def read_http_request(
         if ":" not in hdr_line:
             continue
         k, v = hdr_line.split(":", 1)
-        headers[k.strip().lower()] = v.strip()
+        lk = k.strip().lower()
+        val = v.strip()
+        if lk == "content-length" and lk in headers and headers[lk] != val:
+            raise TransportError(400, "Conflicting duplicate Content-Length headers")
+        if lk == "transfer-encoding" and lk in headers:
+            headers[lk] = f"{headers[lk]}, {val}"
+        else:
+            headers[lk] = val
 
+    te_raw = headers.get("transfer-encoding")
     content_len_raw = headers.get("content-length")
+    if te_raw is not None and content_len_raw is not None:
+        raise TransportError(400, "Conflicting Transfer-Encoding and Content-Length headers")
+
     body = b""
-    if content_len_raw is not None:
+    if te_raw is not None:
+        te_tokens = [t.strip().lower() for t in te_raw.split(",") if t.strip()]
+        if te_tokens != ["chunked"]:
+            raise TransportError(400, f"Unsupported Transfer-Encoding: {te_raw!r}")
+        body = await _read_chunked_body(
+            reader, max_body_bytes=max_body_bytes, timeout=header_timeout
+        )
+    elif content_len_raw is not None:
         try:
             content_len = int(content_len_raw)
         except ValueError as exc:
@@ -270,12 +344,15 @@ class WSConnection:
                 await self._writer.drain()
 
     async def send_json(self, obj: Any) -> None:
-        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
         await self._send_frame(0x1, raw)
 
     async def recv_json(self, *, timeout: float | None = None) -> Any | None:
-        """Read next JSON text message; return ``None`` on clean CLOSE or EOF."""
+        """Read next JSON text message with cumulative fragment limit & RFC 6455 FSM."""
         fragments: list[bytes] = []
+        total_bytes = 0
         while True:
             try:
                 head2 = await (
@@ -304,9 +381,17 @@ class WSConnection:
                 length = struct.unpack("!H", await self._reader.readexactly(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
-            if length > self._max_frame_bytes:
+
+            if opcode >= 0x8:  # Control frames (RFC 6455 §5.5: fin=1, len<=125)
+                if not fin or length > 125:
+                    await self.close(code=1002)
+                    raise TransportError(400, "RFC 6455 violation: invalid control frame")
+            elif length > self._max_frame_bytes or (total_bytes + length) > self._max_frame_bytes:
                 await self.close(code=1009)
-                raise TransportError(413, f"WebSocket frame exceeds {self._max_frame_bytes} bytes")
+                raise TransportError(
+                    413,
+                    f"WebSocket message exceeds cumulative limit of {self._max_frame_bytes} bytes",
+                )
 
             mask_key = await self._reader.readexactly(4) if masked else b""
             payload = await self._reader.readexactly(length) if length > 0 else b""
@@ -321,11 +406,30 @@ class WSConnection:
                 continue
             if opcode == 0xA:  # PONG
                 continue
-            if opcode in (0x1, 0x0):  # TEXT or CONTINUATION
+            if opcode == 0x0:  # CONTINUATION
+                if not fragments:
+                    await self.close(code=1002)
+                    raise TransportError(
+                        400,
+                        "RFC 6455 violation: unexpected continuation frame without initial frame",
+                    )
                 fragments.append(payload)
+                total_bytes += length
                 if fin:
                     text = b"".join(fragments).decode("utf-8")
-                    return json.loads(text)
+                    return strict_json_loads(text)
+            elif opcode == 0x1:  # TEXT
+                if fragments:
+                    await self.close(code=1002)
+                    raise TransportError(
+                        400,
+                        "RFC 6455 violation: new text frame started before prior message completed",
+                    )
+                fragments.append(payload)
+                total_bytes += length
+                if fin:
+                    text = b"".join(fragments).decode("utf-8")
+                    return strict_json_loads(text)
             else:
                 await self.close(code=1003)
                 raise TransportError(400, f"Unsupported WebSocket opcode={opcode}")
@@ -457,6 +561,7 @@ __all__ = [
     "http_json_request",
     "is_websocket_upgrade",
     "read_http_request",
+    "strict_json_loads",
     "write_http_response",
     "ws_connect",
 ]

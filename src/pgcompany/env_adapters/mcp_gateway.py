@@ -14,20 +14,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from pgcompany.env_adapters._episode_manager import (
     AsyncRLVREpisodeManager,
     GymProtocolError,
     serialize_tool_spec,
 )
+from pgcompany.env_adapters._gym_clients import AsyncMCPClient, MCPClientError
 from pgcompany.env_adapters._http_ws_transport import (
     HTTPRequest,
     HTTPResponse,
-    http_json_request,
+    strict_json_loads,
 )
 from pgcompany.env_adapters.split_firewall import SplitProtectionError
 
@@ -198,7 +200,7 @@ def _jsonrpc_error(
 
 def _mcp_tool_content(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
     """Format standard MCP 2025-06-18 ``tools/call`` result with text + structuredContent."""
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return {
         "content": [{"type": "text", "text": text}],
         "structuredContent": payload,
@@ -213,49 +215,93 @@ class _MCPSessionState:
     initialized: bool = False
     current_episode_id: str | None = None
     owned_episodes: set[str] = field(default_factory=set)
+    last_activity_mono: float = field(default_factory=time.monotonic)
 
 
 class MCPToolGateway:
     """MCP ``2025-06-18`` JSON-RPC 2.0 gateway wrapping ``AsyncRLVREpisodeManager``."""
 
-    def __init__(self, manager: AsyncRLVREpisodeManager) -> None:
+    def __init__(
+        self,
+        manager: AsyncRLVREpisodeManager,
+        *,
+        session_ttl_seconds: float | None = None,
+    ) -> None:
         self._manager = manager
+        self._session_ttl_seconds = (
+            manager.config.mcp_session_ttl_seconds
+            if session_ttl_seconds is None
+            else session_ttl_seconds
+        )
         self._sessions: dict[str, _MCPSessionState] = {}
         self._sessions_lock = asyncio.Lock()
 
-    async def _get_or_create_session(self, session_id: str | None) -> _MCPSessionState:
+    @property
+    def active_session_count(self) -> int:
+        return len(self._sessions)
+
+    async def _create_fresh_session(self, *, fixed_id: str | None = None) -> _MCPSessionState:
         async with self._sessions_lock:
-            if session_id and session_id in self._sessions:
-                return self._sessions[session_id]
-            sid = session_id or f"mcp-{uuid.uuid4().hex[:16]}"
-            st = _MCPSessionState(session_id=sid)
+            sid = fixed_id or f"mcp-{uuid.uuid4().hex[:16]}"
+            st = _MCPSessionState(session_id=sid, last_activity_mono=time.monotonic())
             self._sessions[sid] = st
             return st
 
-    async def close_mcp_session(self, session_id: str) -> int:
-        """Close an MCP session and release any unclosed episodes it opened."""
+    async def _lookup_existing_session(self, session_id: str) -> _MCPSessionState | None:
+        async with self._sessions_lock:
+            st = self._sessions.get(session_id)
+            if st is not None:
+                st.last_activity_mono = time.monotonic()
+            return st
+
+    async def _get_or_create_stdio_session(self, session_id: str | None) -> _MCPSessionState:
+        async with self._sessions_lock:
+            if session_id and session_id in self._sessions:
+                st = self._sessions[session_id]
+                st.last_activity_mono = time.monotonic()
+                return st
+            sid = session_id or f"mcp-stdio-{uuid.uuid4().hex[:12]}"
+            st = _MCPSessionState(session_id=sid, last_activity_mono=time.monotonic())
+            self._sessions[sid] = st
+            return st
+
+    async def close_mcp_session(self, session_id: str) -> bool:
+        """Close an MCP session and release any unclosed episodes; return True if existed."""
         async with self._sessions_lock:
             st = self._sessions.pop(session_id, None)
         if st is None:
-            return 0
-        closed = 0
+            return False
         for eid in list(st.owned_episodes):
             with contextlib.suppress(Exception):
                 await self._manager.close(eid, reason="client_close", truncate_if_slot_idle=True)
-                closed += 1
-        return closed
+        return True
+
+    async def reap_expired_sessions(self, *, ttl_seconds: float | None = None) -> list[str]:
+        """Evict idle MCP sessions exceeding TTL and close any episodes they still own."""
+        limit = self._session_ttl_seconds if ttl_seconds is None else ttl_seconds
+        now = time.monotonic()
+        async with self._sessions_lock:
+            expired = [
+                sid for sid, st in self._sessions.items() if (now - st.last_activity_mono) >= limit
+            ]
+        reaped: list[str] = []
+        for sid in expired:
+            if await self.close_mcp_session(sid):
+                reaped.append(sid)
+        return reaped
 
     async def handle_jsonrpc_message(
         self,
         raw_msg: Any,
         *,
         session_id: str | None = None,
+        transport: Literal["http", "stdio"] = "stdio",
     ) -> tuple[dict[str, Any] | None, str, int]:
         """Dispatch one JSON-RPC 2.0 message -> ``(response_or_None, session_id, http_code)``."""
         if not isinstance(raw_msg, Mapping):
             return (
                 _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "JSON-RPC message must be an object"),
-                session_id or "",
+                "",
                 400,
             )
         if raw_msg.get("jsonrpc") != "2.0":
@@ -265,7 +311,7 @@ class MCPToolGateway:
                     JSONRPC_INVALID_REQUEST,
                     "Only JSON-RPC 2.0 is supported",
                 ),
-                session_id or "",
+                "",
                 400,
             )
 
@@ -273,7 +319,7 @@ class MCPToolGateway:
         if not isinstance(method, str) or not method:
             return (
                 _jsonrpc_error(raw_msg.get("id"), JSONRPC_INVALID_REQUEST, "Missing method"),
-                session_id or "",
+                "",
                 400,
             )
         req_id = raw_msg.get("id")
@@ -284,11 +330,44 @@ class MCPToolGateway:
         if not isinstance(params, Mapping):
             return (
                 _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "params must be a JSON object"),
-                session_id or "",
+                "",
                 400,
             )
 
-        sess = await self._get_or_create_session(session_id)
+        # MCP 2025-06-18 Streamable HTTP session rules:
+        # - initialize always allocates a fresh server-generated MCP-Session-Id.
+        # - Non-initialize requests with unknown/deleted MCP-Session-Id MUST return HTTP 404.
+        # - Non-initialize requests without MCP-Session-Id return HTTP 400.
+        if transport == "http":
+            if method == "initialize":
+                sess = await self._create_fresh_session()
+            else:
+                if not session_id or not session_id.strip():
+                    return (
+                        _jsonrpc_error(
+                            req_id,
+                            JSONRPC_INVALID_REQUEST,
+                            "Missing MCP-Session-Id header; call initialize first",
+                            data={"error_code": "MCP_SESSION_REQUIRED", "status_code": 400},
+                        ),
+                        "",
+                        400,
+                    )
+                existing = await self._lookup_existing_session(session_id.strip())
+                if existing is None:
+                    return (
+                        _jsonrpc_error(
+                            req_id,
+                            MCP_ERR_NOT_FOUND,
+                            f"Unknown or terminated MCP-Session-Id {session_id!r}; re-initialize",
+                            data={"error_code": "MCP_SESSION_NOT_FOUND", "status_code": 404},
+                        ),
+                        "",
+                        404,
+                    )
+                sess = existing
+        else:
+            sess = await self._get_or_create_stdio_session(session_id)
 
         if method == "notifications/initialized":
             sess.initialized = True
@@ -375,13 +454,17 @@ class MCPToolGateway:
 
             if tname == "env_state":
                 eid_raw = raw_args.get("episode_id", sess.current_episode_id)
-                res = await self._manager.state(str(eid_raw) if eid_raw is not None else None)
+                if eid_raw is not None and not isinstance(eid_raw, str):
+                    raise GymProtocolError(400, "INVALID_REQUEST", "episode_id must be a string")
+                res = await self._manager.state(eid_raw)
                 return _jsonrpc_result(req_id, _mcp_tool_content(res)), sess.session_id, 200
 
             if tname == "env_verify":
                 eid = self._resolve_episode_id(raw_args, meta_map, sess)
                 tid = raw_args.get("task_id")
-                res = await self._manager.verify(eid, task_id=str(tid) if tid is not None else None)
+                if tid is not None and not isinstance(tid, str):
+                    raise GymProtocolError(400, "INVALID_REQUEST", "task_id must be a string")
+                res = await self._manager.verify(eid, task_id=tid)
                 is_err = res.get("execution_status") == "env_error"
                 return (
                     _jsonrpc_result(req_id, _mcp_tool_content(res, is_error=is_err)),
@@ -397,19 +480,33 @@ class MCPToolGateway:
 
             if tname == "env_search":
                 eid = self._resolve_episode_id(raw_args, meta_map, sess)
+                raw_q = raw_args.get("query_text", "")
+                if not isinstance(raw_q, str):
+                    raise GymProtocolError(400, "INVALID_REQUEST", "query_text must be a string")
+                raw_limit = raw_args.get("limit", 10)
+                if type(raw_limit) is not int:
+                    raise GymProtocolError(400, "INVALID_REQUEST", "limit must be an integer")
+                raw_vec = raw_args.get("enable_vector", False)
+                if type(raw_vec) is not bool:
+                    raise GymProtocolError(
+                        400, "INVALID_REQUEST", "enable_vector must be a boolean"
+                    )
                 res = await self._manager.search_episode(
                     eid,
-                    query_text=str(raw_args.get("query_text", "")),
-                    limit=int(raw_args.get("limit", 10)),
-                    enable_vector=bool(raw_args.get("enable_vector", False)),
+                    query_text=raw_q,
+                    limit=raw_limit,
+                    enable_vector=raw_vec,
                 )
                 return _jsonrpc_result(req_id, _mcp_tool_content(res)), sess.session_id, 200
 
             if tname == "env_final_response":
                 eid = self._resolve_episode_id(raw_args, meta_map, sess)
+                raw_ct = raw_args.get("content_text", "")
+                if not isinstance(raw_ct, str):
+                    raise GymProtocolError(400, "INVALID_REQUEST", "content_text must be a string")
                 action: dict[str, Any] = {
                     "proposal_kind": "final_response",
-                    "content_text": str(raw_args.get("content_text", "")),
+                    "content_text": raw_ct,
                 }
                 if "token_ids" in raw_args:
                     action["token_ids"] = raw_args["token_ids"]
@@ -425,10 +522,13 @@ class MCPToolGateway:
 
             if tname == "env_wait":
                 eid = self._resolve_episode_id(raw_args, meta_map, sess)
+                raw_ct = raw_args.get("content_text", "")
+                if not isinstance(raw_ct, str):
+                    raise GymProtocolError(400, "INVALID_REQUEST", "content_text must be a string")
                 action = {
                     "proposal_kind": "wait",
                     "wait_reason": raw_args.get("wait_reason"),
-                    "content_text": str(raw_args.get("content_text", "")),
+                    "content_text": raw_ct,
                 }
                 if "token_ids" in raw_args:
                     action["token_ids"] = raw_args["token_ids"]
@@ -444,7 +544,9 @@ class MCPToolGateway:
 
             # DomainPack canonical/exposed tool call routed through EnvSession.step()
             eid = self._resolve_episode_id(raw_args, meta_map, sess)
-            clean_args = {k: v for k, v in raw_args.items() if k != "_episode_id"}
+            clean_args = {
+                k: v for k, v in raw_args.items() if k not in ("_episode_id", "episode_id")
+            }
             action = {
                 "proposal_kind": "tool_call",
                 "tool_name": tname,
@@ -480,7 +582,7 @@ class MCPToolGateway:
                 sess.session_id,
                 exc.status_code if exc.status_code in (400, 403, 404, 409, 429, 503) else 200,
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return (
                 _jsonrpc_error(
                     req_id,
@@ -490,6 +592,17 @@ class MCPToolGateway:
                 ),
                 sess.session_id,
                 400,
+            )
+        except Exception as exc:
+            return (
+                _jsonrpc_error(
+                    req_id,
+                    JSONRPC_INTERNAL_ERROR,
+                    f"{type(exc).__name__}: {exc}",
+                    data={"error_code": "INTERNAL_ERROR", "status_code": 500},
+                ),
+                sess.session_id,
+                500,
             )
 
     @staticmethod
@@ -516,8 +629,27 @@ class MCPToolGateway:
         """Streamable HTTP handler (``POST /mcp`` & ``DELETE /mcp``)."""
         sid = req.headers.get("mcp-session-id")
         if req.method == "DELETE":
-            if sid:
-                await self.close_mcp_session(sid)
+            if not sid or not sid.strip():
+                return HTTPResponse.json(
+                    400,
+                    _jsonrpc_error(
+                        None,
+                        JSONRPC_INVALID_REQUEST,
+                        "DELETE /mcp requires MCP-Session-Id header",
+                        data={"error_code": "MCP_SESSION_REQUIRED", "status_code": 400},
+                    ),
+                )
+            existed = await self.close_mcp_session(sid.strip())
+            if not existed:
+                return HTTPResponse.json(
+                    404,
+                    _jsonrpc_error(
+                        None,
+                        MCP_ERR_NOT_FOUND,
+                        f"Unknown or already deleted MCP-Session-Id {sid!r}",
+                        data={"error_code": "MCP_SESSION_NOT_FOUND", "status_code": 404},
+                    ),
+                )
             return HTTPResponse.empty(204)
 
         if req.method != "POST":
@@ -526,14 +658,20 @@ class MCPToolGateway:
                 _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, f"Method {req.method} not allowed"),
             )
         try:
-            raw_msg = json.loads(req.body.decode("utf-8"))
+            raw_msg = strict_json_loads(req.body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             return HTTPResponse.json(
-                400, _jsonrpc_error(None, JSONRPC_PARSE_ERROR, f"Invalid JSON: {exc}")
+                400,
+                _jsonrpc_error(
+                    None,
+                    JSONRPC_PARSE_ERROR,
+                    f"Invalid JSON: {exc}",
+                    data={"error_code": "INVALID_JSON", "status_code": 400},
+                ),
             )
 
         resp_obj, bound_sid, http_status = await self.handle_jsonrpc_message(
-            raw_msg, session_id=sid
+            raw_msg, session_id=sid, transport="http"
         )
         out_headers: dict[str, str] = {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
         if bound_sid:
@@ -560,205 +698,44 @@ class MCPToolGateway:
                 if not line:
                     continue
                 try:
-                    msg = json.loads(line.decode("utf-8"))
+                    msg = strict_json_loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    err = _jsonrpc_error(None, JSONRPC_PARSE_ERROR, f"Invalid JSON: {exc}")
-                    writer.write((json.dumps(err) + "\n").encode("utf-8"))
+                    err = _jsonrpc_error(
+                        None,
+                        JSONRPC_PARSE_ERROR,
+                        f"Invalid JSON: {exc}",
+                        data={"error_code": "INVALID_JSON", "status_code": 400},
+                    )
+                    writer.write((json.dumps(err, allow_nan=False) + "\n").encode("utf-8"))
                     await writer.drain()
                     continue
-                resp_obj, sid, _code = await self.handle_jsonrpc_message(msg, session_id=sid)
+                try:
+                    resp_obj, sid, _code = await self.handle_jsonrpc_message(
+                        msg, session_id=sid, transport="stdio"
+                    )
+                except Exception as exc:
+                    req_id = msg.get("id") if isinstance(msg, Mapping) else None
+                    resp_obj = _jsonrpc_error(
+                        req_id,
+                        JSONRPC_INTERNAL_ERROR,
+                        f"{type(exc).__name__}: {exc}",
+                        data={"error_code": "INTERNAL_ERROR", "status_code": 500},
+                    )
                 if resp_obj is not None:
                     writer.write(
                         (
-                            json.dumps(resp_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+                            json.dumps(
+                                resp_obj,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                                allow_nan=False,
+                            )
+                            + "\n"
                         ).encode("utf-8")
                     )
                     await writer.drain()
         finally:
             await self.close_mcp_session(sid)
-
-
-class MCPClientError(RuntimeError):
-    """Typed JSON-RPC 2.0 / MCP client error."""
-
-    def __init__(
-        self,
-        code: int,
-        error_code: str,
-        message: str,
-        *,
-        data: dict[str, Any] | None = None,
-        http_status: int | None = None,
-    ) -> None:
-        self.code = code
-        self.error_code = error_code
-        self.data = data or {}
-        self.http_status = http_status
-        super().__init__(f"[MCP {code} {error_code}] {message}")
-
-
-class AsyncMCPClient:
-    """Zero-dependency MCP ``2025-06-18`` JSON-RPC 2.0 client (Streamable HTTP or stdio)."""
-
-    def __init__(
-        self,
-        *,
-        host: str | None = None,
-        port: int | None = None,
-        path: str = "/mcp",
-        stdio_reader: asyncio.StreamReader | None = None,
-        stdio_writer: asyncio.StreamWriter | None = None,
-        timeout: float = 30.0,
-    ) -> None:
-        self._host = host
-        self._port = port
-        self._path = path
-        self._reader = stdio_reader
-        self._writer = stdio_writer
-        self._timeout = timeout
-        self._session_id: str | None = None
-        self._req_seq = 0
-
-    @classmethod
-    def http(
-        cls, host: str, port: int, *, path: str = "/mcp", timeout: float = 30.0
-    ) -> AsyncMCPClient:
-        return cls(host=host, port=port, path=path, timeout=timeout)
-
-    @classmethod
-    def stdio(
-        cls,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        *,
-        timeout: float = 30.0,
-    ) -> AsyncMCPClient:
-        return cls(stdio_reader=reader, stdio_writer=writer, timeout=timeout)
-
-    @property
-    def session_id(self) -> str | None:
-        return self._session_id
-
-    async def _rpc(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        *,
-        notification: bool = False,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
-        if not notification:
-            self._req_seq += 1
-            payload["id"] = self._req_seq
-        if params is not None:
-            payload["params"] = params
-
-        if self._host is not None and self._port is not None:
-            hdrs: dict[str, str] = {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
-            if self._session_id is not None:
-                hdrs["MCP-Session-Id"] = self._session_id
-            status, resp_hdrs, data = await http_json_request(
-                self._host,
-                self._port,
-                "POST",
-                self._path,
-                body=payload,
-                headers=hdrs,
-                timeout=self._timeout,
-            )
-            if "mcp-session-id" in resp_hdrs:
-                self._session_id = resp_hdrs["mcp-session-id"]
-            if notification:
-                return {}
-            if not isinstance(data, dict):
-                raise MCPClientError(
-                    JSONRPC_INTERNAL_ERROR, "INVALID_RESPONSE", f"HTTP {status}", http_status=status
-                )
-            if "error" in data:
-                err = data["error"]
-                edata = err.get("data") if isinstance(err.get("data"), dict) else {}
-                raise MCPClientError(
-                    int(err.get("code", JSONRPC_INTERNAL_ERROR)),
-                    str(edata.get("error_code", "MCP_ERROR")),
-                    str(err.get("message", "MCP error")),
-                    data=edata,
-                    http_status=status,
-                )
-            res = data.get("result")
-            return dict(res) if isinstance(res, dict) else {}
-
-        if self._reader is None or self._writer is None:
-            raise MCPClientError(
-                JSONRPC_INTERNAL_ERROR,
-                "UNCONFIGURED_CLIENT",
-                "AsyncMCPClient requires either HTTP (host, port) or stdio (reader, writer)",
-            )
-        self._writer.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
-        await self._writer.drain()
-        if notification:
-            return {}
-        line = await asyncio.wait_for(self._reader.readline(), timeout=self._timeout)
-        if not line:
-            raise MCPClientError(MCP_ERR_INFRA, "EOF", "MCP stdio stream closed")
-        data = json.loads(line.decode("utf-8"))
-        if "error" in data:
-            err = data["error"]
-            edata = err.get("data") if isinstance(err.get("data"), dict) else {}
-            raise MCPClientError(
-                int(err.get("code", JSONRPC_INTERNAL_ERROR)),
-                str(edata.get("error_code", "MCP_ERROR")),
-                str(err.get("message", "MCP error")),
-                data=edata,
-            )
-        res = data.get("result")
-        return dict(res) if isinstance(res, dict) else {}
-
-    async def initialize(self, *, client_name: str = "pgcompany-test-client") -> dict[str, Any]:
-        res = await self._rpc(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": client_name, "version": "0.1.0"},
-            },
-        )
-        await self._rpc("notifications/initialized", {}, notification=True)
-        return res
-
-    async def ping(self) -> dict[str, Any]:
-        return await self._rpc("ping", {})
-
-    async def list_tools(self, *, episode_id: str | None = None) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {}
-        if episode_id is not None:
-            params["episode_id"] = episode_id
-        res = await self._rpc("tools/list", params)
-        raw_tools = res.get("tools", [])
-        return [dict(t) for t in raw_tools if isinstance(t, Mapping)]
-
-    async def call_tool(
-        self,
-        name: str,
-        arguments: Mapping[str, Any] | None = None,
-        *,
-        meta: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {"name": name, "arguments": dict(arguments or {})}
-        if meta is not None:
-            params["_meta"] = dict(meta)
-        return await self._rpc("tools/call", params)
-
-    async def close_session(self) -> None:
-        if self._host is not None and self._port is not None and self._session_id is not None:
-            await http_json_request(
-                self._host,
-                self._port,
-                "DELETE",
-                self._path,
-                headers={"MCP-Session-Id": self._session_id},
-                timeout=self._timeout,
-            )
-            self._session_id = None
 
 
 __all__ = [

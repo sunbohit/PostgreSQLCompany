@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from typing import Any
 
 import psycopg
+import psycopg_pool
 
 from pgcompany.agents.env_session import ConnFactory, LocalEnvSession
 from pgcompany.contracts.branch import OVERLAY_SLOT_COUNT, BranchScope
@@ -22,12 +24,54 @@ from pgcompany.env_adapters._gym_serializers import (
 from pgcompany.env_adapters.split_firewall import (
     ManifestFramework,
     SplitTagFirewall,
+    TaskCatalog,
     export_rlvr_prompt_manifest,
+    fetch_db_company_splits,
 )
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.store.overlay_adapter import OverlayStoreAdapter
+
+
+def build_pool_conn_factory(
+    dsn: str | None,
+    conn_factory: ConnFactory | None,
+    cfg: EpisodeManagerConfig,
+) -> tuple[psycopg_pool.ConnectionPool[psycopg.Connection[Any]] | None, ConnFactory]:
+    """Create either an owned bounded ``ConnectionPool`` or validate an injected factory."""
+    if (dsn is None) == (conn_factory is None):
+        raise ValueError("Provide exactly one of 'dsn' or 'conn_factory'")
+    if dsn is not None:
+        owned = psycopg_pool.ConnectionPool(
+            dsn,
+            min_size=cfg.pool_min_size,
+            max_size=cfg.pool_max_size,
+            timeout=cfg.pool_timeout_seconds,
+            open=True,
+            kwargs={"connect_timeout": 10, "autocommit": False},
+        )
+
+        def _pool_factory() -> AbstractContextManager[psycopg.Connection[Any]]:
+            return owned.connection()
+
+        return owned, _pool_factory
+    if conn_factory is None:
+        raise ValueError("Provide exactly one of 'dsn' or 'conn_factory'")
+    return None, conn_factory
+
+
+def verify_batch_db_splits_sync(
+    conn_factory: ConnFactory,
+    firewall: SplitTagFirewall,
+    parsed_specs: Sequence[tuple[TaskAnchor, TaskContract | None, str | None]],
+) -> None:
+    """Atomically verify DB authoritative ``split_tag`` for every item in a batch reset."""
+    with conn_factory() as conn:
+        firewall.assert_batch_allowed(
+            [(tid, a.company_id, a.split_tag) for a, _c, tid in parsed_specs],
+            conn=conn,
+        )
 
 
 def open_episode_branch_sync(
@@ -135,12 +179,36 @@ def build_manifest_sync(
         )
 
 
+def list_public_tasks_verified_sync(
+    conn_factory: ConnFactory,
+    catalog: TaskCatalog,
+    firewall: SplitTagFirewall,
+) -> tuple[dict[str, Any], ...]:
+    """Filter ``TaskCatalog`` descriptors against BOTH declared and live DB ``split_tag``."""
+    candidates = [
+        e for e in catalog.all_entries() if e.contract.anchor.split_tag in firewall.allowed_splits
+    ]
+    if not candidates:
+        return ()
+    with conn_factory() as conn:
+        db_splits = fetch_db_company_splits(
+            conn, [e.contract.anchor.company_id for e in candidates]
+        )
+    out: list[dict[str, Any]] = []
+    for entry in candidates:
+        db_tag = db_splits.get(entry.contract.anchor.company_id, "eval_holdout")
+        if db_tag in firewall.allowed_splits:
+            out.append(entry.to_public_descriptor())
+    return tuple(out)
+
+
 class OverlaySlotPool:
     """Balances active episodes across the 8 pre-created ``UNLOGGED`` overlay slots.
 
     Relies on migration ``0011_overlay_truncate_lock`` for deadlock-free, TOCTOU-free
     ``pgcompany_truncate_overlay_slot(slot_id, force=False)`` recycling without blocking
-    concurrent rollouts on other slots.
+    concurrent rollouts on other slots, and tracks failed ``release_branch()`` calls in
+    ``_pending_releases`` so transient DB outages never create permanent zombie slots.
     """
 
     def __init__(self, conn_factory: ConnFactory, *, truncate_threshold: int = 16) -> None:
@@ -149,6 +217,7 @@ class OverlaySlotPool:
         self._lock = asyncio.Lock()
         self._active: list[int] = [0] * OVERLAY_SLOT_COUNT
         self._dirty: list[int] = [0] * OVERLAY_SLOT_COUNT
+        self._pending_releases: list[list[BranchScope]] = [[] for _ in range(OVERLAY_SLOT_COUNT)]
         self._cursor: int = 0
 
     async def acquire(self) -> int:
@@ -165,26 +234,71 @@ class OverlaySlotPool:
         async with self._lock:
             self._active[slot_id] = max(0, self._active[slot_id] - 1)
 
-    async def mark_released(
+    async def release_branch_and_recycle(
         self,
-        slot_id: int,
+        branch: BranchScope,
         *,
         truncate_if_idle: bool = False,
     ) -> bool:
-        """Record one branch release and O(1) ``TRUNCATE`` the slot when idle & dirty."""
+        """Release ``branch`` in PG (queuing for retry on transient DB fault) and recycle slot."""
+        slot_id = branch.slot_id
+
+        def _rel() -> None:
+            with self._conn_factory() as conn:
+                OverlayStoreAdapter.release_branch(conn, branch)
+
+        release_ok = False
+        try:
+            await asyncio.to_thread(_rel)
+            release_ok = True
+        except Exception:
+            release_ok = False
+
         should_truncate = False
         async with self._lock:
+            if not release_ok:
+                self._pending_releases[slot_id].append(branch)
             self._active[slot_id] = max(0, self._active[slot_id] - 1)
             self._dirty[slot_id] += 1
-            if self._active[slot_id] == 0 and (
-                truncate_if_idle or self._dirty[slot_id] >= self._threshold
+            if (
+                release_ok
+                and self._active[slot_id] == 0
+                and (truncate_if_idle or self._dirty[slot_id] >= self._threshold)
             ):
                 should_truncate = True
         if should_truncate:
             return await self.try_truncate_idle_slot(slot_id)
         return False
 
+    async def _drain_pending_releases(self, slot_id: int) -> bool:
+        """Retry any previously failed ``release_branch()`` calls for ``slot_id``."""
+        async with self._lock:
+            pending = list(self._pending_releases[slot_id])
+            self._pending_releases[slot_id].clear()
+        if not pending:
+            return True
+
+        def _retry_all(branches: list[BranchScope]) -> list[BranchScope]:
+            still_failed: list[BranchScope] = []
+            for br in branches:
+                try:
+                    with self._conn_factory() as conn:
+                        OverlayStoreAdapter.release_branch(conn, br)
+                except Exception:
+                    still_failed.append(br)
+            return still_failed
+
+        remaining = await asyncio.to_thread(_retry_all, pending)
+        if remaining:
+            async with self._lock:
+                self._pending_releases[slot_id].extend(remaining)
+            return False
+        return True
+
     async def try_truncate_idle_slot(self, slot_id: int) -> bool:
+        if not await self._drain_pending_releases(slot_id):
+            return False
+
         def _trunc() -> bool:
             with self._conn_factory() as conn:
                 try:
@@ -199,14 +313,16 @@ class OverlaySlotPool:
             return False
         if ok:
             async with self._lock:
-                if self._active[slot_id] == 0:
+                if self._active[slot_id] == 0 and not self._pending_releases[slot_id]:
                     self._dirty[slot_id] = 0
         return ok
 
     async def recycle_all_idle_dirty(self) -> int:
         async with self._lock:
             idle_dirty = [
-                s for s in range(OVERLAY_SLOT_COUNT) if self._active[s] == 0 and self._dirty[s] > 0
+                s
+                for s in range(OVERLAY_SLOT_COUNT)
+                if self._active[s] == 0 and (self._dirty[s] > 0 or bool(self._pending_releases[s]))
             ]
         recycled = 0
         for s in idle_dirty:
@@ -225,15 +341,23 @@ class OverlaySlotPool:
             for s in range(OVERLAY_SLOT_COUNT):
                 if self._active[s] == 0:
                     self._dirty[s] = 0
+                    self._pending_releases[s].clear()
 
-    async def snapshot_counts(self) -> tuple[list[int], list[int]]:
+    async def snapshot_counts(self) -> tuple[list[int], list[int], list[int]]:
         async with self._lock:
-            return list(self._active), list(self._dirty)
+            return (
+                list(self._active),
+                list(self._dirty),
+                [len(q) for q in self._pending_releases],
+            )
 
 
 __all__ = [
     "OverlaySlotPool",
     "build_manifest_sync",
+    "build_pool_conn_factory",
+    "list_public_tasks_verified_sync",
     "open_episode_branch_sync",
     "run_episode_search_sync",
+    "verify_batch_db_splits_sync",
 ]
