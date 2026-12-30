@@ -181,6 +181,10 @@ class LocalEnvSession:
         max_steps: int = 32,
         record_shown_receipts: bool = False,
         refresh_observation_on_write: bool = True,
+        response_formatter: Callable[[ToolExecutionReceipt], str] | None = None,
+        fault_injector: (
+            Callable[[int, ActionProposal, ToolCallRequest], ToolExecutionReceipt | None] | None
+        ) = None,
         session_id: str | None = None,
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
@@ -194,6 +198,8 @@ class LocalEnvSession:
         self._max_steps = max_steps
         self._record_shown_receipts = record_shown_receipts
         self._refresh_observation_on_write = refresh_observation_on_write
+        self._response_formatter = response_formatter
+        self._fault_injector = fault_injector
         self._base_session_id: str | None = session_id
         self._episode_index: int = 0
         self._session_id = session_id or f"sess-{uuid.uuid4().hex[:12]}"
@@ -556,64 +562,71 @@ class LocalEnvSession:
         )
 
         try:
-            with self._conn_factory() as conn:
-                receipt = execute_tool(
-                    conn,
-                    req,
-                    registry=self._registry,
-                    shell_profile=self._shell_profile,
-                    branch=self._branch,
-                    memory_revocation_mode=self._memory_revocation_mode,
-                )
-                if receipt.commit_seq is not None and receipt.status in ("committed", "scheduled"):
-                    self._committed_command_ids.append(receipt.command_id)
-                    self._committed_write_tools.append(receipt.canonical_tool_name)
-                    self._written_entity_ids.update(_extract_written_entity_ids(receipt))
-                    # Advance slice seq only when stepping from frontier (never jump over
-                    # pre-existing future commits on a historical evaluation slice).
-                    if receipt.commit_seq == self._current_seq + 1:
-                        self._current_seq = receipt.commit_seq
-
-                if (
-                    self._record_shown_receipts
-                    and receipt.canonical_tool_name == "read_record"
-                    and receipt.status == "committed"
-                    and isinstance(receipt.result.get("entity_id"), str)
-                    and isinstance(receipt.result.get("version"), int)
-                    and isinstance(receipt.result.get("commit_seq"), int)
-                ):
-                    record_shown_visibility_receipt(
+            injected = (
+                self._fault_injector(step_idx, proposal, req)
+                if self._fault_injector is not None
+                else None
+            )
+            if injected is not None:
+                receipt = injected
+                obs = self._last_observation
+            else:
+                with self._conn_factory() as conn:
+                    receipt = execute_tool(
                         conn,
-                        company_id=anchor.company_id,
-                        principal_id=anchor.principal_id,
-                        entity_id=receipt.result["entity_id"],
-                        version=receipt.result["version"],
-                        at_sim_time=anchor.as_of,
-                        commit_seq=receipt.result["commit_seq"],
+                        req,
+                        registry=self._registry,
+                        shell_profile=self._shell_profile,
                         branch=self._branch,
+                        memory_revocation_mode=self._memory_revocation_mode,
                     )
+                    if receipt.commit_seq is not None and receipt.status in (
+                        "committed",
+                        "scheduled",
+                    ):
+                        self._committed_command_ids.append(receipt.command_id)
+                        self._committed_write_tools.append(receipt.canonical_tool_name)
+                        self._written_entity_ids.update(_extract_written_entity_ids(receipt))
+                        if receipt.commit_seq == self._current_seq + 1:
+                            self._current_seq = receipt.commit_seq
 
-                obs: ObservationEnvelope | None
-                if (
-                    self._refresh_observation_on_write
-                    and receipt.commit_seq is not None
-                    and receipt.status in ("committed", "scheduled")
-                ):
-                    with conn.transaction():
-                        conn.execute("SET LOCAL TRANSACTION READ ONLY")
-                        obs = observe(
+                    if (
+                        self._record_shown_receipts
+                        and receipt.canonical_tool_name == "read_record"
+                        and receipt.status == "committed"
+                        and isinstance(receipt.result.get("entity_id"), str)
+                        and isinstance(receipt.result.get("version"), int)
+                        and isinstance(receipt.result.get("commit_seq"), int)
+                    ):
+                        record_shown_visibility_receipt(
                             conn,
                             company_id=anchor.company_id,
                             principal_id=anchor.principal_id,
-                            snapshot_seq=self._current_seq,
-                            as_of=anchor.as_of,
-                            policy_version=anchor.policy_version,
+                            entity_id=receipt.result["entity_id"],
+                            version=receipt.result["version"],
+                            at_sim_time=anchor.as_of,
+                            commit_seq=receipt.result["commit_seq"],
                             branch=self._branch,
                         )
-                else:
-                    # Strictly valid in frozen_company (pure read/rejected write leaves slice
-                    # unchanged, or RLVR caller consumes receipt directly without full re-observe).
-                    obs = self._last_observation
+
+                    if (
+                        self._refresh_observation_on_write
+                        and receipt.commit_seq is not None
+                        and receipt.status in ("committed", "scheduled")
+                    ):
+                        with conn.transaction():
+                            conn.execute("SET LOCAL TRANSACTION READ ONLY")
+                            obs = observe(
+                                conn,
+                                company_id=anchor.company_id,
+                                principal_id=anchor.principal_id,
+                                snapshot_seq=self._current_seq,
+                                as_of=anchor.as_of,
+                                policy_version=anchor.policy_version,
+                                branch=self._branch,
+                            )
+                    else:
+                        obs = self._last_observation
         except _INFRA_EXCEPTIONS as exc:
             infra = InfraErrorInfo(
                 error_type=type(exc).__name__,
@@ -645,11 +658,16 @@ class LocalEnvSession:
             )
 
         self._last_observation = obs
+        formatted_text = (
+            self._response_formatter(receipt)
+            if self._response_formatter is not None
+            else _format_tool_receipt_text(receipt)
+        )
         env_turn = TurnRecord(
             turn_index=len(self._turns),
             producer="env_returned",
             role="tool",
-            content_text=_format_tool_receipt_text(receipt),
+            content_text=formatted_text,
             tool_name=receipt.exposed_tool_name,
             tool_receipt=receipt,
             snapshot_seq=self._current_seq,

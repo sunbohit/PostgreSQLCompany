@@ -83,6 +83,13 @@ _FORBIDDEN_CRUD_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_CAMEL_TO_SNAKE_RE = re.compile(r"(?<=[a-z0-9])([A-Z])")
+
+
+def _camel_to_snake(name: str) -> str:
+    return _CAMEL_TO_SNAKE_RE.sub(r"_\1", name.replace("-", "_")).lower()
+
+
 def is_forbidden_crud_tool_name(name: str) -> bool:
     """Return True if ``name`` looks like a forbidden raw CRUD or direct SQL tool."""
     cleaned = name.strip()
@@ -266,11 +273,19 @@ class ToolShellProfile:
         ignored_spoofed: list[str] = []
         for raw_key, value in raw_arguments.items():
             key_str = str(raw_key)
-            if key_str.lower() in SPOOFABLE_SYSTEM_ARG_KEYS:
+            norm_raw = _camel_to_snake(key_str)
+            if (
+                key_str.lower() in SPOOFABLE_SYSTEM_ARG_KEYS
+                or norm_raw in SPOOFABLE_SYSTEM_ARG_KEYS
+            ):
                 ignored_spoofed.append(key_str)
                 continue
             mapped_key = shell.arg_map.get(key_str, key_str)
-            if mapped_key.lower() in SPOOFABLE_SYSTEM_ARG_KEYS:
+            norm_mapped = _camel_to_snake(mapped_key)
+            if (
+                mapped_key.lower() in SPOOFABLE_SYSTEM_ARG_KEYS
+                or norm_mapped in SPOOFABLE_SYSTEM_ARG_KEYS
+            ):
                 ignored_spoofed.append(key_str)
                 continue
             canonical_args[mapped_key] = value

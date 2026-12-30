@@ -55,8 +55,12 @@ jobs:
           forbidden = ["fastapi", "uvicorn", "starlette", "pytest"]
           if extra in ("core", "env"):
               forbidden.append("httpx")
+          if extra in ("core", "llm"):
+              forbidden.append("pyarrow")
           for pkg in forbidden:
               assert importlib.util.find_spec(pkg) is None, f"Unexpected dependency in [{extra}]: {pkg}"
+          if extra == "env":
+              assert importlib.util.find_spec("pyarrow") is not None, "pgcompany[env] must install pyarrow"
           if extra == "llm":
               assert importlib.util.find_spec("httpx") is not None, "pgcompany[llm] must install httpx"
 

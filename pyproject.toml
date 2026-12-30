@@ -22,7 +22,9 @@ dependencies = [
 
 [project.optional-dependencies]
 core = []
-env = []
+env = [
+    "pyarrow>=18,<24",
+]
 llm = [
     "httpx>=0.28,<1",
 ]
@@ -36,6 +38,7 @@ platform = [
 ]
 dev = [
     "httpx>=0.28,<1",
+    "pyarrow>=18,<24",
     "pytest==8.4.2",
     "pytest-socket==0.8.1",
     "ruff==0.17.8",
@@ -85,6 +88,10 @@ select = ["E", "F", "I", "UP", "B", "SIM", "S"]
 python_version = "3.12"
 strict = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
