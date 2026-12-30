@@ -6,6 +6,7 @@ Every function in this module executes strictly ``SELECT`` queries and belongs t
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -422,6 +423,74 @@ def blob_object_exists(
     return cur.fetchone() is not None
 
 
+def fetch_child_entity_rows_at_slice(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    parent_entity_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+    entity_types: Sequence[str] | None = None,
+) -> list[tuple[Any, ...]]:
+    """Fetch active non-deleted child entity rows under ``parent_entity_id`` at ``(S, T)``."""
+    if entity_types is not None:
+        type_list = sorted({str(t) for t in entity_types})
+        if not type_list:
+            return []
+        cur.execute(
+            """
+            SELECT entity_id, version, entity_type, parent_entity_id, title, body_text,
+                   metadata_json, acl_tokens, content_sha256, available_at, binary_sha256,
+                   actor_id
+              FROM entity_versions
+             WHERE company_id = %s
+               AND parent_entity_id = %s
+               AND entity_type = ANY(%s)
+               AND commit_seq <= %s
+               AND available_at <= %s
+               AND (
+                   superseded_seq IS NULL
+                   OR superseded_seq > %s
+                   OR superseded_available_at > %s
+               )
+               AND is_deleted = FALSE
+             ORDER BY entity_id ASC
+            """,
+            (
+                company_id,
+                parent_entity_id,
+                type_list,
+                snapshot_seq,
+                as_of,
+                snapshot_seq,
+                as_of,
+            ),
+        )
+        return list(cur.fetchall())
+
+    cur.execute(
+        """
+        SELECT entity_id, version, entity_type, parent_entity_id, title, body_text,
+               metadata_json, acl_tokens, content_sha256, available_at, binary_sha256,
+               actor_id
+          FROM entity_versions
+         WHERE company_id = %s
+           AND parent_entity_id = %s
+           AND commit_seq <= %s
+           AND available_at <= %s
+           AND (
+               superseded_seq IS NULL
+               OR superseded_seq > %s
+               OR superseded_available_at > %s
+           )
+           AND is_deleted = FALSE
+         ORDER BY entity_id ASC
+        """,
+        (company_id, parent_entity_id, snapshot_seq, as_of, snapshot_seq, as_of),
+    )
+    return list(cur.fetchall())
+
+
 def fetch_entity_audit_history(
     cur: psycopg.Cursor[Any],
     *,
@@ -429,6 +498,7 @@ def fetch_entity_audit_history(
     entity_id: str,
     snapshot_seq: int,
     as_of: datetime,
+    principal_tokens: Sequence[int] | None = None,
 ) -> tuple[
     list[tuple[int, int, datetime, str, str, dict[str, Any]]],
     list[tuple[str, int, datetime, int]],
@@ -436,26 +506,41 @@ def fetch_entity_audit_history(
 ]:
     """Fetch authoritative read-only audit rows for deriving an entity's operation ledger.
 
-    Caller MUST verify actor read authorization on ``entity_id`` via ``observe()`` /
-    ``read_entity_as()`` BEFORE invoking this helper. Returns:
-    - ``version_rows``: ``(version, commit_seq, occurred_at, actor_id, title, metadata_json)``
-    - ``shown_rows``: ``(principal_id, version, at_sim_time, commit_seq)`` from
-      ``visibility_receipts(receipt_kind='shown')``
-    - ``related_event_rows``: ``(event_type, commit_seq, occurred_at, actor_id, payload_json)``
-      referencing ``entity_id`` in ``events`` up to ``(snapshot_seq, as_of)``.
+    When ``principal_tokens`` is supplied (role-scoped view), historical ``entity_versions`` rows
+    are strictly filtered by ``acl_tokens && principal_tokens`` so unauthorized earlier private
+    draft titles/metadata can NEVER leak to a principal who only gained access on a later version.
+    When ``principal_tokens`` is ``None``, returns the full system/verifier audit trail.
     """
-    cur.execute(
-        """
-        SELECT version, commit_seq, occurred_at, actor_id, title, metadata_json
-          FROM entity_versions
-         WHERE company_id = %s
-           AND entity_id = %s
-           AND commit_seq <= %s
-           AND available_at <= %s
-         ORDER BY version ASC
-        """,
-        (company_id, entity_id, snapshot_seq, as_of),
-    )
+    if principal_tokens is not None:
+        tok_list = sorted({int(t) for t in principal_tokens})
+        if not tok_list:
+            return [], [], []
+        cur.execute(
+            """
+            SELECT version, commit_seq, occurred_at, actor_id, title, metadata_json
+              FROM entity_versions
+             WHERE company_id = %s
+               AND entity_id = %s
+               AND commit_seq <= %s
+               AND available_at <= %s
+               AND acl_tokens && %s::int4[]
+             ORDER BY version ASC
+            """,
+            (company_id, entity_id, snapshot_seq, as_of, tok_list),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT version, commit_seq, occurred_at, actor_id, title, metadata_json
+              FROM entity_versions
+             WHERE company_id = %s
+               AND entity_id = %s
+               AND commit_seq <= %s
+               AND available_at <= %s
+             ORDER BY version ASC
+            """,
+            (company_id, entity_id, snapshot_seq, as_of),
+        )
     version_rows: list[tuple[int, int, datetime, str, str, dict[str, Any]]] = [
         (
             int(r[0]),
@@ -468,19 +553,38 @@ def fetch_entity_audit_history(
         for r in cur.fetchall()
     ]
 
-    cur.execute(
-        """
-        SELECT principal_id, version, at_sim_time, commit_seq
-          FROM visibility_receipts
-         WHERE company_id = %s
-           AND entity_id = %s
-           AND receipt_kind = 'shown'
-           AND commit_seq <= %s
-           AND at_sim_time <= %s
-         ORDER BY at_sim_time ASC, commit_seq ASC, principal_id ASC
-        """,
-        (company_id, entity_id, snapshot_seq, as_of),
-    )
+    if principal_tokens is not None:
+        allowed_versions = [vr[0] for vr in version_rows]
+        if not allowed_versions:
+            return [], [], []
+        cur.execute(
+            """
+            SELECT principal_id, version, at_sim_time, commit_seq
+              FROM visibility_receipts
+             WHERE company_id = %s
+               AND entity_id = %s
+               AND receipt_kind = 'shown'
+               AND version = ANY(%s)
+               AND commit_seq <= %s
+               AND at_sim_time <= %s
+             ORDER BY at_sim_time ASC, commit_seq ASC, principal_id ASC
+            """,
+            (company_id, entity_id, allowed_versions, snapshot_seq, as_of),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT principal_id, version, at_sim_time, commit_seq
+              FROM visibility_receipts
+             WHERE company_id = %s
+               AND entity_id = %s
+               AND receipt_kind = 'shown'
+               AND commit_seq <= %s
+               AND at_sim_time <= %s
+             ORDER BY at_sim_time ASC, commit_seq ASC, principal_id ASC
+            """,
+            (company_id, entity_id, snapshot_seq, as_of),
+        )
     shown_rows: list[tuple[str, int, datetime, int]] = [
         (str(r[0]), int(r[1]), r[2], int(r[3])) for r in cur.fetchall()
     ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -100,6 +101,20 @@ class _FakeEngCtx:
     def blob_exists(self, binary_sha256: str) -> bool:
         _ = binary_sha256
         return False
+
+    def fetch_actor_identity(self, actor_id: str) -> ActorIdentity | None:
+        if actor_id == self.actor.actor_id:
+            return self.actor
+        return None
+
+    def list_child_entity_heads(
+        self,
+        parent_entity_id: str,
+        *,
+        entity_types: Sequence[str] | None = None,
+    ) -> tuple[AuthorizedEntityHead, ...]:
+        _ = parent_entity_id, entity_types
+        return ()
 
 
 def _ctx(

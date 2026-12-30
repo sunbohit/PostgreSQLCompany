@@ -152,6 +152,7 @@ class MessageMetadata(_StrictCarrierModel):
     forward_ref: ForwardReference | None = None
     attachment_refs: tuple[VersionedAttachmentRef, ...] = Field(default=())
     mentioned_actor_ids: tuple[str, ...] = Field(default=())
+    delegated_obligation_ids: tuple[str, ...] = Field(default=())
     semantic_check: SemanticCheckRecord | None = None
 
 
@@ -237,6 +238,7 @@ class DocumentMetadata(_StrictCarrierModel):
     content_edit_count: int = Field(default=1, ge=1)
     structured_content: StructuredDocumentContent | None = None
     attachment_refs: tuple[VersionedAttachmentRef, ...] = Field(default=())
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
     semantic_check: SemanticCheckRecord | None = None
 
 
@@ -395,6 +397,7 @@ class MeetingMetadata(_StrictCarrierModel):
     attachment_refs: tuple[VersionedAttachmentRef, ...] = Field(default=())
     completed_at: datetime | None = None
     cancelled_at: datetime | None = None
+    cancel_reason: str | None = None
     minutes_entity_id: str | None = None
     transcript_entity_id: str | None = None
 

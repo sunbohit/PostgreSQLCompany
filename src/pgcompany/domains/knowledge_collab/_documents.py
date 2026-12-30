@@ -1,4 +1,4 @@
-"""Document publishing, ACL update, rename, and comment compilers for ``knowledge_collab``."""
+"""Document publishing, ACL update & rename compilers for ``knowledge_collab`` (TC-08 / TC-16)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.kernel import (
-    EdgeWrite,
     EntityWrite,
     EventSpec,
     KernelCommand,
@@ -37,21 +35,30 @@ from pgcompany.domains.knowledge_collab._helpers import (
 )
 from pgcompany.domains.knowledge_collab.entities import (
     PROTECTED_DOCUMENT_METADATA_KEYS,
-    CommentAnchor,
-    DocumentCommentMetadata,
+    DocumentMetadata,
+    DocumentRevisionKind,
+    SemanticCheckRecord,
     StructuredDocumentContent,
+    VersionedAttachmentRef,
 )
 from pgcompany.domains.knowledge_collab.rules import (
     SemanticWriteChecker,
     SemanticWriteDraft,
     is_valid_sha256_hex,
-    resolve_non_granting_mentions,
     run_optional_semantic_check,
     validate_versioned_attachments,
 )
 
-_BOOKKEEPING_KEYS: frozenset[str] = frozenset(
-    {"revision_kind", "content_edit_count", "semantic_check"}
+_KNOWN_DOC_META_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "revision_kind",
+        "content_edit_count",
+        "structured_content",
+        "attachment_refs",
+        "custom_metadata",
+        "semantic_check",
+    }
 )
 
 
@@ -62,15 +69,95 @@ def _is_read_only_doc_actor(ctx: ToolCompileContext) -> bool:
     )
 
 
-def _current_edit_count(head: AuthorizedEntityHead) -> int:
-    raw = head.metadata.get("content_edit_count")
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-        return raw
-    return 1
+def _can_modify_document_acl(ctx: ToolCompileContext, head: AuthorizedEntityHead) -> bool:
+    caps = ctx.actor.capabilities()
+    return head.actor_id == ctx.actor.actor_id or "acl_admin" in caps or "doc_editor" in caps
 
 
-def _strip_doc_bookkeeping(meta: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in meta.items() if k not in _BOOKKEEPING_KEYS}
+def _parse_existing_doc_metadata(head: AuthorizedEntityHead) -> DocumentMetadata:
+    """Normalize existing/seed document metadata into canonical ``DocumentMetadata``."""
+    raw = head.metadata if isinstance(head.metadata, dict) else {}
+    raw_kind = raw.get("revision_kind")
+    rev_kind: DocumentRevisionKind = (
+        raw_kind
+        if raw_kind in ("create", "content_edit", "acl_change", "rename")
+        else ("create" if head.version == 1 else "content_edit")
+    )
+    raw_cnt = raw.get("content_edit_count")
+    edit_cnt = (
+        raw_cnt
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 1
+        else max(1, head.version)
+    )
+    raw_sc = raw.get("structured_content")
+    sc_model = (
+        StructuredDocumentContent.model_validate(raw_sc) if isinstance(raw_sc, dict) else None
+    )
+    raw_refs = raw.get("attachment_refs")
+    att_refs = (
+        tuple(VersionedAttachmentRef.model_validate(r) for r in raw_refs)
+        if isinstance(raw_refs, list)
+        else ()
+    )
+    raw_sem = raw.get("semantic_check")
+    sem_model = SemanticCheckRecord.model_validate(raw_sem) if isinstance(raw_sem, dict) else None
+
+    custom: dict[str, Any] = {}
+    if isinstance(raw.get("custom_metadata"), dict):
+        custom.update(raw["custom_metadata"])
+    for k, v in raw.items():
+        kl = str(k).lower()
+        if (
+            k not in _KNOWN_DOC_META_KEYS
+            and kl not in SPOOFABLE_SYSTEM_ARG_KEYS
+            and kl not in PROTECTED_DOCUMENT_METADATA_KEYS
+        ):
+            custom[str(k)] = v
+
+    raw_path = raw.get("path")
+    path_val = str(raw_path) if isinstance(raw_path, str) and raw_path.strip() else None
+    return DocumentMetadata(
+        path=path_val,
+        revision_kind=rev_kind,
+        content_edit_count=edit_cnt,
+        structured_content=sc_model,
+        attachment_refs=att_refs,
+        custom_metadata=custom,
+        semantic_check=sem_model,
+    )
+
+
+def _cascade_document_comment_acl_writes(
+    ctx: ToolCompileContext,
+    *,
+    doc_entity_id: str,
+    doc_title: str,
+    new_tokens: tuple[int, ...],
+) -> tuple[list[EntityWrite], dict[str, int]]:
+    """Atomically synchronize all active child ``doc_comment`` ACLs to ``new_tokens`` (P1-1)."""
+    normalized_new = tuple(sorted(set(new_tokens)))
+    children = ctx.list_child_entity_heads(doc_entity_id, entity_types=("doc_comment",))
+    writes: list[EntityWrite] = []
+    expected_vers: dict[str, int] = {}
+    for ch in children:
+        if tuple(sorted(set(ch.acl_tokens))) == normalized_new:
+            continue
+        expected_vers[ch.entity_id] = ch.version
+        writes.append(
+            EntityWrite(
+                entity_id=ch.entity_id,
+                entity_type="doc_comment",
+                parent_entity_id=ch.parent_entity_id,
+                parent_title=doc_title,
+                title=ch.title,
+                body_text=ch.body_text,
+                acl_tokens=normalized_new,
+                available_at=ctx.as_of,
+                metadata=dict(ch.metadata),
+                binary_sha256=ch.binary_sha256,
+            )
+        )
+    return writes, expected_vers
 
 
 def compile_publish_document(
@@ -116,7 +203,11 @@ def compile_publish_document(
         )
         if acl_err is not None:
             return acl_err
-        base_meta: dict[str, Any] = {}
+        prev_meta: DocumentMetadata | None = None
+        eff_path: str | None = None
+        eff_sc: StructuredDocumentContent | None = None
+        eff_att_refs: tuple[VersionedAttachmentRef, ...] = ()
+        eff_custom: dict[str, Any] = {}
     else:
         if head.entity_type != "document":
             return CompiledToolAction.reject(
@@ -124,8 +215,23 @@ def compile_publish_document(
                 f"Entity {entity_id!r} has type {head.entity_type!r} and is not editable here",
             )
         expected_ver = raw_exp if raw_exp is not None else head.version
-        base_meta = dict(head.metadata)
-        if args.get("visibility") is not None:
+        prev_meta = _parse_existing_doc_metadata(head)
+        eff_path = prev_meta.path
+        eff_sc = prev_meta.structured_content
+        eff_att_refs = prev_meta.attachment_refs
+        eff_custom = dict(prev_meta.custom_metadata)
+
+        if args.get("visibility") is not None or shared_with:
+            if not _can_modify_document_acl(ctx, head):
+                return CompiledToolAction.reject(
+                    ERR_UNAUTHORIZED_ACTION,
+                    "Actor is not permitted to change ACL on this document",
+                )
+            if args.get("visibility") is None:
+                return CompiledToolAction.reject(
+                    ERR_INVALID_ARGUMENTS,
+                    "Changing shared_with requires explicit visibility",
+                )
             visibility = non_empty_str(args.get("visibility")) or ""
             space_id = non_empty_str(args.get("space_id")) or head.parent_entity_id
             acl_tokens, parent_id, parent_title, acl_err = resolve_acl_for_visibility(
@@ -150,7 +256,7 @@ def compile_publish_document(
         for k, v in extra_meta.items():
             kl = str(k).lower()
             if kl not in SPOOFABLE_SYSTEM_ARG_KEYS and kl not in PROTECTED_DOCUMENT_METADATA_KEYS:
-                base_meta[str(k)] = v
+                eff_custom[str(k)] = v
 
     raw_sc = args.get("structured_content")
     if raw_sc is not None:
@@ -159,12 +265,11 @@ def compile_publish_document(
                 ERR_INVALID_ARGUMENTS, "structured_content must be an object"
             )
         try:
-            sc_model = StructuredDocumentContent.model_validate(raw_sc)
+            eff_sc = StructuredDocumentContent.model_validate(raw_sc)
         except ValidationError as exc:
             return CompiledToolAction.reject(
                 ERR_INVALID_ARGUMENTS, f"Invalid structured_content: {exc.errors()[0]['msg']}"
             )
-        base_meta["structured_content"] = sc_model.model_dump(mode="json")
 
     raw_bsha = args.get("binary_sha256")
     if raw_bsha is not None:
@@ -188,17 +293,16 @@ def compile_publish_document(
             return CompiledToolAction.reject(
                 ERR_INVALID_ARGUMENTS, "path must be a non-empty string"
             )
-        base_meta["path"] = normalize_path(path_str)
+        eff_path = normalize_path(path_str)
 
-    effective_path = base_meta.get("path")
-    if isinstance(effective_path, str) and ctx.has_case_insensitive_path_conflict(
-        effective_path,
+    if eff_path is not None and ctx.has_case_insensitive_path_conflict(
+        eff_path,
         exclude_entity_id=entity_id,
         parent_entity_id=parent_id,
     ):
         return CompiledToolAction.reject(
             ERR_PATH_CASE_CONFLICT,
-            f"Case-insensitive path conflict for {effective_path!r}",
+            f"Case-insensitive path conflict for {eff_path!r}",
         )
 
     edges, att_refs, att_err = validate_versioned_attachments(
@@ -207,46 +311,53 @@ def compile_publish_document(
     if att_err is not None:
         return att_err
     if args.get("attachments") is not None:
-        if att_refs:
-            base_meta["attachment_refs"] = [r.model_dump(mode="json") for r in att_refs]
-        else:
-            base_meta.pop("attachment_refs", None)
+        eff_att_refs = att_refs
 
-    # Empty-edit guard runs BEFORE bumping revision_kind / content_edit_count so an unchanged
-    # body/title/metadata/binary never slips through after an ACL change or rename!
+    # Empty-edit guard compares canonical semantic content BEFORE bumping edit counters
     if (
         head is not None
+        and prev_meta is not None
         and title == head.title
         and body == head.body_text
         and eff_binary == head.binary_sha256
-        and _strip_doc_bookkeeping(base_meta) == _strip_doc_bookkeeping(head.metadata)
+        and eff_path == prev_meta.path
+        and eff_sc == prev_meta.structured_content
+        and eff_att_refs == prev_meta.attachment_refs
+        and eff_custom == prev_meta.custom_metadata
     ):
         return CompiledToolAction.reject(
             ERR_EMPTY_EDIT_REFUSED,
             "Document content is identical to current version; empty edit refused",
         )
 
-    if head is None:
-        base_meta["revision_kind"] = "create"
-        base_meta["content_edit_count"] = 1
-    else:
-        base_meta["revision_kind"] = "content_edit"
-        base_meta["content_edit_count"] = _current_edit_count(head) + 1
-
-    if semantic_checker is not None:
-        sem_rec = run_optional_semantic_check(
+    rev_kind: DocumentRevisionKind = "create" if head is None else "content_edit"
+    edit_cnt = 1 if prev_meta is None else prev_meta.content_edit_count + 1
+    sem_rec = (
+        run_optional_semantic_check(
             semantic_checker,
             SemanticWriteDraft(
                 carrier_kind="document",
                 actor_id=ctx.actor.actor_id,
                 title=title,
                 body_text=body,
-                attachment_refs=att_refs,
+                attachment_refs=eff_att_refs,
                 as_of=ctx.as_of,
-                metadata=base_meta,
+                metadata={"path": eff_path, "revision_kind": rev_kind},
             ),
         )
-        base_meta["semantic_check"] = sem_rec.model_dump(mode="json")
+        if semantic_checker is not None
+        else None
+    )
+
+    doc_meta_model = DocumentMetadata(
+        path=eff_path,
+        revision_kind=rev_kind,
+        content_edit_count=edit_cnt,
+        structured_content=eff_sc,
+        attachment_refs=eff_att_refs,
+        custom_metadata=eff_custom,
+        semantic_check=sem_rec,
+    )
 
     ew = EntityWrite(
         entity_id=entity_id,
@@ -257,9 +368,18 @@ def compile_publish_document(
         body_text=body,
         acl_tokens=acl_tokens,
         available_at=ctx.as_of,
-        metadata=base_meta,
+        metadata=doc_meta_model.model_dump(mode="json", exclude_none=True),
         binary_sha256=eff_binary,
     )
+
+    all_entity_writes: list[EntityWrite] = [ew]
+    all_expected_vers: dict[str, int] = {entity_id: expected_ver}
+    if head is not None and tuple(sorted(set(acl_tokens))) != tuple(sorted(set(head.acl_tokens))):
+        cmt_writes, cmt_vers = _cascade_document_comment_acl_writes(
+            ctx, doc_entity_id=entity_id, doc_title=title, new_tokens=acl_tokens
+        )
+        all_entity_writes.extend(cmt_writes)
+        all_expected_vers.update(cmt_vers)
 
     obligation_writes: list[ObligationWrite] = []
     close_ob_id = non_empty_str(args.get("close_obligation_id"))
@@ -300,19 +420,19 @@ def compile_publish_document(
         observed_seq=ctx.observed_seq,
         occurred_at=ctx.as_of,
         tool_name="publish_document",
-        expected_versions={entity_id: expected_ver},
-        entity_writes=(ew,),
+        expected_versions=all_expected_vers,
+        entity_writes=tuple(all_entity_writes),
         edge_writes=tuple(edges),
         obligation_writes=tuple(obligation_writes),
         events=(
             EventSpec(
                 event_type="document_published",
-                entity_refs=(entity_id,),
+                entity_refs=tuple(w.entity_id for w in all_entity_writes),
                 payload={
                     "entity_id": entity_id,
-                    "path": effective_path,
-                    "revision_kind": base_meta["revision_kind"],
-                    "content_edit_count": base_meta["content_edit_count"],
+                    "path": eff_path,
+                    "revision_kind": rev_kind,
+                    "content_edit_count": edit_cnt,
                 },
             ),
         ),
@@ -349,8 +469,7 @@ def compile_update_document_acl(
             ERR_IMMUTABLE_ENTITY, "ACL updates are only supported for mutable documents"
         )
 
-    caps = ctx.actor.capabilities()
-    if head.actor_id != ctx.actor.actor_id and "acl_admin" not in caps and "doc_editor" not in caps:
+    if not _can_modify_document_acl(ctx, head):
         return CompiledToolAction.reject(
             ERR_UNAUTHORIZED_ACTION, "Actor is not permitted to change ACL on this document"
         )
@@ -372,16 +491,14 @@ def compile_update_document_acl(
         head.parent_title if parent_id == head.parent_entity_id else ""
     )
 
-    # Pure ACL tool: never runs EMPTY_EDIT_REFUSED on unchanged body content AND NEVER increments
-    # content_edit_count!
+    # Pure ACL tool: never runs EMPTY_EDIT_REFUSED and NEVER increments content_edit_count!
     if tuple(sorted(set(new_tokens))) == tuple(sorted(set(head.acl_tokens))):
         return CompiledToolAction.reject(
             ERR_NO_ACL_CHANGE, "Requested ACL tokens match current document ACL"
         )
 
-    updated_meta = dict(head.metadata)
-    updated_meta["revision_kind"] = "acl_change"
-    updated_meta["content_edit_count"] = _current_edit_count(head)
+    prev_meta = _parse_existing_doc_metadata(head)
+    updated_meta_model = prev_meta.model_copy(update={"revision_kind": "acl_change"})
 
     ew = EntityWrite(
         entity_id=entity_id,
@@ -392,9 +509,17 @@ def compile_update_document_acl(
         body_text=head.body_text,
         acl_tokens=new_tokens,
         available_at=ctx.as_of,
-        metadata=updated_meta,
+        metadata=updated_meta_model.model_dump(mode="json", exclude_none=True),
         binary_sha256=head.binary_sha256,
     )
+
+    # P1-1: Atomically cascade ACL change to every active child doc_comment!
+    cmt_writes, cmt_vers = _cascade_document_comment_acl_writes(
+        ctx, doc_entity_id=entity_id, doc_title=head.title, new_tokens=new_tokens
+    )
+    all_writes = (ew, *cmt_writes)
+    all_expected = {entity_id: expected_ver, **cmt_vers}
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -405,22 +530,29 @@ def compile_update_document_acl(
         observed_seq=ctx.observed_seq,
         occurred_at=ctx.as_of,
         tool_name="update_document_acl",
-        expected_versions={entity_id: expected_ver},
-        entity_writes=(ew,),
+        expected_versions=all_expected,
+        entity_writes=all_writes,
         events=(
             EventSpec(
                 event_type="document_acl_updated",
-                entity_refs=(entity_id,),
+                entity_refs=tuple(w.entity_id for w in all_writes),
                 payload={
                     "entity_id": entity_id,
                     "visibility": visibility,
-                    "content_edit_count": updated_meta["content_edit_count"],
+                    "content_edit_count": updated_meta_model.content_edit_count,
+                    "cascaded_comment_count": len(cmt_writes),
                 },
             ),
         ),
         sim_cost_minutes=1.0,
     )
-    return CompiledToolAction.commit(cmd, extra_result={"entity_id": entity_id})
+    return CompiledToolAction.commit(
+        cmd,
+        extra_result={
+            "entity_id": entity_id,
+            "cascaded_comment_count": len(cmt_writes),
+        },
+    )
 
 
 def compile_rename_document(ctx: ToolCompileContext, args: dict[str, Any]) -> CompiledToolAction:
@@ -463,14 +595,10 @@ def compile_rename_document(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
         )
     expected_ver = raw_exp if raw_exp is not None else head.version
 
+    prev_meta = _parse_existing_doc_metadata(head)
     eff_title = new_title if new_title is not None else head.title
-    cur_path = head.metadata.get("path")
-    eff_path = (
-        new_path if new_path is not None else (str(cur_path) if isinstance(cur_path, str) else None)
-    )
-    if eff_title == head.title and eff_path == (
-        str(cur_path) if isinstance(cur_path, str) else None
-    ):
+    eff_path = new_path if new_path is not None else prev_meta.path
+    if eff_title == head.title and eff_path == prev_meta.path:
         return CompiledToolAction.reject(
             ERR_EMPTY_EDIT_REFUSED, "Document title and path are unchanged; rename refused"
         )
@@ -484,11 +612,7 @@ def compile_rename_document(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
             ERR_PATH_CASE_CONFLICT, f"Case-insensitive path conflict for {eff_path!r}"
         )
 
-    updated_meta = dict(head.metadata)
-    if eff_path is not None:
-        updated_meta["path"] = eff_path
-    updated_meta["revision_kind"] = "rename"
-    updated_meta["content_edit_count"] = _current_edit_count(head)
+    updated_meta_model = prev_meta.model_copy(update={"path": eff_path, "revision_kind": "rename"})
 
     ew = EntityWrite(
         entity_id=entity_id,
@@ -499,7 +623,7 @@ def compile_rename_document(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
         body_text=head.body_text,
         acl_tokens=head.acl_tokens,
         available_at=ctx.as_of,
-        metadata=updated_meta,
+        metadata=updated_meta_model.model_dump(mode="json", exclude_none=True),
         binary_sha256=head.binary_sha256,
     )
     cmd = KernelCommand(
@@ -522,7 +646,7 @@ def compile_rename_document(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
                     "entity_id": entity_id,
                     "new_title": eff_title,
                     "new_path": eff_path,
-                    "content_edit_count": updated_meta["content_edit_count"],
+                    "content_edit_count": updated_meta_model.content_edit_count,
                 },
             ),
         ),
@@ -531,197 +655,8 @@ def compile_rename_document(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
     return CompiledToolAction.commit(cmd, extra_result={"entity_id": entity_id})
 
 
-def compile_comment_on_document(
-    ctx: ToolCompileContext, args: dict[str, Any]
-) -> CompiledToolAction:
-    """Add an append-only comment on a document; ``@mentions`` NEVER grant document ACL!"""
-    target_id = non_empty_str(args.get("target_entity_id"))
-    body = non_empty_str(args.get("body"))
-    if target_id is None or body is None:
-        return CompiledToolAction.reject(
-            ERR_INVALID_ARGUMENTS, "comment_on_document requires target_entity_id and body"
-        )
-
-    head = ctx.fetch_authorized_entity_head(target_id)
-    if head is None:
-        return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
-    if head.entity_type != "document":
-        return CompiledToolAction.reject(
-            ERR_INVALID_ARGUMENTS, f"Entity {target_id!r} is not a document"
-        )
-
-    raw_cid = args.get("comment_id")
-    if raw_cid is not None:
-        comment_id = non_empty_str(raw_cid)
-        if comment_id is None:
-            return CompiledToolAction.reject(
-                ERR_INVALID_ARGUMENTS, "comment_id must be a non-empty string"
-            )
-    else:
-        comment_id = f"comment:{canonical_sha256({'cmd': ctx.command_id})[:16]}"
-
-    if ctx.entity_exists_any_version(comment_id):
-        if ctx.read_authorized_entity(comment_id) is None:
-            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
-        return CompiledToolAction.reject(
-            ERR_IMMUTABLE_ENTITY,
-            f"Comment {comment_id!r} already exists and cannot be edited in place",
-        )
-
-    anchor_model: CommentAnchor | None = None
-    raw_anchor = args.get("anchor")
-    if raw_anchor is not None:
-        if not isinstance(raw_anchor, dict):
-            return CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, "anchor must be an object")
-        try:
-            anchor_model = CommentAnchor.model_validate(raw_anchor)
-        except ValidationError as exc:
-            return CompiledToolAction.reject(
-                ERR_INVALID_ARGUMENTS, f"Invalid comment anchor: {exc.errors()[0]['msg']}"
-            )
-
-    edges: list[EdgeWrite] = [
-        EdgeWrite(
-            src_entity_id=comment_id,
-            edge_kind="comments_on",
-            dst_entity_id=target_id,
-            available_at=ctx.as_of,
-            metadata={"target_version": head.version},
-        )
-    ]
-
-    reply_to_cid = non_empty_str(args.get("reply_to_comment_id"))
-    if reply_to_cid is not None:
-        parent_comment = ctx.read_authorized_entity(reply_to_cid)
-        if parent_comment is None or parent_comment.entity_type != "doc_comment":
-            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
-        if parent_comment.parent_entity_id != target_id:
-            return CompiledToolAction.reject(
-                ERR_INVALID_ARGUMENTS, "reply_to_comment_id belongs to a different document"
-            )
-        edges.append(
-            EdgeWrite(
-                src_entity_id=comment_id,
-                edge_kind="replies_to",
-                dst_entity_id=reply_to_cid,
-                available_at=ctx.as_of,
-            )
-        )
-
-    # CRITICAL TC-16 INVARIANT: @mentions emit edges ONLY; NEVER expand document or comment ACL!
-    mentioned_ids, mention_edges, mention_err = resolve_non_granting_mentions(
-        ctx, comment_id, args.get("mentions")
-    )
-    if mention_err is not None:
-        return mention_err
-    edges.extend(mention_edges)
-
-    meta_model = DocumentCommentMetadata(
-        target_entity_id=target_id,
-        target_version=head.version,
-        anchor=anchor_model,
-        mentioned_actor_ids=mentioned_ids,
-        reply_to_comment_id=reply_to_cid,
-    )
-    ew = EntityWrite(
-        entity_id=comment_id,
-        entity_type="doc_comment",
-        parent_entity_id=target_id,
-        parent_title=head.title,
-        title=f"Comment on {head.title}",
-        body_text=body,
-        # STRICT ACL INHERITANCE: ONLY principals already authorized on head can see the comment!
-        acl_tokens=head.acl_tokens,
-        available_at=ctx.as_of,
-        metadata=meta_model.model_dump(mode="json", exclude_none=True),
-    )
-    cmd = KernelCommand(
-        company_id=ctx.company_id,
-        command_id=ctx.command_id,
-        worker_epoch=ctx.worker_epoch,
-        actor_id=ctx.actor.actor_id,
-        actor_kind=ctx.actor.actor_kind,
-        origin_kind=ctx.origin_kind,
-        observed_seq=ctx.observed_seq,
-        occurred_at=ctx.as_of,
-        tool_name="comment_on_document",
-        expected_versions={comment_id: 0},
-        entity_writes=(ew,),
-        edge_writes=tuple(edges),
-        events=(
-            EventSpec(
-                event_type="document_comment_added",
-                entity_refs=(target_id, comment_id),
-                payload={
-                    "comment_id": comment_id,
-                    "target_entity_id": target_id,
-                    "target_version": head.version,
-                    "mentioned_actor_ids": list(mentioned_ids),
-                },
-            ),
-        ),
-        sim_cost_minutes=1.0,
-    )
-    return CompiledToolAction.commit(
-        cmd, extra_result={"comment_id": comment_id, "target_entity_id": target_id}
-    )
-
-
-def compile_delete_document_comment(
-    ctx: ToolCompileContext, args: dict[str, Any]
-) -> CompiledToolAction:
-    """Positional soft-delete of a document comment (only author or ``acl_admin``)."""
-    comment_id = non_empty_str(args.get("comment_id"))
-    if comment_id is None:
-        return CompiledToolAction.reject(
-            ERR_INVALID_ARGUMENTS, "delete_document_comment requires comment_id"
-        )
-    head = ctx.fetch_authorized_entity_head(comment_id)
-    if head is None:
-        return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
-    if head.entity_type != "doc_comment":
-        return CompiledToolAction.reject(
-            ERR_INVALID_ARGUMENTS, f"Entity {comment_id!r} is not a doc_comment"
-        )
-    caps = ctx.actor.capabilities()
-    if head.actor_id != ctx.actor.actor_id and "acl_admin" not in caps:
-        return CompiledToolAction.reject(
-            ERR_UNAUTHORIZED_ACTION, "Only the comment author or acl_admin can delete a comment"
-        )
-
-    target_id = str(head.metadata.get("target_entity_id") or head.parent_entity_id or "")
-    ew = EntityWrite(
-        entity_id=comment_id,
-        entity_type="doc_comment",
-        parent_entity_id=head.parent_entity_id,
-        parent_title=head.parent_title,
-        title=head.title,
-        body_text=head.body_text,
-        acl_tokens=head.acl_tokens,
-        available_at=ctx.as_of,
-        metadata=dict(head.metadata),
-        is_deleted=True,
-    )
-    refs = (target_id, comment_id) if target_id else (comment_id,)
-    cmd = KernelCommand(
-        company_id=ctx.company_id,
-        command_id=ctx.command_id,
-        worker_epoch=ctx.worker_epoch,
-        actor_id=ctx.actor.actor_id,
-        actor_kind=ctx.actor.actor_kind,
-        origin_kind=ctx.origin_kind,
-        observed_seq=ctx.observed_seq,
-        occurred_at=ctx.as_of,
-        tool_name="delete_document_comment",
-        expected_versions={comment_id: head.version},
-        entity_writes=(ew,),
-        events=(
-            EventSpec(
-                event_type="document_comment_deleted",
-                entity_refs=refs,
-                payload={"comment_id": comment_id, "target_entity_id": target_id},
-            ),
-        ),
-        sim_cost_minutes=0.5,
-    )
-    return CompiledToolAction.commit(cmd, extra_result={"comment_id": comment_id})
+__all__ = [
+    "compile_publish_document",
+    "compile_rename_document",
+    "compile_update_document_acl",
+]

@@ -33,6 +33,7 @@ from pgcompany.contracts.tools import (
     ERR_VERSION_CONFLICT,
     AuthorizedEntityHead,
     CompiledToolAction,
+    RecipientCandidate,
     ToolCompileContext,
 )
 from pgcompany.domains.knowledge_collab._helpers import non_empty_str, parse_aware_iso
@@ -268,6 +269,61 @@ def validate_thread_container_boundary(
             )
 
     return requested_channel_id, thread_root_id, None
+
+
+def validate_thread_recipient_boundary(
+    ctx: ToolCompileContext,
+    *,
+    parent_rec: ObservedRecord,
+    parent_channel_id: str | None,
+    candidate: RecipientCandidate,
+) -> CompiledToolAction | None:
+    """Block cross-container thread leakage via ``recipients[]`` on replies (P1-4).
+
+    - Container threads (``parent_channel_id is not None``): reject mail groups, any other
+      channel/space/group, and any actor (internal or external) who is NOT an active member of
+      ``parent_channel_id``;
+    - Private DM/email threads (``parent_channel_id is None``): reject bridging into any shared
+      dynamic container (``channel``/``space``/``team``/``org_unit``), and for chat DMs also
+      reject ``mail_group`` broadcasts.
+    """
+    if parent_rec.entity_type != "message":
+        return None
+
+    if parent_channel_id is not None:
+        if candidate.target_kind == "mail_group":
+            return CompiledToolAction.reject(
+                ERR_UNAUTHORIZED_ACTION,
+                "Cannot broadcast a container thread reply to a mail group",
+            )
+        if candidate.target_kind == "actor":
+            if not ctx.is_actor_in_group(candidate.target_id, parent_channel_id):
+                return CompiledToolAction.reject(
+                    ERR_UNAUTHORIZED_ACTION,
+                    f"Cannot add non-member {candidate.target_id!r} to replies in "
+                    f"container {parent_channel_id!r}",
+                )
+            return None
+        if candidate.target_id != parent_channel_id:
+            return CompiledToolAction.reject(
+                ERR_UNAUTHORIZED_ACTION,
+                f"Cannot bridge container thread from {parent_channel_id!r} into "
+                f"{candidate.target_id!r}",
+            )
+        return None
+
+    # Private DM / email thread (parent_channel_id is None)
+    if candidate.target_kind not in ("actor", "mail_group"):
+        return CompiledToolAction.reject(
+            ERR_UNAUTHORIZED_ACTION,
+            f"Cannot bridge private message reply into shared container {candidate.target_id!r}",
+        )
+    if candidate.target_kind == "mail_group" and parent_rec.metadata.get("message_kind") == "chat":
+        return CompiledToolAction.reject(
+            ERR_UNAUTHORIZED_ACTION,
+            "Cannot broadcast a private chat DM reply to a mail group",
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -531,8 +587,9 @@ def validate_transcript_physics(
                 )
             parsed_turns.append(TranscriptTurn(speaker_id=spk, text=txt, offset_seconds=float(off)))
 
-    text_for_count = " ".join(t.text for t in parsed_turns) if parsed_turns else transcript_body
-    word_count = max(1, count_speech_words(text_for_count))
+    turns_words = count_speech_words(" ".join(t.text for t in parsed_turns)) if parsed_turns else 0
+    body_words = count_speech_words(transcript_body) if transcript_body.strip() else 0
+    word_count = max(1, turns_words, body_words)
     max_allowed_words = max(MIN_TRANSCRIPT_WORD_ALLOWANCE, int(duration_min * MAX_TRANSCRIPT_WPM))
     if word_count > max_allowed_words:
         return (
@@ -628,6 +685,7 @@ __all__ = [
     "run_optional_semantic_check",
     "validate_forward_source",
     "validate_thread_container_boundary",
+    "validate_thread_recipient_boundary",
     "validate_transcript_physics",
     "validate_versioned_attachments",
 ]

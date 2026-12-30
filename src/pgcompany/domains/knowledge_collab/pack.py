@@ -17,9 +17,11 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
-from pgcompany.domains.knowledge_collab._documents import (
+from pgcompany.domains.knowledge_collab._comments import (
     compile_comment_on_document,
     compile_delete_document_comment,
+)
+from pgcompany.domains.knowledge_collab._documents import (
     compile_publish_document,
     compile_rename_document,
     compile_update_document_acl,

@@ -125,7 +125,9 @@ def _build_observed_records(
         principal_tokens=principal_tokens,
     )
 
-    # Collect attachment edges and prune attachment metadata through the exact same ACL check
+    # Collect attachment edges and prune attachment metadata through the exact same ACL check.
+    # Slice-then-Authorize FIRST on current (S, T) head so revoked attachments NEVER fall back
+    # to exposing an older public pinned_version!
     att_edges = readonly.fetch_attachment_edges_at_slice(
         cur,
         company_id=company_id,
@@ -133,7 +135,7 @@ def _build_observed_records(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
     )
-    all_att_targets = [dst for dsts in att_edges.values() for dst in dsts]
+    all_att_targets = [dst for pairs in att_edges.values() for dst, _pv in pairs]
     visible_attachments = readonly.fetch_authorized_entity_heads(
         cur,
         company_id=company_id,
@@ -142,6 +144,19 @@ def _build_observed_records(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
         use_live_fast_path=use_live_fast_path,
+    )
+    pinned_pairs: list[tuple[str, int]] = []
+    for pairs in att_edges.values():
+        for dst, pv in pairs:
+            head = visible_attachments.get(dst)
+            if head is not None and pv is not None and pv < head[1]:
+                pinned_pairs.append((dst, pv))
+    pinned_versions = readonly.fetch_pinned_entity_versions(
+        cur,
+        company_id=company_id,
+        version_pairs=pinned_pairs,
+        snapshot_seq=snapshot_seq,
+        as_of=as_of,
     )
 
     records: list[ObservedRecord] = []
@@ -164,16 +179,21 @@ def _build_observed_records(
             safe_parent_title = ""
 
         safe_atts: list[ObservedAttachment] = []
-        for dst_id in att_edges.get(ent_id, ()):
+        for dst_id, pinned_ver in att_edges.get(ent_id, ()):
             head = visible_attachments.get(dst_id)
             if head is not None:
+                resolved = (
+                    pinned_versions.get((dst_id, pinned_ver), head)
+                    if pinned_ver is not None and pinned_ver < head[1]
+                    else head
+                )
                 safe_atts.append(
                     ObservedAttachment(
-                        entity_id=head[0],
-                        version=head[1],
-                        entity_type=head[2],
-                        title=head[3],
-                        binary_sha256=head[4],
+                        entity_id=resolved[0],
+                        version=resolved[1],
+                        entity_type=resolved[2],
+                        title=resolved[3],
+                        binary_sha256=resolved[4],
                     )
                 )
 

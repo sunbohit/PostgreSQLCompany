@@ -23,6 +23,7 @@ Executes every Agent tool call through a strict, zero-LLM three-step pipeline:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, cast
 from uuid import UUID
@@ -273,6 +274,59 @@ class KernelCompileContext:
 
     def blob_exists(self, binary_sha256: str) -> bool:
         return tool_queries.blob_object_exists(self._cur, binary_sha256=binary_sha256)
+
+    def fetch_actor_identity(self, actor_id: str) -> ActorIdentity | None:
+        row = tool_queries.fetch_actor_identity_row(
+            self._cur, company_id=self.company_id, actor_id=actor_id
+        )
+        if row is None:
+            return None
+        return ActorIdentity(
+            company_id=self.company_id,
+            actor_id=str(row[0]),
+            actor_kind=cast(ActorKind, str(row[1])),
+            display_name=str(row[2]),
+            role_title=str(row[3]),
+            timezone=str(row[4]),
+            profile=dict(row[5]) if isinstance(row[5], dict) else {},
+            is_active=bool(row[6]),
+        )
+
+    def list_child_entity_heads(
+        self,
+        parent_entity_id: str,
+        *,
+        entity_types: Sequence[str] | None = None,
+    ) -> tuple[AuthorizedEntityHead, ...]:
+        parent_rec = self.read_authorized_entity(parent_entity_id)
+        if parent_rec is None:
+            return ()
+        rows = tool_queries.fetch_child_entity_rows_at_slice(
+            self._cur,
+            company_id=self.company_id,
+            parent_entity_id=parent_entity_id,
+            snapshot_seq=self.observed_seq,
+            as_of=self.as_of,
+            entity_types=entity_types,
+        )
+        return tuple(
+            AuthorizedEntityHead(
+                entity_id=str(r[0]),
+                version=int(r[1]),
+                entity_type=str(r[2]),
+                parent_entity_id=str(r[3]) if r[3] is not None else None,
+                parent_title=parent_rec.title,
+                title=str(r[4]),
+                body_text=str(r[5]),
+                metadata=dict(r[6]) if isinstance(r[6], dict) else {},
+                acl_tokens=tuple(int(t) for t in r[7]),
+                content_sha256=str(r[8]),
+                available_at=r[9],
+                binary_sha256=str(r[10]) if r[10] is not None else None,
+                actor_id=str(r[11]),
+            )
+            for r in rows
+        )
 
 
 def _assert_trusted_command_invariants(

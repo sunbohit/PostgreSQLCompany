@@ -540,13 +540,20 @@ def fetch_attachment_edges_at_slice(
     src_entity_ids: Sequence[str],
     snapshot_seq: int,
     as_of: datetime,
-) -> dict[str, list[str]]:
-    """Fetch active ``attaches`` edges for ``src_entity_ids`` at ``(snapshot_seq, as_of)``."""
+) -> dict[str, list[tuple[str, int | None]]]:
+    """Fetch active ``attaches`` edges ``(dst_entity_id, pinned_version)`` at ``(S, T)``."""
     if not src_entity_ids:
         return {}
     cur.execute(
         """
-        SELECT src_entity_id, dst_entity_id
+        SELECT src_entity_id,
+               dst_entity_id,
+               CASE
+                   WHEN (metadata_json ? 'pinned_version')
+                    AND (metadata_json->>'pinned_version') ~ '^[1-9][0-9]*$'
+                   THEN (metadata_json->>'pinned_version')::int
+                   ELSE NULL
+               END AS pinned_version
           FROM entity_edges
          WHERE company_id = %s
            AND src_entity_id = ANY(%s)
@@ -563,10 +570,61 @@ def fetch_attachment_edges_at_slice(
         """,
         (company_id, sorted(set(src_entity_ids)), snapshot_seq, as_of, snapshot_seq, as_of),
     )
-    mapping: dict[str, list[str]] = {}
-    for src, dst in cur.fetchall():
-        mapping.setdefault(str(src), []).append(str(dst))
+    mapping: dict[str, list[tuple[str, int | None]]] = {}
+    for src, dst, pinned_ver in cur.fetchall():
+        mapping.setdefault(str(src), []).append(
+            (str(dst), int(pinned_ver) if pinned_ver is not None else None)
+        )
     return mapping
+
+
+def fetch_pinned_entity_versions(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    version_pairs: Sequence[tuple[str, int]],
+    snapshot_seq: int,
+    as_of: datetime,
+) -> dict[tuple[str, int], tuple[str, int, str, str, str | None]]:
+    """Fetch exact ``(entity_id, version, entity_type, title, binary_sha256)`` for pinned refs.
+
+    Caller MUST first verify principal authorization on each ``entity_id``'s live/slice head
+    via ``fetch_authorized_entity_heads`` (preserving Slice-then-Authorize non-fallback on
+    revocation!).
+    """
+    unique_pairs = sorted(set(version_pairs))
+    if not unique_pairs:
+        return {}
+    eids = [p[0] for p in unique_pairs]
+    vers = [p[1] for p in unique_pairs]
+    cur.execute(
+        """
+        WITH requested AS (
+            SELECT eid, ver
+              FROM unnest(%s::text[], %s::int4[]) AS t(eid, ver)
+        )
+        SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.binary_sha256
+          FROM entity_versions ev
+          JOIN requested req
+            ON req.eid = ev.entity_id
+           AND req.ver = ev.version
+         WHERE ev.company_id = %s
+           AND ev.commit_seq <= %s
+           AND ev.available_at <= %s
+           AND ev.is_deleted = FALSE
+        """,
+        (eids, vers, company_id, snapshot_seq, as_of),
+    )
+    return {
+        (str(r[0]), int(r[1])): (
+            str(r[0]),
+            int(r[1]),
+            str(r[2]),
+            str(r[3]),
+            str(r[4]) if r[4] is not None else None,
+        )
+        for r in cur.fetchall()
+    }
 
 
 def fetch_visible_actor_memories(

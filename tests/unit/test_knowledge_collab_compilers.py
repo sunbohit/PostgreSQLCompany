@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -62,6 +63,7 @@ class FakeCompileContext:
     mail_group_tokens: dict[str, tuple[int, ...]] = field(default_factory=dict)
     obligations: dict[str, ObligationSnapshot] = field(default_factory=dict)
     existing_blobs: set[str] = field(default_factory=set)
+    actor_identities: dict[str, ActorIdentity] = field(default_factory=dict)
 
     def resolve_recipient(self, ref: str) -> RecipientResolution:
         return self.recipients.get(ref, RecipientResolution(status="not_found", query=ref))
@@ -105,6 +107,25 @@ class FakeCompileContext:
 
     def blob_exists(self, binary_sha256: str) -> bool:
         return binary_sha256 in self.existing_blobs
+
+    def fetch_actor_identity(self, actor_id: str) -> ActorIdentity | None:
+        if actor_id == self.actor.actor_id:
+            return self.actor
+        return self.actor_identities.get(actor_id)
+
+    def list_child_entity_heads(
+        self,
+        parent_entity_id: str,
+        *,
+        entity_types: Sequence[str] | None = None,
+    ) -> tuple[AuthorizedEntityHead, ...]:
+        allowed = set(entity_types) if entity_types is not None else None
+        return tuple(
+            h
+            for h in sorted(self.heads.values(), key=lambda x: x.entity_id)
+            if h.parent_entity_id == parent_entity_id
+            and (allowed is None or h.entity_type in allowed)
+        )
 
 
 def _base_ctx(
@@ -424,7 +445,7 @@ def test_publish_document_visibility_metadata_sanitization_and_parent_title_pres
     assert created.kind == "command" and created.command is not None
     ew = created.command.entity_writes[0]
     assert ew.parent_title == "Project Meridian"
-    assert ew.metadata["tag"] == "q3"
+    assert ew.metadata["custom_metadata"] == {"tag": "q3"}
     assert "actor_id" not in ew.metadata and "origin_kind" not in ew.metadata
     assert ew.metadata["revision_kind"] == "create"
     assert ew.metadata["content_edit_count"] == 1

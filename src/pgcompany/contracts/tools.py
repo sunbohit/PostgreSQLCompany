@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -429,3 +430,12 @@ class ToolCompileContext(Protocol):
     def fetch_obligation(self, obligation_id: str) -> ObligationSnapshot | None: ...
 
     def blob_exists(self, binary_sha256: str) -> bool: ...
+
+    def fetch_actor_identity(self, actor_id: str) -> ActorIdentity | None: ...
+
+    def list_child_entity_heads(
+        self,
+        parent_entity_id: str,
+        *,
+        entity_types: Sequence[str] | None = None,
+    ) -> tuple[AuthorizedEntityHead, ...]: ...

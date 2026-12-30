@@ -172,6 +172,14 @@ def compile_record_venue_action(
             return CompiledToolAction.reject(
                 ERR_RECIPIENT_NOT_FOUND, f"Participant {ref!r} has no ACL token"
             )
+        if venue_kind in _PHYSICAL_VENUE_KINDS:
+            p_ident = ctx.fetch_actor_identity(res.candidate.target_id)
+            if p_ident is not None and p_ident.profile.get("remote_only") is True:
+                return CompiledToolAction.reject(
+                    ERR_UNAUTHORIZED_ACTION,
+                    f"Remote-only participant {res.candidate.target_id!r} is not eligible for "
+                    f"physical venue_kind={venue_kind!r}",
+                )
         acl_tokens.add(ptok)
         participant_ids.add(res.candidate.target_id)
 

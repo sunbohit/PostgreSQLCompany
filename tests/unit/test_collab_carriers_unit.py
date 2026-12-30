@@ -30,11 +30,16 @@ from pgcompany.contracts.tools import (
     RecipientResolution,
 )
 from pgcompany.domains.knowledge_collab import (
+    DocumentCommentMetadata,
+    DocumentMetadata,
     HeuristicSemanticChecker,
     KnowledgeCollabPack,
+    MeetingMetadata,
+    MessageMetadata,
     SemanticCheckRecord,
     SemanticWriteDraft,
     StructuredDocumentContent,
+    TranscriptMetadata,
     VenueReceiptMetadata,
     VersionedAttachmentRef,
     derive_document_action_ledger,
@@ -671,3 +676,351 @@ def test_transcript_physics_venue_eligibility_and_fail_honest_semantic_checker()
         down_pack.compile_tool(plain_ctx, "read_record", {"entity_id": "doc:nope"}).error_code
         == ERR_RESOURCE_UNAVAILABLE
     )
+
+
+def test_harden_tc16_pydantic_roundtrip_for_all_six_carriers() -> None:
+    """P1-2 regression: EVERY carrier compiler emits JSONB passing its strict Pydantic model."""
+    pack = KnowledgeCollabPack(semantic_checker=HeuristicSemanticChecker())
+    ctx = _mk_ctx(actor_id="actor:helena", as_of=T1420)
+    ctx.memberships.add(("actor:helena", "space:fin"))
+
+    # 1. MessageMetadata round-trip (with delegated_obligation_ids + semantic_check)
+    m_act = pack.compile_tool(
+        ctx,
+        "send_message",
+        {
+            "recipients": ["actor:daniel"],
+            "subject": "Check",
+            "body": "Please see attached report.",
+            "delegated_obligation": {"obligation_id": "ob:rt_1", "owner_id": "actor:daniel"},
+        },
+    )
+    assert m_act.kind == "command" and m_act.command is not None
+    m_meta = MessageMetadata.model_validate(m_act.command.entity_writes[0].metadata)
+    assert m_meta.delegated_obligation_ids == ("ob:rt_1",)
+    assert m_meta.semantic_check is not None and m_meta.semantic_check.status == "flagged"
+
+    # 2. DocumentMetadata round-trip (custom user keys cleanly isolated under custom_metadata)
+    d_act = pack.compile_tool(
+        ctx,
+        "publish_document",
+        {
+            "entity_id": "doc:rt",
+            "title": "RT Doc",
+            "body": "Body",
+            "metadata": {"custom_tag": "v1"},
+        },
+    )
+    assert d_act.kind == "command" and d_act.command is not None
+    d_meta = DocumentMetadata.model_validate(d_act.command.entity_writes[0].metadata)
+    assert d_meta.custom_metadata == {"custom_tag": "v1"}
+
+    # 3. DocumentCommentMetadata round-trip
+    ctx.heads["doc:rt"] = AuthorizedEntityHead(
+        "doc:rt",
+        1,
+        "document",
+        None,
+        "",
+        "RT Doc",
+        "Body",
+        dict(d_act.command.entity_writes[0].metadata),
+        (1, 5),
+        "a" * 64,
+        T1420,
+        None,
+        "actor:helena",
+    )
+    c_act = pack.compile_tool(
+        ctx,
+        "comment_on_document",
+        {"target_entity_id": "doc:rt", "body": "Looks good", "mentions": ["actor:daniel"]},
+    )
+    assert c_act.kind == "command" and c_act.command is not None
+    DocumentCommentMetadata.model_validate(c_act.command.entity_writes[0].metadata)
+
+    # 4. MeetingMetadata (scheduled + cancelled with cancel_reason) & TranscriptMetadata
+    s_act = pack.compile_tool(
+        ctx,
+        "schedule_meeting",
+        {
+            "meeting_id": "mtg:rt",
+            "title": "RT Sync",
+            "attendees": ["actor:helena", "actor:daniel"],
+            "start_at": T1500.isoformat(),
+            "end_at": T1530.isoformat(),
+        },
+    )
+    assert s_act.kind == "command" and s_act.command is not None
+    s_meta = MeetingMetadata.model_validate(s_act.command.entity_writes[0].metadata)
+    assert s_meta.status == "scheduled"
+
+    ctx.heads["mtg:rt"] = AuthorizedEntityHead(
+        "mtg:rt",
+        1,
+        "meeting",
+        None,
+        "",
+        "RT Sync",
+        "",
+        dict(s_act.command.entity_writes[0].metadata),
+        (3, 5),
+        "b" * 64,
+        T1420,
+        None,
+        "actor:helena",
+    )
+    x_act = pack.compile_tool(
+        ctx, "cancel_meeting", {"meeting_id": "mtg:rt", "reason": "Moved to next week"}
+    )
+    assert x_act.kind == "command" and x_act.command is not None
+    x_meta = MeetingMetadata.model_validate(x_act.command.entity_writes[0].metadata)
+    assert x_meta.cancel_reason == "Moved to next week"
+
+    ctx_end = _mk_ctx(actor_id="actor:helena", as_of=T1530)
+    ctx_end.heads["mtg:rt"] = ctx.heads["mtg:rt"]
+    t_act = pack.compile_tool(
+        ctx_end,
+        "publish_meeting_transcript",
+        {"meeting_id": "mtg:rt", "transcript_body": "Helena: Approved."},
+    )
+    assert t_act.kind == "command" and t_act.command is not None
+    MeetingMetadata.model_validate(t_act.command.entity_writes[0].metadata)
+    TranscriptMetadata.model_validate(t_act.command.entity_writes[1].metadata)
+
+    # 5. VenueReceiptMetadata round-trip
+    v_act = pack.compile_tool(
+        ctx,
+        "record_venue_action",
+        {
+            "venue_kind": "phone_call",
+            "location": "phone",
+            "participants": ["actor:daniel"],
+            "start_at": T1420.isoformat(),
+            "end_at": T1430.isoformat(),
+            "outcome_summary": "Aligned scope.",
+        },
+    )
+    assert v_act.kind == "command" and v_act.command is not None
+    VenueReceiptMetadata.model_validate(v_act.command.entity_writes[0].metadata)
+
+
+def test_harden_tc16_thread_recipients_bypass_doc_acl_hijack_and_comment_cascade() -> None:
+    """P1-1, P1-4 & P1-5 regressions."""
+    pack = KnowledgeCollabPack()
+    ctx = _mk_ctx(actor_id="actor:priya", as_of=T1420)
+    ctx.recipients["chan:pub_all"] = RecipientResolution(
+        "resolved", "chan:pub_all", RecipientCandidate("chan:pub_all", "channel", "Public All")
+    )
+    ctx.recipients["mail:team"] = RecipientResolution(
+        "resolved", "mail:team", RecipientCandidate("mail:team", "mail_group", "Team Mail")
+    )
+    ctx.mail_group_tokens["mail:team"] = (2, 3, 4, 5)
+    ctx.readable_records["msg:priv_t"] = _obs_msg(
+        "msg:priv_t",
+        actor_id="actor:priya",
+        at=T1400,
+        seq=1,
+        parent_id="chan:priv_fin",
+        meta={"channel_id": "chan:priv_fin", "thread_root_id": "msg:priv_t"},
+    )
+    ctx.readable_records["msg:dm_chat"] = _obs_msg(
+        "msg:dm_chat",
+        actor_id="actor:priya",
+        at=T1400,
+        seq=2,
+        meta={"message_kind": "chat", "thread_root_id": "msg:dm_chat"},
+    )
+
+    # P1-4: Private channel reply via recipients[] to public channel, non-member, external, mail!
+    for bad_rcpt in ("chan:pub_all", "actor:maya", "actor:ext_claire", "mail:team"):
+        blocked = pack.compile_tool(
+            ctx,
+            "send_message",
+            {
+                "message_kind": "chat",
+                "reply_to_entity_id": "msg:priv_t",
+                "recipients": [bad_rcpt],
+                "body": "Trying to bypass via recipients[]",
+            },
+        )
+        assert blocked.error_code == ERR_UNAUTHORIZED_ACTION, f"Failed to block {bad_rcpt}"
+
+    # P1-4: Private chat DM reply via recipients[] to public channel or mail group blocked!
+    for bad_dm_rcpt in ("chan:pub_all", "mail:team"):
+        blocked_dm = pack.compile_tool(
+            ctx,
+            "send_message",
+            {
+                "message_kind": "chat",
+                "reply_to_entity_id": "msg:dm_chat",
+                "recipients": [bad_dm_rcpt],
+                "body": "Bridging private DM via recipients[]",
+            },
+        )
+        assert blocked_dm.error_code == ERR_UNAUTHORIZED_ACTION
+
+    # P1-5: Non-author Daniel CANNOT hijack Priya's document via publish_document(visibility=...)!
+    ctx_daniel = _mk_ctx(actor_id="actor:daniel", as_of=T1420)
+    ctx_daniel.heads["doc:priya_doc"] = AuthorizedEntityHead(
+        "doc:priya_doc",
+        1,
+        "document",
+        None,
+        "",
+        "Priya Doc",
+        "Original",
+        {"revision_kind": "create", "content_edit_count": 1},
+        (1, 4),
+        "a" * 64,
+        T1400,
+        None,
+        "actor:priya",
+    )
+    hijack = pack.compile_tool(
+        ctx_daniel,
+        "publish_document",
+        {
+            "entity_id": "doc:priya_doc",
+            "title": "Priya Doc",
+            "body": "Original.",
+            "visibility": "private",
+        },
+    )
+    assert hijack.error_code == ERR_UNAUTHORIZED_ACTION
+
+    # P1-1: Author revoking document ACL atomically cascades new acl_tokens to child doc_comment!
+    ctx.heads["doc:priya_doc"] = ctx_daniel.heads["doc:priya_doc"]
+    ctx.heads["comment:q1"] = AuthorizedEntityHead(
+        "comment:q1",
+        1,
+        "doc_comment",
+        "doc:priya_doc",
+        "Priya Doc",
+        "Comment on Priya Doc",
+        "Margin floor 42%",
+        {"target_entity_id": "doc:priya_doc", "target_version": 1},
+        (1, 4),
+        "b" * 64,
+        T1400,
+        None,
+        "actor:priya",
+    )
+    rev = pack.compile_tool(
+        ctx, "update_document_acl", {"entity_id": "doc:priya_doc", "visibility": "private"}
+    )
+    assert rev.kind == "command" and rev.command is not None
+    by_eid = {w.entity_id: w for w in rev.command.entity_writes}
+    assert set(by_eid.keys()) == {"doc:priya_doc", "comment:q1"}
+    assert by_eid["doc:priya_doc"].acl_tokens == (4,)
+    assert by_eid["comment:q1"].acl_tokens == (4,)
+    assert rev.command.expected_versions == {"doc:priya_doc": 1, "comment:q1": 1}
+
+
+def test_harden_tc16_meeting_stage3_both_orders_wpm_combined_and_remote_participant() -> None:
+    """P1-6 regressions: bidirectional transcript<->minutes, combined WPM, remote participant."""
+    pack = KnowledgeCollabPack()
+    ctx = _mk_ctx(actor_id="actor:helena", as_of=T1530)
+    ctx.actor_identities["actor:maya"] = ActorIdentity(
+        ctx.company_id,
+        "actor:maya",
+        "internal",
+        "Maya",
+        "Remote Analyst",
+        "UTC",
+        {"remote_only": True},
+    )
+    mtg_meta = {
+        "status": "scheduled",
+        "start_at": T1500.isoformat(),
+        "end_at": (T1500 + timedelta(minutes=15)).isoformat(),
+        "attendees": ["actor:daniel", "actor:helena"],
+        "organizer_id": "actor:helena",
+        "completion_dedup_token": "meeting_complete:mtg:s3",
+    }
+    ctx.heads["mtg:s3"] = AuthorizedEntityHead(
+        "mtg:s3",
+        1,
+        "meeting",
+        None,
+        "",
+        "Standup",
+        "Sync",
+        mtg_meta,
+        (3, 5),
+        "c" * 64,
+        T1420,
+        None,
+        "actor:helena",
+    )
+
+    # P1-6b: 1-word turns + 10,000-word transcript_body MUST be rejected by MAX_TRANSCRIPT_WPM!
+    bypass = pack.compile_tool(
+        ctx,
+        "publish_meeting_transcript",
+        {
+            "meeting_id": "mtg:s3",
+            "transcript_body": " ".join(["word"] * 10_000),
+            "turns": [{"speaker_id": "actor:helena", "text": "Hi", "offset_seconds": 5}],
+        },
+    )
+    assert bypass.error_code == ERR_INVALID_ARGUMENTS
+
+    # P1-6a: Transcript FIRST -> meeting becomes 'completed' -> complete_meeting STILL succeeds!
+    tr_ok = pack.compile_tool(
+        ctx,
+        "publish_meeting_transcript",
+        {"meeting_id": "mtg:s3", "transcript_body": "Helena: Confirmed Q4 launch."},
+    )
+    assert tr_ok.kind == "command" and tr_ok.command is not None
+    ctx.heads["mtg:s3"] = AuthorizedEntityHead(
+        "mtg:s3",
+        2,
+        "meeting",
+        None,
+        "",
+        "Standup",
+        "Sync",
+        dict(tr_ok.command.entity_writes[0].metadata),
+        (3, 5),
+        "d" * 64,
+        T1530,
+        None,
+        "actor:helena",
+    )
+    min_after_tr = pack.compile_tool(
+        ctx,
+        "complete_meeting",
+        {"meeting_id": "mtg:s3", "minutes_body": "Summary of confirmed Q4 launch."},
+    )
+    assert min_after_tr.kind == "command" and min_after_tr.command is not None
+    assert min_after_tr.command.complete_scheduled_dedup_tokens == ()
+
+    # Duplicate transcript on same meeting with new entity_id -> ERR_IMMUTABLE_ENTITY!
+    dup_tr = pack.compile_tool(
+        ctx,
+        "publish_meeting_transcript",
+        {
+            "meeting_id": "mtg:s3",
+            "transcript_entity_id": "transcript:mtg:s3:v2",
+            "transcript_body": "Second copy",
+        },
+    )
+    assert dup_tr.error_code == ERR_IMMUTABLE_ENTITY
+
+    # P1-6c: Non-remote organizer Helena inviting remote_only Maya to physical site_visit REJECTED!
+    ctx_now = _mk_ctx(actor_id="actor:helena", as_of=T1400)
+    ctx_now.actor_identities["actor:maya"] = ctx.actor_identities["actor:maya"]
+    bad_part = pack.compile_tool(
+        ctx_now,
+        "record_venue_action",
+        {
+            "venue_kind": "site_visit",
+            "location": "Client HQ",
+            "participants": ["actor:maya"],
+            "start_at": T1400.isoformat(),
+            "end_at": T1430.isoformat(),
+            "outcome_summary": "Physical tour",
+        },
+    )
+    assert bad_part.error_code == ERR_UNAUTHORIZED_ACTION

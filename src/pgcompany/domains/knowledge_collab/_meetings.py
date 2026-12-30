@@ -31,8 +31,11 @@ from pgcompany.domains.knowledge_collab._helpers import (
     parse_aware_iso,
 )
 from pgcompany.domains.knowledge_collab.entities import (
+    MeetingMetadata,
+    MeetingStatus,
     TranscriptGenerationMode,
     TranscriptMetadata,
+    VersionedAttachmentRef,
 )
 from pgcompany.domains.knowledge_collab.rules import (
     SemanticWriteChecker,
@@ -137,18 +140,17 @@ def compile_schedule_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         for res_id in resource_ids
     )
 
-    mtg_meta: dict[str, Any] = {
-        "status": "scheduled",
-        "start_at": start_at.isoformat(),
-        "end_at": end_at.isoformat(),
-        "attendees": sorted_attendees,
-        "room_id": room_id,
-        "organizer_id": ctx.actor.actor_id,
-        "completion_dedup_token": dedup_token,
-        "reservation_ids": [str(r.reservation_id) for r in reservations],
-    }
-    if att_refs:
-        mtg_meta["attachment_refs"] = [r.model_dump(mode="json") for r in att_refs]
+    mtg_meta_model = MeetingMetadata(
+        status="scheduled",
+        start_at=start_at,
+        end_at=end_at,
+        attendees=tuple(sorted_attendees),
+        room_id=room_id,
+        organizer_id=ctx.actor.actor_id,
+        completion_dedup_token=dedup_token,
+        reservation_ids=tuple(str(r.reservation_id) for r in reservations),
+        attachment_refs=att_refs,
+    )
 
     ew = EntityWrite(
         entity_id=meeting_id,
@@ -158,7 +160,7 @@ def compile_schedule_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         acl_tokens=tuple(sorted(acl_tokens)),
         available_at=ctx.as_of,
         effective_time=start_at,
-        metadata=mtg_meta,
+        metadata=mtg_meta_model.model_dump(mode="json", exclude_none=True),
     )
     duration_min = (end_at - start_at).total_seconds() / 60.0
     cmd = KernelCommand(
@@ -215,6 +217,55 @@ def compile_schedule_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
     )
 
 
+def _parse_meeting_metadata(
+    head: Any,
+    *,
+    meeting_id: str,
+) -> MeetingMetadata | None:
+    """Parse existing ``meeting`` head metadata into canonical ``MeetingMetadata``."""
+    raw = head.metadata if isinstance(head.metadata, dict) else {}
+    end_at = parse_aware_iso(raw.get("end_at"))
+    if end_at is None:
+        return None
+    start_at = parse_aware_iso(raw.get("start_at")) or head.available_at
+    raw_att = raw.get("attendees")
+    attendees = (
+        tuple(str(a) for a in raw_att)
+        if isinstance(raw_att, (list, tuple)) and raw_att
+        else (head.actor_id,)
+    )
+    raw_res = raw.get("reservation_ids")
+    res_ids = tuple(str(r) for r in raw_res) if isinstance(raw_res, (list, tuple)) else ()
+    raw_refs = raw.get("attachment_refs")
+    att_refs = (
+        tuple(VersionedAttachmentRef.model_validate(x) for x in raw_refs)
+        if isinstance(raw_refs, list)
+        else ()
+    )
+    raw_status = raw.get("status")
+    status: MeetingStatus = (
+        raw_status if raw_status in ("scheduled", "completed", "cancelled") else "scheduled"
+    )
+    return MeetingMetadata(
+        status=status,
+        start_at=start_at,
+        end_at=end_at,
+        attendees=attendees,
+        room_id=non_empty_str(raw.get("room_id")),
+        organizer_id=str(raw.get("organizer_id") or head.actor_id),
+        completion_dedup_token=str(
+            raw.get("completion_dedup_token") or f"meeting_complete:{meeting_id}"
+        ),
+        reservation_ids=res_ids,
+        attachment_refs=att_refs,
+        completed_at=parse_aware_iso(raw.get("completed_at")),
+        cancelled_at=parse_aware_iso(raw.get("cancelled_at")),
+        cancel_reason=non_empty_str(raw.get("cancel_reason")),
+        minutes_entity_id=non_empty_str(raw.get("minutes_entity_id")),
+        transcript_entity_id=non_empty_str(raw.get("transcript_entity_id")),
+    )
+
+
 def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> CompiledToolAction:
     meeting_id = non_empty_str(args.get("meeting_id"))
     minutes_body = non_empty_str(args.get("minutes_body"))
@@ -230,13 +281,22 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS, f"Entity {meeting_id!r} is not a meeting"
         )
-    if head.metadata.get("status") != "scheduled":
+
+    cur_meta = _parse_meeting_metadata(head, meeting_id=meeting_id)
+    if cur_meta is None:
         return CompiledToolAction.reject(
-            ERR_IMMUTABLE_ENTITY, f"Meeting {meeting_id!r} is not in scheduled state"
+            ERR_INVALID_ARGUMENTS, f"Meeting {meeting_id!r} lacks valid start_at/end_at metadata"
+        )
+    # Allow publishing minutes after transcript (completed with no minutes yet), but block
+    # cancelled meetings and duplicate minutes!
+    if cur_meta.status == "cancelled" or cur_meta.minutes_entity_id is not None:
+        return CompiledToolAction.reject(
+            ERR_IMMUTABLE_ENTITY,
+            f"Meeting {meeting_id!r} is cancelled or already has minutes",
         )
 
-    end_at = parse_aware_iso(head.metadata.get("end_at"))
-    if end_at is None or ctx.as_of < end_at:
+    end_at = cur_meta.end_at
+    if ctx.as_of < end_at:
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS,
             "Cannot complete a scheduled meeting before its end_at timestamp",
@@ -261,25 +321,28 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
             ERR_IMMUTABLE_ENTITY, f"Meeting minutes {minutes_id!r} already exist"
         )
     minutes_title = non_empty_str(args.get("minutes_title")) or f"Minutes: {head.title}"
-    dedup_token = str(
-        head.metadata.get("completion_dedup_token") or f"meeting_complete:{meeting_id}"
-    )
+    was_scheduled = cur_meta.status == "scheduled"
+    dedup_token = cur_meta.completion_dedup_token
 
-    updated_meta = dict(head.metadata)
-    updated_meta["status"] = "completed"
-    updated_meta["completed_at"] = ctx.as_of.isoformat()
-    updated_meta["minutes_entity_id"] = minutes_id
+    updated_meta_model = cur_meta.model_copy(
+        update={
+            "status": "completed",
+            "completed_at": cur_meta.completed_at or ctx.as_of,
+            "minutes_entity_id": minutes_id,
+        }
+    )
 
     meeting_ew = EntityWrite(
         entity_id=meeting_id,
         entity_type="meeting",
         parent_entity_id=head.parent_entity_id,
+        parent_title=head.parent_title,
         title=head.title,
         body_text=head.body_text,
         acl_tokens=head.acl_tokens,
         available_at=ctx.as_of,
         effective_time=end_at,
-        metadata=updated_meta,
+        metadata=updated_meta_model.model_dump(mode="json", exclude_none=True),
     )
     minutes_ew = EntityWrite(
         entity_id=minutes_id,
@@ -313,7 +376,7 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
                 available_at=minutes_avail,
             ),
         ),
-        complete_scheduled_dedup_tokens=(dedup_token,),
+        complete_scheduled_dedup_tokens=(dedup_token,) if was_scheduled else (),
         events=(
             EventSpec(
                 event_type="meeting_completed",
@@ -350,42 +413,43 @@ def compile_cancel_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS, f"Entity {meeting_id!r} is not a meeting"
         )
-    if head.metadata.get("status") != "scheduled":
+
+    cur_meta = _parse_meeting_metadata(head, meeting_id=meeting_id)
+    if cur_meta is None:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS, f"Meeting {meeting_id!r} lacks valid start_at/end_at metadata"
+        )
+    if cur_meta.status != "scheduled":
         return CompiledToolAction.reject(
             ERR_IMMUTABLE_ENTITY, f"Meeting {meeting_id!r} is not in scheduled state"
         )
 
-    organizer_id = str(head.metadata.get("organizer_id") or head.actor_id)
     caps = ctx.actor.capabilities()
-    if ctx.actor.actor_id not in (organizer_id, head.actor_id) and "acl_admin" not in caps:
+    if ctx.actor.actor_id not in (cur_meta.organizer_id, head.actor_id) and "acl_admin" not in caps:
         return CompiledToolAction.reject(
             ERR_UNAUTHORIZED_ACTION,
             "Only the meeting organizer or acl_admin can cancel a meeting",
         )
 
-    end_at = parse_aware_iso(head.metadata.get("end_at"))
-    if end_at is not None and ctx.as_of >= end_at:
+    if ctx.as_of >= cur_meta.end_at:
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS, "Cannot cancel a meeting that has already ended"
         )
 
     cancel_res_uuids: list[uuid.UUID] = []
-    raw_res_ids = head.metadata.get("reservation_ids")
-    if isinstance(raw_res_ids, list):
-        for r_item in raw_res_ids:
-            try:
-                cancel_res_uuids.append(uuid.UUID(str(r_item)))
-            except ValueError:
-                continue
+    for r_item in cur_meta.reservation_ids:
+        try:
+            cancel_res_uuids.append(uuid.UUID(r_item))
+        except ValueError:
+            continue
 
-    dedup_token = str(
-        head.metadata.get("completion_dedup_token") or f"meeting_complete:{meeting_id}"
+    updated_meta_model = cur_meta.model_copy(
+        update={
+            "status": "cancelled",
+            "cancelled_at": ctx.as_of,
+            "cancel_reason": reason.strip() or None,
+        }
     )
-    updated_meta = dict(head.metadata)
-    updated_meta["status"] = "cancelled"
-    updated_meta["cancelled_at"] = ctx.as_of.isoformat()
-    if reason.strip():
-        updated_meta["cancel_reason"] = reason.strip()
 
     ew = EntityWrite(
         entity_id=meeting_id,
@@ -396,8 +460,8 @@ def compile_cancel_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         body_text=head.body_text,
         acl_tokens=head.acl_tokens,
         available_at=ctx.as_of,
-        effective_time=parse_aware_iso(head.metadata.get("start_at")),
-        metadata=updated_meta,
+        effective_time=cur_meta.start_at,
+        metadata=updated_meta_model.model_dump(mode="json", exclude_none=True),
     )
     cmd = KernelCommand(
         company_id=ctx.company_id,
@@ -412,7 +476,7 @@ def compile_cancel_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         expected_versions={meeting_id: head.version},
         entity_writes=(ew,),
         cancel_reservation_ids=tuple(cancel_res_uuids),
-        complete_scheduled_dedup_tokens=(dedup_token,),
+        complete_scheduled_dedup_tokens=(cur_meta.completion_dedup_token,),
         events=(
             EventSpec(
                 event_type="meeting_cancelled",
@@ -453,6 +517,17 @@ def compile_publish_meeting_transcript(
     if head.entity_type != "meeting":
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS, f"Entity {meeting_id!r} is not a meeting"
+        )
+
+    cur_meta = _parse_meeting_metadata(head, meeting_id=meeting_id)
+    if cur_meta is None:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS, f"Meeting {meeting_id!r} lacks valid start_at/end_at metadata"
+        )
+    if cur_meta.transcript_entity_id is not None:
+        return CompiledToolAction.reject(
+            ERR_IMMUTABLE_ENTITY,
+            f"Meeting {meeting_id!r} already has transcript {cur_meta.transcript_entity_id!r}",
         )
 
     raw_gen_mode = args.get("generation_mode", "single_batch")
@@ -548,14 +623,15 @@ def compile_publish_meeting_transcript(
         semantic_check=sem_rec,
     )
 
-    was_scheduled = head.metadata.get("status") == "scheduled"
-    dedup_token = str(
-        head.metadata.get("completion_dedup_token") or f"meeting_complete:{meeting_id}"
+    was_scheduled = cur_meta.status == "scheduled"
+    dedup_token = cur_meta.completion_dedup_token
+    updated_mtg_meta = cur_meta.model_copy(
+        update={
+            "status": "completed",
+            "completed_at": cur_meta.completed_at or ctx.as_of,
+            "transcript_entity_id": transcript_id,
+        }
     )
-    updated_mtg_meta = dict(head.metadata)
-    updated_mtg_meta["status"] = "completed"
-    updated_mtg_meta.setdefault("completed_at", ctx.as_of.isoformat())
-    updated_mtg_meta["transcript_entity_id"] = transcript_id
 
     meeting_ew = EntityWrite(
         entity_id=meeting_id,
@@ -567,7 +643,7 @@ def compile_publish_meeting_transcript(
         acl_tokens=head.acl_tokens,
         available_at=ctx.as_of,
         effective_time=end_at,
-        metadata=updated_mtg_meta,
+        metadata=updated_mtg_meta.model_dump(mode="json", exclude_none=True),
     )
     transcript_ew = EntityWrite(
         entity_id=transcript_id,

@@ -12,7 +12,7 @@ from pgcompany.contracts.kernel import (
     KernelCommand,
     ObligationWrite,
 )
-from pgcompany.contracts.observation import NEUTRAL_UNAVAILABLE_MESSAGE
+from pgcompany.contracts.observation import NEUTRAL_UNAVAILABLE_MESSAGE, ObservedRecord
 from pgcompany.contracts.tools import (
     ERR_AMBIGUOUS_RECIPIENT,
     ERR_IMMUTABLE_ENTITY,
@@ -29,6 +29,11 @@ from pgcompany.domains.knowledge_collab._helpers import (
     non_empty_str,
     parse_aware_iso,
 )
+from pgcompany.domains.knowledge_collab.entities import (
+    ForwardReference,
+    MessageKind,
+    MessageMetadata,
+)
 from pgcompany.domains.knowledge_collab.rules import (
     SemanticWriteChecker,
     SemanticWriteDraft,
@@ -36,6 +41,7 @@ from pgcompany.domains.knowledge_collab.rules import (
     run_optional_semantic_check,
     validate_forward_source,
     validate_thread_container_boundary,
+    validate_thread_recipient_boundary,
     validate_versioned_attachments,
 )
 
@@ -104,11 +110,12 @@ def compile_send_message(
     subject_raw = args.get("subject", "")
     if not isinstance(subject_raw, str):
         return CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, "subject must be a string")
-    message_kind = args.get("message_kind", "email")
-    if message_kind not in ("email", "chat"):
+    raw_msg_kind = args.get("message_kind", "email")
+    if raw_msg_kind not in ("email", "chat"):
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS, "message_kind must be 'email' or 'chat'"
         )
+    message_kind: MessageKind = raw_msg_kind
 
     recipients = extract_str_list(args.get("recipients"))
     if recipients is None:
@@ -150,11 +157,18 @@ def compile_send_message(
     parent_entity_id: str | None = None
     parent_title = ""
     effective_channel_id = channel_id
+    reply_parent_rec: ObservedRecord | None = None
+    reply_parent_channel_id: str | None = None
 
     if reply_to is not None:
         parent_rec = ctx.read_authorized_entity(reply_to)
         if parent_rec is None:
             return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+        reply_parent_rec = parent_rec
+        raw_pch = parent_rec.metadata.get("channel_id")
+        reply_parent_channel_id = (
+            raw_pch.strip() if isinstance(raw_pch, str) and raw_pch.strip() else None
+        )
         eff_ch, thread_root_id, ch_err = validate_thread_container_boundary(
             ctx, parent_rec=parent_rec, requested_channel_id=channel_id
         )
@@ -221,6 +235,15 @@ def compile_send_message(
                 ERR_RECIPIENT_NOT_FOUND, f"Recipient {ref!r} not found"
             )
         cand: RecipientCandidate = res.candidate
+        if reply_parent_rec is not None:
+            rcpt_err = validate_thread_recipient_boundary(
+                ctx,
+                parent_rec=reply_parent_rec,
+                parent_channel_id=reply_parent_channel_id,
+                candidate=cand,
+            )
+            if rcpt_err is not None:
+                return rcpt_err
         if cand.target_kind == "actor":
             tok = ctx.get_actor_token(cand.target_id)
             if tok is None:
@@ -265,14 +288,14 @@ def compile_send_message(
         return att_err
     edges.extend(att_edges)
 
-    fwd_meta: dict[str, Any] | None = None
+    fwd_ref_model: ForwardReference | None = None
     if forward_of is not None:
         fwd_orig, fwd_ref, fwd_err = validate_forward_source(ctx, forward_of)
         if fwd_err is not None or fwd_orig is None or fwd_ref is None:
             return fwd_err or CompiledToolAction.reject(
                 ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE
             )
-        fwd_meta = fwd_ref.model_dump(mode="json")
+        fwd_ref_model = fwd_ref
         edges.append(
             EdgeWrite(
                 src_entity_id=msg_id,
@@ -352,23 +375,9 @@ def compile_send_message(
             )
         )
 
-    msg_meta: dict[str, Any] = {
-        "message_kind": message_kind,
-        "recipients": sorted(set(resolved_ids)),
-        "channel_id": effective_channel_id,
-        "reply_to_entity_id": reply_to,
-        "thread_root_id": thread_root_id,
-    }
-    if att_refs:
-        msg_meta["attachment_refs"] = [r.model_dump(mode="json") for r in att_refs]
-    if fwd_meta is not None:
-        msg_meta["forward_ref"] = fwd_meta
-    if mentioned_ids:
-        msg_meta["mentioned_actor_ids"] = list(mentioned_ids)
-    if deleg_ob_ids:
-        msg_meta["delegated_obligation_ids"] = deleg_ob_ids
-    if semantic_checker is not None:
-        sem_rec = run_optional_semantic_check(
+    sorted_recipients = tuple(sorted(set(resolved_ids)))
+    sem_rec = (
+        run_optional_semantic_check(
             semantic_checker,
             SemanticWriteDraft(
                 carrier_kind="message",
@@ -377,10 +386,28 @@ def compile_send_message(
                 body_text=body,
                 attachment_refs=att_refs,
                 as_of=ctx.as_of,
-                metadata=msg_meta,
+                metadata={
+                    "message_kind": message_kind,
+                    "recipients": list(sorted_recipients),
+                    "channel_id": effective_channel_id,
+                },
             ),
         )
-        msg_meta["semantic_check"] = sem_rec.model_dump(mode="json")
+        if semantic_checker is not None
+        else None
+    )
+    msg_meta_model = MessageMetadata(
+        message_kind=message_kind,
+        recipients=sorted_recipients,
+        channel_id=effective_channel_id,
+        reply_to_entity_id=reply_to,
+        thread_root_id=thread_root_id,
+        forward_ref=fwd_ref_model,
+        attachment_refs=att_refs,
+        mentioned_actor_ids=mentioned_ids,
+        delegated_obligation_ids=tuple(deleg_ob_ids),
+        semantic_check=sem_rec,
+    )
 
     ew = EntityWrite(
         entity_id=msg_id,
@@ -391,7 +418,7 @@ def compile_send_message(
         body_text=body,
         acl_tokens=tuple(sorted(acl_tokens)),
         available_at=ctx.as_of,
-        metadata=msg_meta,
+        metadata=msg_meta_model.model_dump(mode="json", exclude_none=True),
     )
     cmd = KernelCommand(
         company_id=ctx.company_id,
