@@ -35,11 +35,11 @@ from pgcompany.contracts.operations import (
     classify_director_phase,
 )
 from pgcompany.kernel.domain_pack import DomainPackRegistry
-from pgcompany.operations.inspector import explain_visibility_gap_on_cursor
+from pgcompany.operations._visibility_gap import explain_visibility_gap_on_cursor
 from pgcompany.simulation.bootstrap import validate_bootstrap_spec
 from pgcompany.simulation.local_clock import ActorLocalClock
 from pgcompany.simulation.work_supply import compute_company_capacity_report
-from pgcompany.store import inspector_queries, readonly
+from pgcompany.store import _director_diag_queries, inspector_queries, readonly
 
 
 def evaluate_design_launch_gate(
@@ -121,21 +121,25 @@ def _has_unanswered_external_wait(
     as_of: datetime,
     grace_hours: float,
     outbound_by_actor: dict[str, list[tuple[str, datetime, tuple[str, ...]]]],
-    latest_ext_reply_to_actor: dict[str, datetime],
+    latest_reply_by_pair: dict[tuple[str, str], datetime],
 ) -> tuple[str, datetime, tuple[str, ...]] | None:
-    """Return latest unanswered outbound message to an external actor within grace window."""
+    """Return latest outbound message still awaiting reply from its SPECIFIC external target(s)."""
     sent_list = outbound_by_actor.get(owner_id, [])
     if not sent_list:
         return None
-    latest_reply = latest_ext_reply_to_actor.get(owner_id)
     for msg_id, sent_at, ext_targets in reversed(sent_list):
         if since_time is not None and sent_at < since_time:
             continue
-        if latest_reply is not None and latest_reply >= sent_at:
+        still_waiting = tuple(
+            ext_id
+            for ext_id in ext_targets
+            if (rep_t := latest_reply_by_pair.get((owner_id, ext_id))) is None or rep_t < sent_at
+        )
+        if not still_waiting:
             continue
         waited_hours = (as_of - sent_at.astimezone(UTC)).total_seconds() / 3600.0
         if waited_hours <= grace_hours:
-            return msg_id, sent_at, ext_targets
+            return msg_id, sent_at, still_waiting
     return None
 
 
@@ -176,7 +180,7 @@ def diagnose_company_blockages(
         if isinstance(ws_cfg.get("org_holidays"), list):
             org_holidays = [date.fromisoformat(str(d)) for d in ws_cfg["org_holidays"]]
 
-        actors = inspector_queries.fetch_actors_for_diagnosis(cur, company_id=company_id)
+        actors = _director_diag_queries.fetch_actors_for_diagnosis(cur, company_id=company_id)
         clocks: dict[str, ActorLocalClock] = {}
         for aid, (_akind, is_act, tz_name, ws_json, _prof) in actors.items():
             if is_act:
@@ -184,21 +188,21 @@ def diagnose_company_blockages(
                     ws_json, default_timezone=tz_name, org_holidays=org_holidays
                 )
 
-        open_obs = inspector_queries.fetch_active_obligations_for_diagnosis(
+        open_obs = _director_diag_queries.fetch_active_obligations_for_diagnosis(
             cur, company_id=company_id, snapshot_seq=eff_seq, as_of=eff_time
         )
-        pending_approvals = inspector_queries.fetch_pending_approvals_at_slice(
+        pending_approvals = _director_diag_queries.fetch_pending_approvals_at_slice(
             cur, company_id=company_id, snapshot_seq=eff_seq, as_of=eff_time
         )
-        occupied_resources = inspector_queries.fetch_occupied_resources_at_time(
+        occupied_resources = _director_diag_queries.fetch_occupied_resources_at_time(
             cur, company_id=company_id, snapshot_seq=eff_seq, at_time=eff_time
         )
-        outbound_ext, latest_ext_reply = inspector_queries.fetch_external_wait_signals(
+        outbound_ext, latest_ext_reply_by_pair = _director_diag_queries.fetch_external_wait_signals(
             cur, company_id=company_id, snapshot_seq=eff_seq, as_of=eff_time
         )
         missed_by_actor, future_comp, actions_by_actor = (
-            inspector_queries.fetch_queue_and_action_signals(
-                cur, company_id=company_id, as_of=eff_time
+            _director_diag_queries.fetch_queue_and_action_signals(
+                cur, company_id=company_id, snapshot_seq=eff_seq, as_of=eff_time
             )
         )
 
@@ -432,20 +436,13 @@ def diagnose_company_blockages(
                 )
                 continue
 
-            # --- Step 3 (High-Priority Bottlenecks: Internal Approval Queue / Approver Busy) ---
+            # --- Step 3: True Structural Bottlenecks (Approval Backlog or Capacity Overload) ---
             clogged_approval = next(
                 (
                     (aeid, app_id, approver_backlog.get(app_id, 0))
                     for aeid, app_id in owner_approvals
                     if app_id is not None
-                    and (
-                        approver_backlog.get(app_id, 0) >= th.approval_queue_bottleneck_count
-                        or app_id in occupied_resources
-                        or (
-                            app_id in clocks
-                            and not clocks[app_id].current_working_window(eff_time).is_working_hours
-                        )
-                    )
+                    and approver_backlog.get(app_id, 0) >= th.approval_queue_bottleneck_count
                 ),
                 None,
             )
@@ -476,21 +473,64 @@ def diagnose_company_blockages(
                 )
                 continue
 
-            # --- Step 4: Reasonable Wait for External Counterparty / In-Flight Long Action ---
+            rem_effort = remaining_effort_by_owner.get(owner_id, 0.0)
+            rem_ratio = (rem_effort / rem_avail_min) if rem_avail_min > 0.0 else 0.0
+            if rem_ratio > th.overload_ratio_threshold:
+                step_counts[3] += 1
+                diagnoses.append(
+                    ObligationDiagnosis(
+                        obligation_id=ob_id,
+                        owner_id=owner_id,
+                        requester_id=requester_id,
+                        source_entity_id=source_eid,
+                        obligation_kind=ob_kind,
+                        state=ob_state,
+                        due_at=due_at,
+                        category="capacity_or_approval_bottleneck",
+                        matched_step=3,
+                        should_intervene=True,
+                        summary=(
+                            f"Owner {owner_id!r} is overloaded "
+                            f"(remaining_load_ratio={rem_ratio:.2f})."
+                        ),
+                        evidence={
+                            "remaining_load_ratio": round(rem_ratio, 3),
+                        },
+                    )
+                )
+                continue
+
+            # --- Step 4: Reasonable Wait (External Reply / In-Flight Long Action / Normal Sleep)
             ext_wait = _has_unanswered_external_wait(
                 owner_id=owner_id,
                 since_time=source_first_avail,
                 as_of=eff_time,
                 grace_hours=th.external_wait_grace_hours,
                 outbound_by_actor=outbound_ext,
-                latest_ext_reply_to_actor=latest_ext_reply,
+                latest_reply_by_pair=latest_ext_reply_by_pair,
             )
             pending_long = [
                 (ek, st)
                 for ek, st in future_comp.get(owner_id, [])
                 if ek in ("meeting_completed", "venue_action_completed")
             ]
-            if ob_state == "waiting" or ext_wait is not None or pending_long:
+            is_overdue = due_at is not None and eff_time > due_at
+            is_off_shift = (
+                owner_clock is not None
+                and not owner_clock.current_working_window(eff_time).is_working_hours
+            )
+            is_occupied = owner_id in occupied_resources
+            normal_pending_approval = (
+                owner_approvals[0] if owner_approvals and not is_overdue else None
+            )
+
+            if (
+                ob_state == "waiting"
+                or ext_wait is not None
+                or pending_long
+                or normal_pending_approval is not None
+                or (not is_overdue and (is_off_shift or is_occupied))
+            ):
                 step_counts[4] += 1
                 w_ev: dict[str, Any] = {"obligation_state": ob_state}
                 if ext_wait is not None:
@@ -507,6 +547,20 @@ def diagnose_company_blockages(
                     w_summary = (
                         f"Waiting on scheduled {pending_long[0][0]} completing at "
                         f"{pending_long[0][1].isoformat()}; DO NOT intervene."
+                    )
+                elif normal_pending_approval is not None:
+                    w_ev["pending_approval_id"] = normal_pending_approval[0]
+                    w_ev["approver_id"] = normal_pending_approval[1]
+                    w_summary = (
+                        f"Waiting on normal single approval {normal_pending_approval[0]!r}; "
+                        "DO NOT intervene."
+                    )
+                elif is_off_shift or is_occupied:
+                    w_ev["outside_working_hours"] = is_off_shift
+                    w_ev["currently_occupied"] = is_occupied
+                    w_summary = (
+                        f"Owner {owner_id!r} is off-shift or in a scheduled booking "
+                        "(not overloaded/overdue); DO NOT intervene."
                     )
                 else:
                     w_summary = (
@@ -530,45 +584,6 @@ def diagnose_company_blockages(
                 )
                 continue
 
-            # --- Step 3 (Capacity Overload / Off-Shift / Occupied Resource) ---
-            rem_effort = remaining_effort_by_owner.get(owner_id, 0.0)
-            rem_ratio = (rem_effort / rem_avail_min) if rem_avail_min > 0.0 else 0.0
-            is_off_shift = (
-                owner_clock is not None
-                and not owner_clock.current_working_window(eff_time).is_working_hours
-            )
-            if (
-                rem_ratio > th.overload_ratio_threshold
-                or owner_id in occupied_resources
-                or is_off_shift
-            ):
-                step_counts[3] += 1
-                diagnoses.append(
-                    ObligationDiagnosis(
-                        obligation_id=ob_id,
-                        owner_id=owner_id,
-                        requester_id=requester_id,
-                        source_entity_id=source_eid,
-                        obligation_kind=ob_kind,
-                        state=ob_state,
-                        due_at=due_at,
-                        category="capacity_or_approval_bottleneck",
-                        matched_step=3,
-                        should_intervene=True,
-                        summary=(
-                            f"Owner {owner_id!r} constrained by capacity/schedule "
-                            f"(load_ratio={rem_ratio:.2f}, off_shift={is_off_shift}, "
-                            f"occupied={owner_id in occupied_resources})."
-                        ),
-                        evidence={
-                            "remaining_load_ratio": round(rem_ratio, 3),
-                            "outside_working_hours": is_off_shift,
-                            "currently_occupied": owner_id in occupied_resources,
-                        },
-                    )
-                )
-                continue
-
             # --- Step 5: Actor Decision Stall / Loop / Model Fault ---
             actor_actions = actions_by_actor.get(owner_id, [])
             missed_cnt = missed_by_actor.get(owner_id, 0)
@@ -582,7 +597,14 @@ def diagnose_company_blockages(
                 and a[3].astimezone(UTC) >= since_start
             ]
             last_commit_at = max((a[3].astimezone(UTC) for a in recent_commits), default=None)
-            ext_reply_at = latest_ext_reply.get(owner_id)
+            replied_ext_times = [
+                rep_t
+                for _mid, sent_at, targets in outbound_ext.get(owner_id, [])
+                for ext_id in targets
+                if (rep_t := latest_ext_reply_by_pair.get((owner_id, ext_id))) is not None
+                and rep_t >= sent_at
+            ]
+            ext_reply_at = max(replied_ext_times, default=None)
             idle_anchor = since_start
             if last_commit_at is not None and last_commit_at > idle_anchor:
                 idle_anchor = last_commit_at

@@ -222,6 +222,7 @@ def commit_command(
                     cur,
                     company_id=command.company_id,
                     observed_seq=command.observed_seq,
+                    commit_seq=commit_seq,
                     at_sim_time=command.occurred_at,
                     write=command.intervention_write,
                 )

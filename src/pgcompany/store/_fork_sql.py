@@ -253,3 +253,31 @@ SELECT %s, ob.obligation_id, ob.owner_id, ob.requester_id, ob.source_entity_id,
        )
    )
 """
+
+COPY_CONTROL_INTERVENTIONS_SQL = """
+INSERT INTO control_interventions (
+    intervention_id, company_id, operator_or_rule, lifecycle_phase,
+    observed_seq, at_sim_time, reason, target_refs,
+    change_json, expected_effect, created_at
+)
+SELECT gen_random_uuid(), %s, ci.operator_or_rule, ci.lifecycle_phase,
+       ci.observed_seq, ci.at_sim_time, ci.reason, ci.target_refs,
+       ci.change_json, ci.expected_effect, ci.created_at
+  FROM control_interventions ci
+ WHERE ci.company_id = %s
+   AND COALESCE(
+       CASE
+           WHEN (ci.change_json ? 'commit_seq')
+            AND (ci.change_json->>'commit_seq') ~ '^[0-9]+$'
+           THEN (ci.change_json->>'commit_seq')::bigint
+       END,
+       (
+           SELECT MAX(ev.commit_seq)
+             FROM events ev
+            WHERE ev.company_id = ci.company_id
+              AND ev.origin_kind = 'control_plane'
+              AND ev.payload_json->>'intervention_id' = ci.intervention_id::text
+       ),
+       ci.observed_seq
+   ) <= %s
+"""

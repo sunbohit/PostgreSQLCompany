@@ -77,12 +77,13 @@ jobs:
               "pgcompany.kernel",
               "pgcompany.domains",
               "pgcompany.retrieval",
+              "pgcompany.simulation",
+              "pgcompany.operations",
           ):
               modules.extend(walk_pkg(top))
 
           modules.extend(
               [
-                  "pgcompany.simulation.observe",
                   "pgcompany.agents.env_session",
                   "pgcompany.evaluation.contract",
                   "pgcompany.evaluation.sql_verifier",

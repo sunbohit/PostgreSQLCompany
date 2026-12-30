@@ -628,3 +628,314 @@ def test_tc18_dual_lens_principal_slice_causal_timeline_and_cas_artifact_preview
                 dconn.cursor() as cur,
             ):
                 cur.execute("DELETE FROM blob_objects WHERE binary_sha256 = %s", (blob_sha,))
+
+
+@pytest.mark.pg_integration
+def test_harden_tc18_deep_nested_group_expected_version_watermark_clamp_and_exact_suffix(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Probes 6, 7, 11, 12 & P2-1c regressions:
+    1. 3-level nested subgroup (g:l1 -> g:l2 -> g:l3) removal & intermediate subgroup detach
+       attributed to group_membership_removed via WITH RECURSIVE;
+    2. expected_version > effective_version accurately returns NOT_FOUND / NOT_YET_COMMITTED /
+       NOT_YET_AVAILABLE (never false VISIBLE);
+    3. entity_acl_shrunk revoked_at_seq points to the FIRST version that dropped ACL (v2), not a
+       later body edit (v3);
+    4. inspect_principal_slice(snapshot_seq=1) clamps bm25_seq/embed_seq <= snapshot_seq;
+    5. inspect_causal_timeline('mtg:q4_review') never matches 'mtg:q4Xreview' via SQL '_'."""
+    reg = build_default_registry()
+    spec = CompanyBootstrapSpec(
+        org_name="Deep Nesting Inspector Corp",
+        domain_pack="knowledge_collab",
+        root_seed="tc18-inspector-hard",
+        start_time=T1000,
+        horizon_end=T1000 + timedelta(days=3),
+        expected_internal_headcount=3,
+        expected_external_count=0,
+        actors=(
+            ActorBootstrapSpec(
+                actor_id="actor:helena",
+                actor_kind="internal",
+                display_name="Helena",
+                role_title="VP",
+                capabilities=("group_admin", "acl_admin"),
+            ),
+            ActorBootstrapSpec(
+                actor_id="actor:daniel",
+                actor_kind="internal",
+                display_name="Daniel",
+                role_title="Lead",
+                reports_to="actor:helena",
+            ),
+            ActorBootstrapSpec(
+                actor_id="actor:maya",
+                actor_kind="internal",
+                display_name="Maya",
+                role_title="Analyst",
+                reports_to="actor:daniel",
+            ),
+        ),
+        groups=(
+            GroupBootstrapSpec(
+                group_id="g:l1",
+                group_kind="team",
+                display_name="Level 1 Team",
+                member_actor_ids=("actor:daniel", "actor:maya"),
+            ),
+            GroupBootstrapSpec(
+                group_id="g:l2",
+                group_kind="team",
+                display_name="Level 2 Dept",
+                member_group_ids=("g:l1",),
+            ),
+            GroupBootstrapSpec(
+                group_id="g:l3",
+                group_kind="space",
+                display_name="Level 3 Vault",
+                member_actor_ids=("actor:helena",),
+                member_group_ids=("g:l2",),
+            ),
+        ),
+        charter=CharterBootstrapSpec(body_text="Deep Nesting Charter."),
+        seed_entities=(
+            SeedEntitySpec(
+                entity_id="doc:l3_vault",
+                entity_type="document",
+                title="Level 3 Vault Doc",
+                body_text="Visible via 3-level nesting.",
+                author_actor_id="actor:helena",
+                visibility="group",
+                shared_with_group_ids=("g:l3",),
+                parent_entity_id="g:l3",
+            ),
+            SeedEntitySpec(
+                entity_id="doc:multi_shrink",
+                entity_type="document",
+                title="Multi Shrink v1",
+                body_text="Open at v1",
+                author_actor_id="actor:helena",
+                visibility="internal",
+            ),
+        ),
+    )
+
+    with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+        bres = bootstrap_company(conn, spec, registry=reg)
+    cid = bres.company_id
+    seq0 = bres.tick0_commit_seq
+
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            seq = seq0
+            # Probe 6a: Remove Daniel from deepest g:l1 (3 hops below g:l3!)
+            r_rm1 = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=cid,
+                    command_id="h:rm_dan_l1",
+                    worker_epoch=1,
+                    actor_id="actor:helena",
+                    observed_seq=seq,
+                    as_of=T1100,
+                    tool_name="manage_group_membership",
+                    arguments={"group_id": "g:l1", "member": "actor:daniel", "action": "remove"},
+                ),
+                registry=reg,
+            )
+            assert r_rm1.status == "committed" and r_rm1.commit_seq is not None
+            seq = r_rm1.commit_seq
+
+            g_dan = explain_visibility_gap(
+                conn,
+                company_id=cid,
+                principal_id="actor:daniel",
+                entity_id="doc:l3_vault",
+                snapshot_seq=seq,
+                as_of=T1100,
+            )
+            assert g_dan.reason == "ACL_DENIED"
+            assert g_dan.revocation_evidence is not None
+            assert g_dan.revocation_evidence.revocation_kind == "group_membership_removed"
+            assert g_dan.revocation_evidence.group_id == "g:l1"
+
+            # Probe 6b: Detach intermediate g:l2 from g:l3 -> Maya (still in g:l1) loses g:l3!
+            r_rm2 = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=cid,
+                    command_id="h:detach_l2_l3",
+                    worker_epoch=1,
+                    actor_id="actor:helena",
+                    observed_seq=seq,
+                    as_of=T1200,
+                    tool_name="manage_group_membership",
+                    arguments={"group_id": "g:l3", "member": "g:l2", "action": "remove"},
+                ),
+                registry=reg,
+            )
+            assert r_rm2.status == "committed" and r_rm2.commit_seq is not None
+            seq = r_rm2.commit_seq
+
+            g_maya = explain_visibility_gap(
+                conn,
+                company_id=cid,
+                principal_id="actor:maya",
+                entity_id="doc:l3_vault",
+                snapshot_seq=seq,
+                as_of=T1200,
+            )
+            assert g_maya.reason == "ACL_DENIED"
+            assert g_maya.revocation_evidence is not None
+            assert g_maya.revocation_evidence.revocation_kind == "group_membership_removed"
+            assert g_maya.revocation_evidence.group_id == "g:l3"
+
+            # P2-1c + Probe 7: Shrink doc:multi_shrink at v2, then edit body at v3 (avail T1500)
+            r_v2 = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=cid,
+                    command_id="h:shrink_v2",
+                    worker_epoch=1,
+                    actor_id="actor:helena",
+                    observed_seq=seq,
+                    as_of=T1200,
+                    tool_name="update_document_acl",
+                    arguments={"entity_id": "doc:multi_shrink", "visibility": "private"},
+                ),
+                registry=reg,
+            )
+            assert r_v2.status == "committed" and r_v2.commit_seq is not None
+            v2_seq = r_v2.commit_seq
+            seq = v2_seq
+
+            r_v3 = commit_command(
+                conn,
+                KernelCommand(
+                    company_id=cid,
+                    command_id="h:edit_v3_embargo",
+                    worker_epoch=1,
+                    actor_id="actor:helena",
+                    actor_kind="internal",
+                    origin_kind="actor",
+                    observed_seq=seq,
+                    occurred_at=T1300,
+                    tool_name="publish_document",
+                    expected_versions={"doc:multi_shrink": 2},
+                    entity_writes=(
+                        EntityWrite(
+                            entity_id="doc:multi_shrink",
+                            entity_type="document",
+                            title="Multi Shrink v3",
+                            body_text="Private v3 body",
+                            acl_tokens=(2,),  # Helena only
+                            available_at=T1500,
+                        ),
+                    ),
+                    events=(EventSpec(event_type="doc_v3", entity_refs=("doc:multi_shrink",)),),
+                ),
+            )
+            assert r_v3.commit_seq is not None
+            v3_seq = r_v3.commit_seq
+            seq = v3_seq
+
+            # Probe 7a: expected_version=99 (nonexistent) -> NOT_FOUND (NEVER VISIBLE!)
+            assert (
+                explain_visibility_gap(
+                    conn,
+                    company_id=cid,
+                    principal_id="actor:helena",
+                    entity_id="doc:multi_shrink",
+                    snapshot_seq=seq,
+                    as_of=T1500,
+                    expected_version=99,
+                ).reason
+                == "NOT_FOUND"
+            )
+            # Probe 7b: expected_version=2 at seq0 (< v2_seq) -> NOT_YET_COMMITTED!
+            g_v2_nyc = explain_visibility_gap(
+                conn,
+                company_id=cid,
+                principal_id="actor:helena",
+                entity_id="doc:multi_shrink",
+                snapshot_seq=seq0,
+                as_of=T1500,
+                expected_version=2,
+            )
+            assert g_v2_nyc.reason == "NOT_YET_COMMITTED"
+            assert g_v2_nyc.earliest_commit_seq == v2_seq
+            # Probe 7c: expected_version=3 at (v3_seq, T1300 < T1500) -> NOT_YET_AVAILABLE!
+            g_v3_nya = explain_visibility_gap(
+                conn,
+                company_id=cid,
+                principal_id="actor:helena",
+                entity_id="doc:multi_shrink",
+                snapshot_seq=v3_seq,
+                as_of=T1300,
+                expected_version=3,
+            )
+            assert g_v3_nya.reason == "NOT_YET_AVAILABLE"
+            assert g_v3_nya.seconds_until_available == pytest.approx(7_200.0)
+
+            # P2-1c: At (v3_seq, T1500), Daniel's entity_acl_shrunk points to v2_seq (NOT v3_seq!)
+            g_dan_shr = explain_visibility_gap(
+                conn,
+                company_id=cid,
+                principal_id="actor:daniel",
+                entity_id="doc:multi_shrink",
+                snapshot_seq=v3_seq,
+                as_of=T1500,
+            )
+            assert g_dan_shr.reason == "ACL_DENIED"
+            assert g_dan_shr.revocation_evidence is not None
+            assert g_dan_shr.revocation_evidence.revocation_kind == "entity_acl_shrunk"
+            assert g_dan_shr.revocation_evidence.revoked_at_seq == v2_seq
+
+            # Probe 11: Historical inspect_principal_slice clamps bm25_seq/embed_seq <= seq0!
+            hist_slice = inspect_principal_slice(
+                conn,
+                company_id=cid,
+                principal_id="actor:helena",
+                snapshot_seq=seq0,
+                as_of=T1000,
+            )
+            assert hist_slice.bm25_seq <= seq0
+            assert hist_slice.embed_seq <= seq0
+
+            # Probe 12: Underscore '_' in entity_id NEVER wildcard-matches 'mtg:q4Xreview'!
+            for cmd_id, mid, s_t, e_t in (
+                ("h:m_under", "mtg:q4_review", T1400, T1400 + timedelta(minutes=30)),
+                ("h:m_x", "mtg:q4Xreview", T1500, T1500 + timedelta(minutes=30)),
+            ):
+                rm = execute_tool(
+                    conn,
+                    ToolCallRequest(
+                        company_id=cid,
+                        command_id=cmd_id,
+                        worker_epoch=1,
+                        actor_id="actor:helena",
+                        observed_seq=seq,
+                        as_of=T1300,
+                        tool_name="schedule_meeting",
+                        arguments={
+                            "meeting_id": mid,
+                            "title": mid,
+                            "attendees": ["actor:helena", "actor:daniel"],
+                            "start_at": s_t.isoformat(),
+                            "end_at": e_t.isoformat(),
+                        },
+                    ),
+                    registry=reg,
+                )
+                assert rm.status == "scheduled" and rm.commit_seq is not None
+                seq = rm.commit_seq
+
+            tl_under = inspect_causal_timeline(conn, company_id=cid, entity_id="mtg:q4_review")
+            res_owners = {
+                str(e.details.get("owner_event_id"))
+                for e in tl_under.entries
+                if e.entry_kind == "resource_reservation"
+            }
+            assert res_owners == {"meeting_complete:mtg:q4_review"}
+    finally:
+        company_purger(cid)

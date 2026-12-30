@@ -255,20 +255,6 @@ class ControlInterventionWrite:
             )
 
 
-_FORBIDDEN_CONTROL_PLANE_ENTITY_TYPES: frozenset[str] = frozenset(
-    {
-        "document",
-        "doc_comment",
-        "approval_request",
-        "meeting",
-        "meeting_minutes",
-        "transcript",
-        "message",
-        "venue_receipt",
-    }
-)
-
-
 @dataclass(frozen=True)
 class KernelCommand:
     """Canonical domain-agnostic command submitted to ``kernel.commit_command``."""
@@ -314,9 +300,10 @@ class KernelCommand:
             if not aid.strip():
                 raise ValueError("KernelCommand.revoked_actor_ids must contain non-empty strings")
 
-        # Defense-in-depth kernel lock for TC-18 control-plane commands:
-        # Director/control_plane can NEVER impersonate employees, close obligations, or forge
-        # actor deliverables even if an upper layer tries to construct a raw KernelCommand!
+        # Domain-agnostic fail-closed kernel lock for TC-18 control-plane commands:
+        # Control plane may ONLY record intervention_write, config_patch, scheduled_events,
+        # outbox_writes, and events — NEVER fabricate any DomainPack entity, edge, obligation,
+        # group membership, reservation, or actor revocation!
         if self.intervention_write is not None and self.origin_kind != "control_plane":
             raise ValueError(
                 "KernelCommand with intervention_write requires origin_kind='control_plane'"
@@ -328,16 +315,22 @@ class KernelCommand:
                 )
             if self.is_measurable_act:
                 raise ValueError("origin_kind='control_plane' must set is_measurable_act=False")
+            if self.entity_writes:
+                raise ValueError(
+                    "origin_kind='control_plane' cannot write business entities for any DomainPack"
+                )
+            if self.edge_writes:
+                raise ValueError("origin_kind='control_plane' cannot mutate entity_edges")
             if self.obligation_writes:
                 raise ValueError(
                     "origin_kind='control_plane' cannot mutate or close employee obligations"
                 )
-            for ew in self.entity_writes:
-                if ew.entity_type in _FORBIDDEN_CONTROL_PLANE_ENTITY_TYPES:
-                    raise ValueError(
-                        "origin_kind='control_plane' cannot fabricate actor entity_type="
-                        f"{ew.entity_type!r}"
-                    )
+            if self.group_membership_writes:
+                raise ValueError("origin_kind='control_plane' cannot mutate group_memberships")
+            if self.reservations or self.cancel_reservation_ids:
+                raise ValueError("origin_kind='control_plane' cannot mutate resource_reservations")
+            if self.revoked_actor_ids:
+                raise ValueError("origin_kind='control_plane' cannot revoke actor ACLs directly")
 
         seen_ids: set[str] = set()
         for ew in self.entity_writes:

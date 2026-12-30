@@ -750,17 +750,7 @@ def _fork_company_once(
                 ),
             )
             cur.execute(
-                """
-                INSERT INTO control_interventions (
-                    intervention_id, company_id, operator_or_rule, lifecycle_phase,
-                    observed_seq, at_sim_time, reason, target_refs,
-                    change_json, expected_effect, created_at
-                )
-                SELECT gen_random_uuid(), %s, operator_or_rule, lifecycle_phase,
-                       observed_seq, at_sim_time, reason, target_refs,
-                       change_json, expected_effect, created_at
-                  FROM control_interventions WHERE company_id = %s AND observed_seq <= %s
-                """,
+                _fork_sql.COPY_CONTROL_INTERVENTIONS_SQL,
                 (new_wid, resolved_parent, resolved_seq),
             )
 

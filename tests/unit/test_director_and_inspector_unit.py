@@ -19,10 +19,13 @@ from pgcompany.contracts.bootstrap import (
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.kernel import (
     ControlInterventionWrite,
+    EdgeWrite,
     EntityWrite,
     EventSpec,
+    GroupMembershipWrite,
     KernelCommand,
     ObligationWrite,
+    ReservationSpec,
     UnsupportedBranchError,
 )
 from pgcompany.contracts.operations import (
@@ -180,9 +183,18 @@ def test_kernel_command_enforces_control_plane_anti_impersonation_and_hash_sensi
             is_measurable_act=False,
         )
 
-    # 5. control_plane attempting to fabricate an approval_request or document -> rejected!
-    for forbidden_type in ("approval_request", "document", "message", "meeting", "transcript"):
-        with pytest.raises(ValueError, match="fabricate actor entity_type"):
+    # 5. P1-1: Domain-agnostic fail-closed lock blocks EVERY DomainPack entity (incl. software_eng
+    #    & future packs) PLUS edge, group, reservation, cancel_reservation, and revocation writes!
+    for forbidden_type in (
+        "approval_request",
+        "document",
+        "message",
+        "pull_request",
+        "issue",
+        "release",
+        "custom_future_pack_order",
+    ):
+        with pytest.raises(ValueError, match="cannot write business entities"):
             KernelCommand(
                 company_id=cid,
                 command_id=f"bad:ent:{forbidden_type}",
@@ -207,6 +219,71 @@ def test_kernel_command_enforces_control_plane_anti_impersonation_and_hash_sensi
                 events=(EventSpec(event_type="e"),),
                 is_measurable_act=False,
             )
+
+    with pytest.raises(ValueError, match="entity_edges"):
+        KernelCommand(
+            company_id=cid,
+            command_id="bad:edge",
+            worker_epoch=1,
+            actor_id="control_plane",
+            actor_kind="system",
+            origin_kind="control_plane",
+            observed_seq=1,
+            occurred_at=T0,
+            tool_name="x",
+            edge_writes=(EdgeWrite("a", "approves", "b", T0),),
+            events=(EventSpec(event_type="e"),),
+            is_measurable_act=False,
+        )
+    with pytest.raises(ValueError, match="group_memberships"):
+        KernelCommand(
+            company_id=cid,
+            command_id="bad:gm",
+            worker_epoch=1,
+            actor_id="control_plane",
+            actor_kind="system",
+            origin_kind="control_plane",
+            observed_seq=1,
+            occurred_at=T0,
+            tool_name="x",
+            group_membership_writes=(GroupMembershipWrite("g:1", "actor:a", "actor", True, T0),),
+            events=(EventSpec(event_type="e"),),
+            is_measurable_act=False,
+        )
+    with pytest.raises(ValueError, match="resource_reservations"):
+        KernelCommand(
+            company_id=cid,
+            command_id="bad:res",
+            worker_epoch=1,
+            actor_id="control_plane",
+            actor_kind="system",
+            origin_kind="control_plane",
+            observed_seq=1,
+            occurred_at=T0,
+            tool_name="x",
+            reservations=(
+                ReservationSpec(
+                    uuid.uuid4(), "actor:a", T0, T0 + timedelta(hours=1), "meeting", "ev:1"
+                ),
+            ),
+            events=(EventSpec(event_type="e"),),
+            is_measurable_act=False,
+        )
+    with pytest.raises(ValueError, match="revoke actor ACLs"):
+        KernelCommand(
+            company_id=cid,
+            command_id="bad:rev",
+            worker_epoch=1,
+            actor_id="control_plane",
+            actor_kind="system",
+            origin_kind="control_plane",
+            observed_seq=1,
+            occurred_at=T0,
+            tool_name="x",
+            revoked_actor_ids=("actor:a",),
+            events=(EventSpec(event_type="e"),),
+            is_measurable_act=False,
+        )
 
     # 6. Valid control_plane command payload_sha256 reflects intervention_write & config_patch
     cmd_a = KernelCommand(
@@ -347,3 +424,26 @@ def test_inspector_branch_and_argument_guards_fail_closed_offline() -> None:
             snapshot_seq=-1,
             as_of=T0,
         )
+
+    # P2-5: Out-of-range / NaN / Inf / bool observed_ratio or target_ratio rejected fail-closed!
+    director = Director(registry=build_default_registry())
+    for bad_obs, bad_tgt in (
+        (-0.1, 0.5),
+        (0.5, 2.5),
+        (float("nan"), 0.5),
+        (0.5, float("inf")),
+        (cast(Any, True), 0.5),
+    ):
+        with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
+            director.adjust_selection_weights(
+                dummy_conn,
+                company_id=cid,
+                worker_epoch=1,
+                control_key="k",
+                tool_name="publish_document",
+                observed_ratio=bad_obs,
+                target_ratio=bad_tgt,
+                operator_or_rule="op",
+                reason="r",
+                expected_effect="e",
+            )

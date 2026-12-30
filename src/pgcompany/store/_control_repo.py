@@ -22,10 +22,13 @@ def insert_control_intervention_row(
     *,
     company_id: UUID,
     observed_seq: int,
+    commit_seq: int,
     at_sim_time: datetime,
     write: ControlInterventionWrite,
 ) -> None:
-    """Append one immutable audit row to ``control_interventions``."""
+    """Append one immutable audit row to ``control_interventions`` with exact ``commit_seq``."""
+    persisted_change = dict(write.change)
+    persisted_change["commit_seq"] = commit_seq
     cur.execute(
         """
         INSERT INTO control_interventions (
@@ -43,7 +46,7 @@ def insert_control_intervention_row(
             at_sim_time,
             write.reason,
             list(write.target_refs),
-            Jsonb(dict(write.change)),
+            Jsonb(persisted_change),
             write.expected_effect,
         ),
     )

@@ -43,6 +43,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "readonly",
         "tool_queries",
         "inspector_queries",
+        "_director_diag_queries",
         "verify_queries",
         "log_segments",
         "_log_object_store",
@@ -392,9 +393,12 @@ def _is_director_or_inspector_module(module_name: str) -> bool:
     if parts[1] == "operations":
         leaf = parts[2]
         return leaf in {"director", "inspector"} or leaf.startswith(
-            ("_director", "_inspector", "director_", "inspector_")
+            ("_director", "_inspector", "_visibility", "director_", "inspector_")
         )
-    return module_name == "pgcompany.store.inspector_queries"
+    return module_name in {
+        "pgcompany.store.inspector_queries",
+        "pgcompany.store._director_diag_queries",
+    }
 
 
 def _resolve_import_module_edge(target: str, known_modules: set[str]) -> str | None:

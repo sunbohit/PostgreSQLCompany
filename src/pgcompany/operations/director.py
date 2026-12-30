@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -40,20 +40,16 @@ from pgcompany.contracts.bootstrap import (
     ContinuationSpec,
 )
 from pgcompany.contracts.kernel import (
-    CommandConflictError,
     ControlInterventionWrite,
     EventSpec,
     KernelCommand,
-    ScheduledEventWrite,
 )
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.contracts.operations import (
     ERR_DIRECTOR_HISTORY_MUTATION,
     ERR_DIRECTOR_IMPERSONATION,
     ERR_DIRECTOR_LAUNCH_GATE_DENIED,
-    ERR_DIRECTOR_PHASE_MISMATCH,
     ERR_DIRECTOR_RULE_RELAXATION,
-    ERR_DIRECTOR_TERMINAL_READONLY,
     CounterfactualABPair,
     DiagnosisThresholds,
     DirectorPermissionError,
@@ -62,11 +58,13 @@ from pgcompany.contracts.operations import (
     LaunchGatePolicy,
     LaunchGateReport,
     SelectionControlPolicy,
-    classify_director_phase,
 )
-from pgcompany.contracts.simulation import PHASE_EXTERNAL
 from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.domain_pack import DomainPackRegistry
+from pgcompany.operations._director_controls import (
+    execute_external_arrival_stimulus,
+    execute_selection_weight_adjustment,
+)
 from pgcompany.operations._director_diagnose import (
     diagnose_company_blockages,
     evaluate_design_launch_gate,
@@ -76,7 +74,6 @@ from pgcompany.simulation.bootstrap import (
     continue_company,
     fork_company,
 )
-from pgcompany.store import inspector_queries
 
 
 class Director:
@@ -216,37 +213,6 @@ class Director:
             thresholds=thresholds or self._diagnosis_thresholds,
         )
 
-    def _require_running_company(
-        self,
-        conn: psycopg.Connection[Any],
-        *,
-        company_id: UUID,
-    ) -> tuple[str, str, int, int, datetime, datetime, dict[str, Any]]:
-        """Read company metadata & strictly enforce running-phase write lock."""
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL TRANSACTION READ ONLY")
-            ov = inspector_queries.fetch_company_overview(cur, company_id=company_id)
-        if ov is None:
-            raise ValueError(f"Company {company_id} does not exist")
-        org_name, domain_pack, state, cur_epoch, cur_seq, sim_clock, horizon_end, cfg = ov
-        phase = classify_director_phase(state)
-        if phase == "terminal":
-            raise DirectorPermissionError(
-                ERR_DIRECTOR_TERMINAL_READONLY,
-                (
-                    f"Company {company_id} is in terminal state {state!r} and is strictly "
-                    "read-only. Use branch_from_terminal_via_fork() or continue_from_terminal()."
-                ),
-                lifecycle_state=state,
-            )
-        if state != "running":
-            raise DirectorPermissionError(
-                ERR_DIRECTOR_PHASE_MISMATCH,
-                f"Running-phase interventions require lifecycle_state='running', got {state!r}.",
-                lifecycle_state=state,
-            )
-        return org_name, domain_pack, cur_epoch, cur_seq, sim_clock, horizon_end, cfg
-
     def inject_external_arrival_stimulus(
         self,
         conn: psycopg.Connection[Any],
@@ -261,170 +227,18 @@ class Director:
         occurrence_index: int = 1,
         command_id: str | None = None,
     ) -> InterventionResult:
-        """Supply-control knob: schedule an approved external stimulus with immutable audit.
-
-        Enforces 'who sends, who writes': schedules a ``phase=2`` ``arrival_trigger`` at
-        ``occurrence_time >= sim_clock`` so the actual external counterparty authors the message
-        (or ``system_notice`` commits on the explicit system channel). NEVER fakes employee work
-        and tags the kernel commit with ``origin_kind='control_plane'`` (hidden from ``observe()``).
-        """
-        if occurrence_time.tzinfo is None:
-            raise ValueError("occurrence_time must be timezone-aware")
-        occ_utc = occurrence_time.astimezone(UTC)
-
-        _org, _pack, _ep, cur_seq, sim_clock, _horizon, _cfg = self._require_running_company(
-            conn, company_id=company_id
-        )
-        if occ_utc < sim_clock.astimezone(UTC):
-            raise DirectorPermissionError(
-                ERR_DIRECTOR_HISTORY_MUTATION,
-                (
-                    f"Cannot inject stimulus at {occ_utc.isoformat()} before current sim_clock "
-                    f"{sim_clock.astimezone(UTC).isoformat()} (historical mutation forbidden)."
-                ),
-                lifecycle_state="running",
-            )
-
-        # Verify sender & recipients exist and strictly prevent impersonating internal employees!
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL TRANSACTION READ ONLY")
-            actors = inspector_queries.fetch_actors_for_diagnosis(cur, company_id=company_id)
-        if flow.channel == "system_notice":
-            if flow.sender_actor_id != "system":
-                raise DirectorPermissionError(
-                    ERR_DIRECTOR_IMPERSONATION,
-                    "system_notice stimulus must use sender_actor_id='system'",
-                    lifecycle_state="running",
-                )
-        else:
-            s_info = actors.get(flow.sender_actor_id)
-            if s_info is None or not s_info[1]:
-                raise ValueError(
-                    f"Stimulus sender {flow.sender_actor_id!r} does not exist or is inactive"
-                )
-            if s_info[0] != "external":
-                raise DirectorPermissionError(
-                    ERR_DIRECTOR_IMPERSONATION,
-                    (
-                        f"External arrival stimulus cannot use internal actor "
-                        f"{flow.sender_actor_id!r} as sender (no employee impersonation)."
-                    ),
-                    lifecycle_state="running",
-                )
-        for rid in flow.recipient_actor_ids:
-            r_info = actors.get(rid)
-            if r_info is None or not r_info[1]:
-                raise ValueError(f"Stimulus recipient {rid!r} does not exist or is inactive")
-
-        eff_cmd_id = command_id or f"director:stimulus:{flow.flow_id}:{occurrence_index:05d}"
-        int_id = uuid.uuid5(company_id, f"intervention:{eff_cmd_id}")
-        dedup_tok = f"director_arrival:{flow.flow_id}:{occurrence_index:05d}"
-        expected_change = {
-            "control_knob": "supply_control",
-            "action": "inject_external_arrival_stimulus",
-            "flow_id": flow.flow_id,
-            "channel": flow.channel,
-            "occurrence_time": occ_utc.isoformat(),
-            "dedup_token": dedup_tok,
-        }
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL TRANSACTION READ ONLY")
-            prior = inspector_queries.fetch_recorded_intervention_and_receipt(
-                cur, company_id=company_id, command_id=eff_cmd_id, intervention_id=int_id
-            )
-        if prior is not None:
-            p_seq, p_op, p_reason, p_eff, p_change = prior
-            if (p_op, p_reason, p_eff, p_change) != (
-                operator_or_rule,
-                reason,
-                expected_effect,
-                expected_change,
-            ):
-                raise CommandConflictError(
-                    f"Command {eff_cmd_id!r} already committed with different stimulus parameters"
-                )
-            return InterventionResult(
-                company_id=company_id,
-                applied=True,
-                intervention_id=int_id,
-                commit_seq=p_seq,
-                command_id=eff_cmd_id,
-                replayed=True,
-                details={"dedup_token": dedup_tok, "occurrence_time": occ_utc.isoformat()},
-            )
-
-        deadline_iso = (
-            (occ_utc + timedelta(minutes=flow.ttl_minutes)).isoformat()
-            if flow.ttl_minutes is not None
-            else None
-        )
-        target_refs = tuple(sorted({flow.sender_actor_id, *flow.recipient_actor_ids, flow.flow_id}))
-
-        cmd = KernelCommand(
+        """Supply-control knob: schedule an approved external stimulus with immutable audit."""
+        return execute_external_arrival_stimulus(
+            conn,
             company_id=company_id,
-            command_id=eff_cmd_id,
             worker_epoch=worker_epoch,
-            actor_id="control_plane",
-            actor_kind="system",
-            origin_kind="control_plane",
-            observed_seq=cur_seq,
-            occurred_at=sim_clock.astimezone(UTC),
-            tool_name="director_inject_stimulus",
-            scheduled_events=(
-                ScheduledEventWrite(
-                    scheduled_time=occ_utc,
-                    phase=PHASE_EXTERNAL,
-                    event_kind="arrival_trigger",
-                    actor_id=flow.sender_actor_id,
-                    dedup_token=dedup_tok,
-                    payload={
-                        "flow_id": flow.flow_id,
-                        "title": flow.title,
-                        "channel": flow.channel,
-                        "sender_actor_id": flow.sender_actor_id,
-                        "recipient_actor_ids": list(flow.recipient_actor_ids),
-                        "occurrence_index": occurrence_index,
-                        "scenario_brief": flow.scenario_brief,
-                        "subject_template": flow.subject_template,
-                        "body_template": flow.body_template,
-                        "deadline_iso": deadline_iso,
-                        "ttl_minutes": flow.ttl_minutes,
-                        "control_intervention_id": str(int_id),
-                    },
-                ),
-            ),
-            intervention_write=ControlInterventionWrite(
-                intervention_id=int_id,
-                operator_or_rule=operator_or_rule,
-                lifecycle_phase="running",
-                reason=reason,
-                target_refs=target_refs,
-                change=expected_change,
-                expected_effect=expected_effect,
-            ),
-            events=(
-                EventSpec(
-                    event_type="director_stimulus_injected",
-                    entity_refs=target_refs,
-                    payload={
-                        "intervention_id": str(int_id),
-                        "flow_id": flow.flow_id,
-                        "dedup_token": dedup_tok,
-                        "occurrence_time": occ_utc.isoformat(),
-                    },
-                ),
-            ),
-            is_measurable_act=False,
-        )
-        rcpt = commit_command(conn, cmd, allowed_lifecycle_states=("running",))
-        return InterventionResult(
-            company_id=company_id,
-            applied=True,
-            intervention_id=int_id,
-            commit_seq=rcpt.commit_seq,
-            command_id=eff_cmd_id,
-            replayed=rcpt.replayed,
-            details={"dedup_token": dedup_tok, "occurrence_time": occ_utc.isoformat()},
+            flow=flow,
+            occurrence_time=occurrence_time,
+            operator_or_rule=operator_or_rule,
+            reason=reason,
+            expected_effect=expected_effect,
+            occurrence_index=occurrence_index,
+            command_id=command_id,
         )
 
     def adjust_selection_weights(
@@ -443,181 +257,26 @@ class Director:
         policy: SelectionControlPolicy | None = None,
         command_id: str | None = None,
     ) -> InterventionResult:
-        """Selection-control knob with measurable-act guard, deadband, and cooldown."""
-        if not control_key.strip() or not tool_name.strip():
-            raise ValueError("control_key and tool_name must be non-empty")
-        pol = policy or self._selection_policy
+        """Selection-control knob with measurable-act guard, deadband, and cooldown.
 
-        _org, domain_pack, _ep, cur_seq, sim_clock, _horizon, cfg = self._require_running_company(
-            conn, company_id=company_id
-        )
-        now_utc = sim_clock.astimezone(UTC)
-
-        # Chapter 11 'preact' lesson: NEVER boost non-measurable read-only prep tools!
-        if self._registry is not None and domain_pack in set(self._registry.list_packs()):
-            pack = self._registry.get(domain_pack)
-            tool_spec = next(
-                (t for t in pack.canonical_tools() if t.canonical_name == tool_name), None
-            )
-            if tool_spec is None:
-                raise ValueError(f"Tool {tool_name!r} is not declared in pack {domain_pack!r}")
-            if tool_spec.kind == "read":
-                raise DirectorPermissionError(
-                    ERR_DIRECTOR_RULE_RELAXATION,
-                    (
-                        f"Tool {tool_name!r} is a non-measurable read/prep tool and cannot be "
-                        "boosted as a selection-control deliverable."
-                    ),
-                    lifecycle_state="running",
-                )
-        elif tool_name == "read_record":
-            raise DirectorPermissionError(
-                ERR_DIRECTOR_RULE_RELAXATION,
-                "Non-measurable read tool 'read_record' cannot be boosted by selection control.",
-                lifecycle_state="running",
-            )
-
-        # Handle idempotent retry of an already-committed command_id BEFORE deadband/cooldown!
-        if command_id is not None:
-            prior_int_id = uuid.uuid5(company_id, f"intervention:{command_id}")
-            with conn.transaction(), conn.cursor() as cur:
-                cur.execute("SET LOCAL TRANSACTION READ ONLY")
-                prior = inspector_queries.fetch_recorded_intervention_and_receipt(
-                    cur, company_id=company_id, command_id=command_id, intervention_id=prior_int_id
-                )
-            if prior is not None:
-                p_seq, p_op, p_reason, p_eff, p_change = prior
-                if (
-                    p_op != operator_or_rule
-                    or p_reason != reason
-                    or p_eff != expected_effect
-                    or p_change.get("control_key") != control_key
-                    or p_change.get("tool_name") != tool_name
-                    or p_change.get("observed_ratio") != observed_ratio
-                    or p_change.get("target_ratio") != target_ratio
-                ):
-                    raise CommandConflictError(
-                        f"Command {command_id!r} already committed with different selection args"
-                    )
-                return InterventionResult(
-                    company_id=company_id,
-                    applied=True,
-                    intervention_id=prior_int_id,
-                    commit_seq=p_seq,
-                    command_id=command_id,
-                    replayed=True,
-                    details={
-                        "previous_weight": p_change.get("previous_weight"),
-                        "new_weight": p_change.get("new_weight"),
-                    },
-                )
-
-        # 1. Deadband check (suppress tiny deviations to prevent control oscillation)
-        gap = target_ratio - observed_ratio
-        if abs(gap) <= pol.deadband:
-            return InterventionResult(
-                company_id=company_id,
-                applied=False,
-                intervention_id=None,
-                commit_seq=None,
-                command_id=None,
-                suppression_reason="within_deadband",
-                details={
-                    "control_key": control_key,
-                    "gap": round(gap, 4),
-                    "deadband": pol.deadband,
-                },
-            )
-
-        # 2. Cooldown check against immutable control_interventions audit table
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL TRANSACTION READ ONLY")
-            last_t = inspector_queries.fetch_last_control_intervention_time(
-                cur, company_id=company_id, control_key=control_key
-            )
-        if last_t is not None:
-            elapsed_min = (now_utc - last_t.astimezone(UTC)).total_seconds() / 60.0
-            if elapsed_min < pol.cooldown_minutes:
-                return InterventionResult(
-                    company_id=company_id,
-                    applied=False,
-                    intervention_id=None,
-                    commit_seq=None,
-                    command_id=None,
-                    suppression_reason="cooldown_active",
-                    details={
-                        "control_key": control_key,
-                        "elapsed_minutes": round(elapsed_min, 2),
-                        "cooldown_minutes": pol.cooldown_minutes,
-                    },
-                )
-
-        # 3. Compute bounded weight update & commit atomically with control_interventions row
-        raw_weights = cfg.get("director_selection_weights")
-        weights: dict[str, float] = (
-            {str(k): float(v) for k, v in raw_weights.items()}
-            if isinstance(raw_weights, dict)
-            else {}
-        )
-        prev_w = weights.get(tool_name, 1.0)
-        clamped_delta = max(-pol.max_weight_delta, min(pol.max_weight_delta, gap))
-        new_w = round(max(pol.min_weight, min(pol.max_weight, prev_w + clamped_delta)), 4)
-        weights[tool_name] = new_w
-
-        eff_cmd_id = command_id or f"director:sel:{control_key}:{cur_seq}"
-        int_id = uuid.uuid5(company_id, f"intervention:{eff_cmd_id}")
-
-        cmd = KernelCommand(
+        Note: In M3, bounded weights are durably persisted to
+        ``companies.config_json["director_selection_weights"]`` alongside an immutable
+        ``control_interventions`` audit row for downstream runtime orchestration and ``TC-30``.
+        """
+        return execute_selection_weight_adjustment(
+            conn,
             company_id=company_id,
-            command_id=eff_cmd_id,
             worker_epoch=worker_epoch,
-            actor_id="control_plane",
-            actor_kind="system",
-            origin_kind="control_plane",
-            observed_seq=cur_seq,
-            occurred_at=now_utc,
-            tool_name="director_adjust_selection_weights",
-            config_patch={"director_selection_weights": weights},
-            intervention_write=ControlInterventionWrite(
-                intervention_id=int_id,
-                operator_or_rule=operator_or_rule,
-                lifecycle_phase="running",
-                reason=reason,
-                target_refs=(tool_name, control_key),
-                change={
-                    "control_knob": "selection_control",
-                    "control_key": control_key,
-                    "tool_name": tool_name,
-                    "previous_weight": prev_w,
-                    "new_weight": new_w,
-                    "observed_ratio": observed_ratio,
-                    "target_ratio": target_ratio,
-                },
-                expected_effect=expected_effect,
-            ),
-            events=(
-                EventSpec(
-                    event_type="director_selection_weight_adjusted",
-                    entity_refs=(tool_name,),
-                    payload={
-                        "intervention_id": str(int_id),
-                        "control_key": control_key,
-                        "tool_name": tool_name,
-                        "new_weight": new_w,
-                    },
-                ),
-            ),
-            is_measurable_act=False,
-        )
-        rcpt = commit_command(conn, cmd, allowed_lifecycle_states=("running",))
-        return InterventionResult(
-            company_id=company_id,
-            applied=True,
-            intervention_id=int_id,
-            commit_seq=rcpt.commit_seq,
-            command_id=eff_cmd_id,
-            replayed=rcpt.replayed,
-            details={"previous_weight": prev_w, "new_weight": new_w},
+            control_key=control_key,
+            tool_name=tool_name,
+            observed_ratio=observed_ratio,
+            target_ratio=target_ratio,
+            operator_or_rule=operator_or_rule,
+            reason=reason,
+            expected_effect=expected_effect,
+            policy=policy or self._selection_policy,
+            registry=self._registry,
+            command_id=command_id,
         )
 
     # ------------------------------------------------------------------
@@ -731,27 +390,36 @@ class Director:
         | None = None,
         control_org_name: str | None = None,
         treatment_org_name: str | None = None,
+        control_company_id: UUID | None = None,
+        treatment_company_id: UUID | None = None,
     ) -> CounterfactualABPair:
-        """Create an unbiased A/B fork pair from the exact same frozen snapshot (0 B CAS copy)."""
-        ctrl = fork_company(
-            conn,
-            parent_company_id=parent_company_id,
-            fork_snapshot_seq=fork_snapshot_seq,
-            org_name=control_org_name,
-            lifecycle_state="running",
-            record_pre_fork_snapshot=False,
-        )
-        treat = fork_company(
-            conn,
-            parent_company_id=parent_company_id,
-            fork_snapshot_seq=fork_snapshot_seq,
-            org_name=treatment_org_name,
-            lifecycle_state="running",
-            record_pre_fork_snapshot=False,
-        )
-        t_res = (
-            treatment_fn(self, conn, treat.child_company_id) if treatment_fn is not None else None
-        )
+        """Create an unbiased A/B fork pair atomically (0 B CAS copy; rolls back on error)."""
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            ctrl = fork_company(
+                conn,
+                parent_company_id=parent_company_id,
+                fork_snapshot_seq=fork_snapshot_seq,
+                child_company_id=control_company_id,
+                org_name=control_org_name,
+                lifecycle_state="running",
+                record_pre_fork_snapshot=False,
+            )
+            treat = fork_company(
+                conn,
+                parent_company_id=parent_company_id,
+                fork_snapshot_seq=fork_snapshot_seq,
+                child_company_id=treatment_company_id,
+                org_name=treatment_org_name,
+                lifecycle_state="running",
+                record_pre_fork_snapshot=False,
+            )
+            t_res = (
+                treatment_fn(self, conn, treat.child_company_id)
+                if treatment_fn is not None
+                else None
+            )
         return CounterfactualABPair(
             parent_company_id=parent_company_id,
             fork_snapshot_seq=fork_snapshot_seq,

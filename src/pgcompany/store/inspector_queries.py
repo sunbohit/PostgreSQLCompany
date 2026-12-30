@@ -181,70 +181,75 @@ def fetch_recent_group_revocation_for_tokens(
     snapshot_seq: int,
     as_of: datetime,
 ) -> tuple[str, int, datetime] | None:
-    """Trace the most recent direct or subgroup removal stripping one of ``target_acl_tokens``."""
+    """Trace most recent removal across arbitrary-depth nested groups via ``WITH RECURSIVE``."""
     tok_list = sorted({int(t) for t in target_acl_tokens})
     if not tok_list:
         return None
     cur.execute(
         """
-        WITH target_containers AS (
+        WITH RECURSIVE target_containers AS (
             SELECT group_id
               FROM org_groups
              WHERE company_id = %s
                AND acl_token_id = ANY(%s::int4[])
                AND group_kind <> 'mail_group'
         ),
-        revoked_direct AS (
+        target_subtree(group_id, path) AS (
+            SELECT tc.group_id, ARRAY[tc.group_id]::text[]
+              FROM target_containers tc
+            UNION ALL
+            SELECT gm.member_id, ts.path || gm.member_id
+              FROM target_subtree ts
+              JOIN group_memberships gm
+                ON gm.company_id = %s
+               AND gm.group_id = ts.group_id
+               AND gm.member_kind = 'group'
+               AND gm.commit_seq <= %s
+             WHERE NOT (gm.member_id = ANY(ts.path))
+        ),
+        actor_ever_groups(group_id, path) AS (
+            SELECT gm.group_id, ARRAY[gm.group_id]::text[]
+              FROM group_memberships gm
+             WHERE gm.company_id = %s
+               AND gm.member_id = %s
+               AND gm.member_kind = 'actor'
+               AND gm.commit_seq <= %s
+            UNION ALL
+            SELECT parent_gm.group_id, aeg.path || parent_gm.group_id
+              FROM actor_ever_groups aeg
+              JOIN group_memberships parent_gm
+                ON parent_gm.company_id = %s
+               AND parent_gm.member_id = aeg.group_id
+               AND parent_gm.member_kind = 'group'
+               AND parent_gm.commit_seq <= %s
+             WHERE NOT (parent_gm.group_id = ANY(aeg.path))
+        ),
+        revoked_actor_exit AS (
             SELECT gm.group_id, gm.commit_seq, gm.available_at
               FROM group_memberships gm
-              JOIN target_containers tc ON tc.group_id = gm.group_id
              WHERE gm.company_id = %s
                AND gm.member_id = %s
                AND gm.member_kind = 'actor'
                AND gm.is_active = FALSE
                AND gm.commit_seq <= %s
                AND gm.available_at <= %s
+               AND gm.group_id IN (SELECT DISTINCT group_id FROM target_subtree)
         ),
-        revoked_parent_subgroup AS (
-            SELECT parent_gm.group_id, parent_gm.commit_seq, parent_gm.available_at
-              FROM group_memberships actor_gm
-              JOIN group_memberships parent_gm
-                ON parent_gm.company_id = actor_gm.company_id
-               AND parent_gm.member_id = actor_gm.group_id
-               AND parent_gm.member_kind = 'group'
-              JOIN target_containers tc ON tc.group_id = parent_gm.group_id
-             WHERE actor_gm.company_id = %s
-               AND actor_gm.member_id = %s
-               AND actor_gm.member_kind = 'actor'
-               AND actor_gm.commit_seq <= %s
-               AND parent_gm.is_active = FALSE
-               AND parent_gm.commit_seq <= %s
-               AND parent_gm.available_at <= %s
-        ),
-        revoked_via_subgroup_exit AS (
-            SELECT actor_gm.group_id, actor_gm.commit_seq, actor_gm.available_at
-              FROM group_memberships actor_gm
-              JOIN group_memberships parent_gm
-                ON parent_gm.company_id = actor_gm.company_id
-               AND parent_gm.member_id = actor_gm.group_id
-               AND parent_gm.member_kind = 'group'
-               AND parent_gm.is_active = TRUE
-               AND parent_gm.commit_seq <= %s
-               AND parent_gm.available_at <= %s
-              JOIN target_containers tc ON tc.group_id = parent_gm.group_id
-             WHERE actor_gm.company_id = %s
-               AND actor_gm.member_id = %s
-               AND actor_gm.member_kind = 'actor'
-               AND actor_gm.is_active = FALSE
-               AND actor_gm.commit_seq <= %s
-               AND actor_gm.available_at <= %s
+        revoked_subgroup_detach AS (
+            SELECT gm.group_id, gm.commit_seq, gm.available_at
+              FROM group_memberships gm
+             WHERE gm.company_id = %s
+               AND gm.member_kind = 'group'
+               AND gm.is_active = FALSE
+               AND gm.commit_seq <= %s
+               AND gm.available_at <= %s
+               AND gm.group_id IN (SELECT DISTINCT group_id FROM target_subtree)
+               AND gm.member_id IN (SELECT DISTINCT group_id FROM actor_ever_groups)
         ),
         combined AS (
-            SELECT group_id, commit_seq, available_at FROM revoked_direct
+            SELECT group_id, commit_seq, available_at FROM revoked_actor_exit
             UNION ALL
-            SELECT group_id, commit_seq, available_at FROM revoked_parent_subgroup
-            UNION ALL
-            SELECT group_id, commit_seq, available_at FROM revoked_via_subgroup_exit
+            SELECT group_id, commit_seq, available_at FROM revoked_subgroup_detach
         )
         SELECT group_id, commit_seq, available_at
           FROM combined
@@ -255,18 +260,17 @@ def fetch_recent_group_revocation_for_tokens(
             company_id,
             tok_list,
             company_id,
+            snapshot_seq,
+            company_id,
+            principal_id,
+            snapshot_seq,
+            company_id,
+            snapshot_seq,
+            company_id,
             principal_id,
             snapshot_seq,
             as_of,
             company_id,
-            principal_id,
-            snapshot_seq,
-            snapshot_seq,
-            as_of,
-            snapshot_seq,
-            as_of,
-            company_id,
-            principal_id,
             snapshot_seq,
             as_of,
         ),
@@ -365,16 +369,21 @@ def fetch_causal_timeline_entity_rows(
     )
     obligations = list(cur.fetchall())
 
+    suffix = f":{entity_id}"
     cur.execute(
         """
         SELECT reservation_id, resource_id, occupied_range, activity_kind,
                owner_event_id, is_active, created_commit_seq, cancelled_commit_seq
           FROM resource_reservations
          WHERE company_id = %s
-           AND (owner_event_id LIKE %s OR resource_id = %s)
+           AND (
+               resource_id = %s
+               OR owner_event_id = %s
+               OR right(owner_event_id, length(%s)) = %s
+           )
          ORDER BY created_commit_seq ASC, reservation_id ASC
         """,
-        (company_id, f"%:{entity_id}", entity_id),
+        (company_id, entity_id, entity_id, suffix, suffix),
     )
     reservations = list(cur.fetchall())
 
@@ -514,269 +523,3 @@ def fetch_last_control_intervention_time(
     if r is None or r[0] is None:
         return None
     return cast(datetime, r[0])
-
-
-# ---------------------------------------------------------------------------
-# Read-Only Diagnosis Queries for Director 5-Step Blockage Diagnostics
-# ---------------------------------------------------------------------------
-
-
-def fetch_actors_for_diagnosis(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-) -> dict[str, tuple[str, bool, str, dict[str, Any], dict[str, Any]]]:
-    """Return ``actor_id -> (kind, is_active, tz, work_schedule_json, profile_json)``."""
-    cur.execute(
-        """
-        SELECT actor_id, actor_kind, is_active, timezone, work_schedule_json, profile_json
-          FROM actors
-         WHERE company_id = %s
-        """,
-        (company_id,),
-    )
-    out: dict[str, tuple[str, bool, str, dict[str, Any], dict[str, Any]]] = {}
-    for r in cur.fetchall():
-        out[str(r[0])] = (
-            str(r[1]),
-            bool(r[2]),
-            str(r[3]),
-            dict(r[4]) if isinstance(r[4], dict) else {},
-            dict(r[5]) if isinstance(r[5], dict) else {},
-        )
-    return out
-
-
-def fetch_active_obligations_for_diagnosis(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    snapshot_seq: int,
-    as_of: datetime,
-) -> list[tuple[str, str, str, str, str, str, datetime | None, dict[str, Any], datetime | None]]:
-    """Fetch obligations open/waiting at ``(snapshot_seq, as_of)`` with bitemporal rollback."""
-    cur.execute(
-        """
-        SELECT ob.obligation_id, ob.owner_id, ob.requester_id, ob.source_entity_id,
-               ob.obligation_kind, ob.state, ob.due_at, ob.witness_commit_seq,
-               ob.cadence_json, w_ev.occurred_at,
-               (
-                   SELECT MIN(ev.available_at)
-                     FROM entity_versions ev
-                    WHERE ev.company_id = ob.company_id
-                      AND ev.entity_id = ob.source_entity_id
-                      AND ev.commit_seq <= %s
-               ) AS source_first_avail
-          FROM obligations ob
-          LEFT JOIN events w_ev
-            ON w_ev.company_id = ob.company_id
-           AND w_ev.commit_seq = ob.witness_commit_seq
-           AND w_ev.event_ordinal = 0
-         WHERE ob.company_id = %s
-           AND ob.obligation_kind <> 'routine'
-         ORDER BY ob.due_at ASC NULLS LAST, ob.obligation_id ASC
-        """,
-        (snapshot_seq, company_id),
-    )
-    results: list[
-        tuple[str, str, str, str, str, str, datetime | None, dict[str, Any], datetime | None]
-    ] = []
-    for r in cur.fetchall():
-        raw_state = str(r[5])
-        raw_witness = int(r[7]) if r[7] is not None else None
-        witness_time = r[9]
-        if raw_witness is not None and (
-            raw_witness > snapshot_seq or (witness_time is not None and witness_time > as_of)
-        ):
-            eff_state = "open" if raw_state in ("done", "cancelled", "missed") else raw_state
-        else:
-            eff_state = raw_state
-        if eff_state not in ("open", "waiting"):
-            continue
-        results.append(
-            (
-                str(r[0]),
-                str(r[1]),
-                str(r[2]),
-                str(r[3]),
-                str(r[4]),
-                eff_state,
-                r[6],
-                dict(r[8]) if isinstance(r[8], dict) else {},
-                r[10],
-            )
-        )
-    return results
-
-
-def fetch_pending_approvals_at_slice(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    snapshot_seq: int,
-    as_of: datetime,
-) -> list[tuple[str, str, str | None, dict[str, Any]]]:
-    """Return pending ``approval_request`` tuples ``(entity_id, requester, approver, meta)``."""
-    cur.execute(
-        """
-        SELECT entity_id, actor_id, metadata_json
-          FROM entity_versions
-         WHERE company_id = %s
-           AND entity_type = 'approval_request'
-           AND commit_seq <= %s
-           AND available_at <= %s
-           AND (
-               superseded_seq IS NULL
-               OR superseded_seq > %s
-               OR superseded_available_at > %s
-           )
-           AND is_deleted = FALSE
-           AND metadata_json->>'status' = 'pending'
-         ORDER BY entity_id ASC
-        """,
-        (company_id, snapshot_seq, as_of, snapshot_seq, as_of),
-    )
-    out: list[tuple[str, str, str | None, dict[str, Any]]] = []
-    for r in cur.fetchall():
-        meta = dict(r[2]) if isinstance(r[2], dict) else {}
-        req_id = str(meta.get("requester_id") or r[1])
-        raw_app = meta.get("required_approver_id")
-        app_id = str(raw_app) if isinstance(raw_app, str) and raw_app.strip() else None
-        out.append((str(r[0]), req_id, app_id, meta))
-    return out
-
-
-def fetch_occupied_resources_at_time(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    snapshot_seq: int,
-    at_time: datetime,
-) -> set[str]:
-    """Return resource/actor IDs actively occupied at ``at_time`` in slice ``snapshot_seq``."""
-    cur.execute(
-        """
-        SELECT DISTINCT resource_id
-          FROM resource_reservations
-         WHERE company_id = %s
-           AND created_commit_seq <= %s
-           AND (
-               (cancelled_commit_seq IS NULL AND is_active = TRUE)
-               OR (cancelled_commit_seq IS NOT NULL AND cancelled_commit_seq > %s)
-           )
-           AND occupied_range @> %s::timestamptz
-        """,
-        (company_id, snapshot_seq, snapshot_seq, at_time),
-    )
-    return {str(r[0]) for r in cur.fetchall()}
-
-
-def fetch_external_wait_signals(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    snapshot_seq: int,
-    as_of: datetime,
-) -> tuple[dict[str, list[tuple[str, datetime, tuple[str, ...]]]], dict[str, datetime]]:
-    """Detect unanswered outbound messages to external actors & latest inbound external replies."""
-    cur.execute(
-        "SELECT actor_id FROM actors WHERE company_id = %s AND actor_kind = 'external'",
-        (company_id,),
-    )
-    ext_ids = {str(r[0]) for r in cur.fetchall()}
-    if not ext_ids:
-        return {}, {}
-
-    cur.execute(
-        """
-        SELECT entity_id, actor_id, actor_kind, occurred_at, metadata_json
-          FROM entity_versions
-         WHERE company_id = %s
-           AND entity_type = 'message'
-           AND commit_seq <= %s
-           AND available_at <= %s
-           AND is_deleted = FALSE
-         ORDER BY occurred_at ASC, commit_seq ASC
-        """,
-        (company_id, snapshot_seq, as_of),
-    )
-    outbound_by_actor: dict[str, list[tuple[str, datetime, tuple[str, ...]]]] = {}
-    latest_ext_reply_to_actor: dict[str, datetime] = {}
-
-    for eid, actor_id, actor_kind, occ_at, raw_meta in cur.fetchall():
-        meta = raw_meta if isinstance(raw_meta, dict) else {}
-        rcpts = (
-            [str(x) for x in meta.get("recipients", ())]
-            if isinstance(meta.get("recipients"), list)
-            else []
-        )
-        if str(actor_kind) == "external":
-            for r_id in rcpts:
-                prev = latest_ext_reply_to_actor.get(r_id)
-                if prev is None or occ_at > prev:
-                    latest_ext_reply_to_actor[r_id] = occ_at
-        else:
-            ext_targets = tuple(sorted(r for r in rcpts if r in ext_ids))
-            if ext_targets:
-                outbound_by_actor.setdefault(str(actor_id), []).append(
-                    (str(eid), occ_at, ext_targets)
-                )
-    return outbound_by_actor, latest_ext_reply_to_actor
-
-
-def fetch_queue_and_action_signals(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    as_of: datetime,
-) -> tuple[
-    dict[str, int],
-    dict[str, list[tuple[str, datetime]]],
-    dict[str, list[tuple[str, str, bool, datetime]]],
-]:
-    """Return ``(missed_by_actor, future_completions_by_actor, recent_actions_by_actor)``."""
-    cur.execute(
-        """
-        SELECT actor_id, count(*)
-          FROM sim_event_queue
-         WHERE company_id = %s
-           AND status = 'missed'
-           AND actor_id IS NOT NULL
-         GROUP BY actor_id
-        """,
-        (company_id,),
-    )
-    missed_by_actor = {str(r[0]): int(r[1]) for r in cur.fetchall()}
-
-    cur.execute(
-        """
-        SELECT actor_id, event_kind, scheduled_time
-          FROM sim_event_queue
-         WHERE company_id = %s
-           AND status = 'pending'
-           AND scheduled_time > %s
-           AND event_kind IN ('meeting_completed', 'venue_action_completed', 'arrival_trigger')
-         ORDER BY scheduled_time ASC
-        """,
-        (company_id, as_of),
-    )
-    future_comp: dict[str, list[tuple[str, datetime]]] = {}
-    for aid, ekind, stime in cur.fetchall():
-        key = str(aid) if aid is not None else "*"
-        future_comp.setdefault(key, []).append((str(ekind), stime))
-
-    cur.execute(
-        """
-        SELECT actor_id, tool_name, action_status, is_measurable_act, at_sim_time
-          FROM action_ledger
-         WHERE company_id = %s
-           AND at_sim_time <= %s
-         ORDER BY at_sim_time ASC, action_id ASC
-        """,
-        (company_id, as_of),
-    )
-    actions_by_actor: dict[str, list[tuple[str, str, bool, datetime]]] = {}
-    for aid, tool, st, is_meas, at_t in cur.fetchall():
-        actions_by_actor.setdefault(str(aid), []).append((str(tool), str(st), bool(is_meas), at_t))
-
-    return missed_by_actor, future_comp, actions_by_actor
