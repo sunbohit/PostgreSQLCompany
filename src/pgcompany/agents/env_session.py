@@ -63,15 +63,12 @@ from pgcompany.evaluation.contract import DefaultSessionVerifier, SessionVerifie
 from pgcompany.kernel.acl import record_shown_visibility_receipt
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
+from pgcompany.prompts import load_prompt_template
 from pgcompany.simulation.observe import observe
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
 
-_DEFAULT_SYSTEM_INSTRUCTIONS = (
-    "You are acting inside a simulated organization. Rely strictly on authorized records "
-    "and tool receipts returned by the environment; never fabricate unavailable information "
-    "or modify records outside your task scope."
-)
+_DEFAULT_SYSTEM_INSTRUCTIONS: str = load_prompt_template("agents/actor_org_rules").raw_markdown
 
 _INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (
     psycopg.Error,

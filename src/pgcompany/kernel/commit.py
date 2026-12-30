@@ -123,8 +123,9 @@ def commit_command(
                         commit_seq=commit_seq,
                         effective_at=ew.available_at,
                     )
+        cancelled_reservation_count = 0
         if command.cancel_reservation_ids:
-            cancel_reservations(
+            cancelled_reservation_count = cancel_reservations(
                 cur,
                 company_id=command.company_id,
                 reservation_ids=command.cancel_reservation_ids,
@@ -148,6 +149,11 @@ def commit_command(
             "written_versions": written_versions,
             "written_obligation_ids": written_obligation_ids,
             "outbox_count": len(all_outbox),
+            **(
+                {"cancelled_reservation_count": cancelled_reservation_count}
+                if command.cancel_reservation_ids
+                else {}
+            ),
             **(extra_result or {}),
         }
         receipt = CommandReceipt(

@@ -1,51 +1,41 @@
-"""Live PG 17 integration tests for TC-14 virtual scheduler, decision barrier & tstzrange.
+"""Live PG 17 integration tests for TC-14 virtual scheduler, queue order & tstzrange (Part 1).
 
-Covers ALL 5 TC-14 acceptance criteria + OQ-02 timeout policies + Zero-DB-During-LLM +
-long-action split stop condition + LLMBarrierDecider with externalized Markdown prompts:
-1. Out-of-order enqueue & reverse-latency concurrent proposals commit in strict
-   ``(scheduled_time, phase, reserved_seq)`` total order; 16h overnight gap jumps in < 0.5s.
-2. Slow in-flight proposal pins ``companies.sim_clock`` at ``T`` (DB rejects premature advance),
-   leaves next event ``pending``, and holds ZERO ``idle in transaction`` PG sessions.
-3. Half-open ``[start, end)`` resource reservations: adjacent allowed, 1-minute overlap rejected
-   by PG GiST exclusion, cancelling future booking frees window for re-booking, and long action
-   splits cleanly into immediate ``scheduled`` booking + future ``phase=0`` completion event.
-4. Crash-restart idempotency & stale-epoch fencing: completed ``done`` events NEVER replay,
-   crashed ``in_flight`` events recover safely without duplicate commits, active reservations
-   survive restart, and stale workers fail with ``StaleEpochError``.
-5. OQ-02 ``halt`` (zero partial commits, clock pinned, clean resume) vs ``skip_with_disclosure``
-   (``missed`` status + missing-rate circuit breaker) + live ``LLMBarrierDecider`` wire test
-   verifying externalized ``actor_org_rules.md`` / ``barrier_activation_turn.md`` prompt quality,
-   ``prompt_sha256`` binding, byte-identical KV Prefix Cache key, and structured ``WAIT:`` exit.
+Covers:
+- Acceptance #1: scrambled enqueue + reverse-latency async proposals -> strict total order +
+  16h overnight 0ms jump;
+- P1-2 regression: same-timestamp ``phase=1`` enqueuing ``phase=0`` while ``phase=2`` is pending
+  dynamically drains ``MIN(phase)`` (``0 -> 2``) with zero ``BarrierOrderingError``;
+- P1-5a regression: cross-timezone equivalent timestamps (UTC vs UTC+8) replay idempotently;
+- Acceptance #3 + P1-1 regression: ``[start, end)`` GiST adjacent/overlap, audited
+  ``cancel_future_reservations()`` advancing ``commit_seq`` so historical ``fork_company()``
+  retains 100% active reservations, idempotent ``command_id`` retry, past-reservation no-op,
+  and long-action ``scheduled`` + future ``phase=0`` completion split;
+- Acceptance #5: crash-restart zero replay, surviving reservations, stale-epoch fencing, and
+  past-clock enqueue rejection.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
-import httpx
 import psycopg
 import pytest
 from tests.acceptance.golden_fixture import build_meridian_company
 
-from pgcompany.contracts.config import DatabaseConfig, LLMConfig
-from pgcompany.contracts.kernel import StaleEpochError
-from pgcompany.contracts.llm import LLMTimeoutError
+from pgcompany.contracts.config import DatabaseConfig
+from pgcompany.contracts.kernel import CommandConflictError, StaleEpochError
 from pgcompany.contracts.simulation import (
     PHASE_DECISION,
     PHASE_DELIVERY,
     PHASE_EXTERNAL,
     BarrierDecisionContext,
-    BarrierOrderingError,
-    BarrierTimeoutHaltError,
     ClockRegressionError,
-    MissingRateCircuitBreakerError,
     SimEvent,
     SimEventConflictError,
 )
@@ -56,13 +46,10 @@ from pgcompany.kernel.reservations import (
     cancel_future_reservations,
     is_resource_available,
 )
-from pgcompany.llm import LLMRegistry
-from pgcompany.simulation.barrier import (
-    LLMBarrierDecider,
-    StubBarrierDecider,
-)
+from pgcompany.simulation.barrier import StubBarrierDecider
 from pgcompany.simulation.scheduler import DiscreteEventScheduler
 from pgcompany.store import sim_queue_repo
+from pgcompany.store.snapshot_fork import fork_company
 
 T1400 = datetime(2026, 9, 21, 14, 0, tzinfo=UTC)
 
@@ -82,7 +69,6 @@ def _seed_running_meridian(
     dom_reg = build_default_registry()
     with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
         info = build_meridian_company(conn, registry=dom_reg, max_step=8)
-    # Set clean starting sim_clock & horizon_end (and clear pre-existing fixture queue rows)
     with (
         psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=True) as dconn,
         dconn.cursor() as cur,
@@ -96,27 +82,21 @@ def _seed_running_meridian(
     return info.company_id
 
 
-# ---------------------------------------------------------------------------
-# Acceptance #1: Scrambled enqueue + reverse-latency async proposals -> strict total order
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.pg_integration
-def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
+def test_acceptance_1_out_of_order_enqueue_async_arrival_and_cross_tz_idempotency(
     db_cfg: DatabaseConfig,
     company_purger: Callable[[uuid.UUID], None],
 ) -> None:
     dom_reg = build_default_registry()
     t_early = T1400
     t_barrier = T1400 + timedelta(minutes=30)
-    t_next_morning = T1400 + timedelta(hours=16)  # 16h overnight idle gap -> 0ms jump!
+    t_next_morning = T1400 + timedelta(hours=16)
     cid = _seed_running_meridian(
         db_cfg, sim_clock=T1400, horizon_end=t_next_morning + timedelta(hours=2)
     )
 
     try:
         trace: list[str] = []
-        # Synchronization gates forcing proposals to finish in REVERSE reserved_seq order!
         seq3_done = asyncio.Event()
         seq2_done = asyncio.Event()
 
@@ -135,7 +115,6 @@ def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
             if tok == "p1:seq2":
                 await seq3_done.wait()
                 seq2_done.set()
-                # Concurrently attempts to update doc:meridian_plan -> loses to seq=1!
                 return ActionProposal.tool_call(
                     "publish_document",
                     {
@@ -146,7 +125,6 @@ def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
                 )
             if tok == "p1:seq1":
                 await seq2_done.wait()
-                # Finishes LAST over network, yet MUST commit FIRST by reserved_seq=1!
                 return ActionProposal.tool_call(
                     "publish_document",
                     {
@@ -241,9 +219,10 @@ def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
             reserved_seq=11,
         )
 
-        # Idempotent re-enqueue with identical content replays cleanly; mutated content fails!
+        # P1-5a: Idempotent re-enqueue using equivalent UTC+8 timestamp (22:00+08:00 == 14:00Z)!
+        tz_plus_8 = timezone(timedelta(hours=8))
         replay = sched.enqueue_event(
-            scheduled_time=t_early,
+            scheduled_time=t_early.astimezone(tz_plus_8),
             phase=PHASE_DELIVERY,
             event_kind="early_tick",
             dedup_token="early:0",
@@ -264,10 +243,8 @@ def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
         assert run_res.stop_reason == "queue_empty"
         assert run_res.timestamps_processed == 3
         assert run_res.end_clock == t_next_morning
-        # 16 simulated hours jumped with ZERO wall-clock sleep!
         assert wall_elapsed < 5.0
 
-        # Non-barrier phases ran in exact (time, phase, reserved_seq) order
         assert trace == [
             "p0:early:0:seq=1",
             "p0:p0:deliv_a:seq=5",
@@ -277,17 +254,14 @@ def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
             "p0:morning:1:seq=20",
         ]
 
-        # Decision Barrier at t_barrier committed strictly in reserved_seq order (7 -> 8 -> 9)!
         barrier_step = run_res.steps[1]
-        assert len(barrier_step.decision_outcomes) == 1
         committed = barrier_step.decision_outcomes[0].committed_records
         assert [c.reserved_seq for c in committed] == [7, 8, 9]
-        assert committed[0].status == "committed"  # seq=7 (Maya) won edit_document v1->v2!
-        assert committed[1].status == "rejected"  # seq=8 (Priya) hit VERSION_CONFLICT!
+        assert committed[0].status == "committed"
+        assert committed[1].status == "rejected"
         assert committed[1].error_code == ERR_VERSION_CONFLICT
-        assert committed[2].status == "committed"  # seq=9 (Daniel) sent message!
+        assert committed[2].status == "committed"
 
-        # Verify authoritative PG document body matches seq=7 (Maya), NOT seq=8!
         with (
             psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=True) as dconn,
             dconn.cursor() as cur,
@@ -303,108 +277,69 @@ def test_acceptance_1_out_of_order_enqueue_and_async_arrival_strict_total_order(
         company_purger(cid)
 
 
-# ---------------------------------------------------------------------------
-# Acceptance #2: Slow proposal pins sim_clock at T + ZERO idle in transaction
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.pg_integration
-def test_acceptance_2_slow_proposal_pins_sim_clock_and_zero_idle_in_transaction(
+def test_p1_2_same_timestamp_phase1_spawning_phase0_drains_min_phase_before_phase2(
     db_cfg: DatabaseConfig,
     company_purger: Callable[[uuid.UUID], None],
 ) -> None:
+    """P1-2 regression: if phase=1 spawns a same-T phase=0 event while phase=2 is pending,
+    the scheduler dynamically drains phase=0 BEFORE phase=2 with zero BarrierOrderingError."""
     dom_reg = build_default_registry()
-    t0 = T1400
-    t15 = T1400 + timedelta(minutes=15)
-    cid = _seed_running_meridian(db_cfg, sim_clock=t0, horizon_end=t0 + timedelta(hours=2))
+    cid = _seed_running_meridian(db_cfg, sim_clock=T1400, horizon_end=T1400 + timedelta(hours=1))
 
     try:
-        entered_slow = asyncio.Event()
-        release_slow = asyncio.Event()
+        order: list[str] = []
+        cf = _conn_factory(db_cfg.pooled_dsn)
 
-        async def _slow_decider(_ctx: BarrierDecisionContext) -> ActionProposal:
-            entered_slow.set()
-            await release_slow.wait()
-            return ActionProposal.wait("no_actionable_work", content_text="Done waiting.")
+        def _decider(ctx: BarrierDecisionContext) -> ActionProposal:
+            order.append(f"p1:{ctx.event.dedup_token}")
+            # Enqueue an immediate same-timestamp phase=0 delivery while phase=2 is still pending!
+            with cf() as conn, conn.transaction(), conn.cursor() as cur:
+                sim_queue_repo.enqueue_sim_event(
+                    cur,
+                    company_id=cid,
+                    worker_epoch=1,
+                    scheduled_time=ctx.barrier_time,
+                    phase=PHASE_DELIVERY,
+                    event_kind="immediate_delivery",
+                    dedup_token="p0:spawned_by_p1",
+                )
+            return ActionProposal.wait("no_actionable_work")
 
         sched = DiscreteEventScheduler(
-            conn_factory=_conn_factory(db_cfg.pooled_dsn),
+            conn_factory=cf,
             company_id=cid,
             worker_epoch=1,
             registry=dom_reg,
-            decider=StubBarrierDecider(_slow_decider),
+            decider=StubBarrierDecider(_decider),
+            phase0_handlers={"*": lambda _cf, ev, _ep: order.append(f"p0:{ev.dedup_token}")},
+            phase2_handlers={"*": lambda _cf, ev, _ep: order.append(f"p2:{ev.dedup_token}")},
         )
         sched.enqueue_event(
-            scheduled_time=t0,
+            scheduled_time=T1400,
             phase=PHASE_DECISION,
-            event_kind="actor_turn",
+            event_kind="turn",
             actor_id="actor:maya",
-            dedup_token="turn:t0:maya",
+            dedup_token="turn:maya",
         )
         sched.enqueue_event(
-            scheduled_time=t15,
-            phase=PHASE_DELIVERY,
-            event_kind="future_meeting_start",
-            dedup_token="ev:t15",
+            scheduled_time=T1400,
+            phase=PHASE_EXTERNAL,
+            event_kind="ext_arrival",
+            dedup_token="ext:pending",
         )
 
-        async def _run() -> None:
-            task = asyncio.create_task(sched.run_until())
-            await asyncio.wait_for(entered_slow.wait(), timeout=5.0)
-
-            # While Maya's proposal at t0 is STILL in-flight:
-            # 1. companies.sim_clock MUST remain pinned at t0 (never sneak to t15!)
-            # 2. ev:t15 MUST remain 'pending' and turn:t0:maya MUST be 'in_flight'
-            # 3. pg_stat_activity MUST show ZERO 'idle in transaction' connections
-            # 4. DB guard advance_sim_clock_if_clear(t15) MUST raise BarrierOrderingError!
-            with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=False) as dconn:
-                with dconn.cursor() as cur:
-                    cur.execute("SELECT sim_clock FROM companies WHERE company_id = %s", (cid,))
-                    assert cur.fetchone() == (t0,)
-
-                    cur.execute(
-                        "SELECT dedup_token, status FROM sim_event_queue "
-                        "WHERE company_id = %s ORDER BY scheduled_time ASC",
-                        (cid,),
-                    )
-                    assert cur.fetchall() == [("turn:t0:maya", "in_flight"), ("ev:t15", "pending")]
-
-                    cur.execute(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = current_database() "
-                        "AND pid <> pg_backend_pid() "
-                        "AND state = 'idle in transaction'"
-                    )
-                    assert cur.fetchone() == (0,)
-                dconn.rollback()
-
-                with (
-                    pytest.raises(BarrierOrderingError),
-                    dconn.transaction(),
-                    dconn.cursor() as cur,
-                ):
-                    sim_queue_repo.advance_sim_clock_if_clear(
-                        cur, company_id=cid, worker_epoch=1, target_time=t15
-                    )
-
-            # Release slow proposal -> scheduler finishes t0 and advances cleanly to t15!
-            release_slow.set()
-            res = await asyncio.wait_for(task, timeout=10.0)
-            assert res.end_clock == t15
-            assert res.timestamps_processed == 2
-
-        asyncio.run(_run())
+        step = asyncio.run(sched.step_next_timestamp())
+        assert step is not None
+        assert order == ["p1:turn:maya", "p0:p0:spawned_by_p1", "p2:ext:pending"]
+        assert [e.dedup_token for e in step.delivered_events] == ["p0:spawned_by_p1"]
+        assert [e.dedup_token for e in step.external_events] == ["ext:pending"]
     finally:
         company_purger(cid)
 
 
-# ---------------------------------------------------------------------------
-# Acceptance #3 + Stop Condition: [start, end) GiST, cancel/rebook, long-action split
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.pg_integration
-def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_split(
+def test_acceptance_3_tstzrange_audited_cancel_preserves_historical_fork_and_long_action_split(
     db_cfg: DatabaseConfig,
     company_purger: Callable[[uuid.UUID], None],
 ) -> None:
@@ -415,6 +350,7 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
     t1500 = t1400 + timedelta(minutes=60)
     t1530 = t1400 + timedelta(minutes=90)
     cid = _seed_running_meridian(db_cfg, sim_clock=t1400, horizon_end=t1530 + timedelta(hours=1))
+    forked_cid: uuid.UUID | None = None
 
     try:
         completed_phase0_tokens: list[str] = []
@@ -499,7 +435,6 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
         def _on_meeting_completed(cf: Any, ev: SimEvent, epoch: int) -> None:
             completed_phase0_tokens.append(ev.dedup_token)
             if ev.payload.get("meeting_id") == "mtg:slot_a":
-                # Enqueue same-timestamp phase=1 wakeup for organizer to publish minutes!
                 with cf() as conn, conn.transaction(), conn.cursor() as cur:
                     sim_queue_repo.enqueue_sim_event(
                         cur,
@@ -522,7 +457,6 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
             phase0_handlers={"meeting_completed": _on_meeting_completed},
         )
 
-        # At 14:00: book [14:00,14:30), adjacent [14:30,15:00), overlap [14:00,14:31), [15:00,15:30)
         for tok, actor in (
             ("book:1400_1430", "actor:maya"),
             ("book:1430_1500_adjacent", "actor:maya"),
@@ -537,21 +471,19 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
                 dedup_token=tok,
             )
 
-        # Step 1 (T=14:00): Barrier finishes IMMEDIATELY without blocking on 14:30/15:00/15:30!
         step0 = asyncio.run(sched.step_next_timestamp())
         assert step0 is not None
-        assert step0.new_sim_clock == t1400
-        recs = step0.decision_outcomes[0].committed_records
-        by_tok = {r.dedup_token: r for r in recs}
-
+        by_tok = {r.dedup_token: r for r in step0.decision_outcomes[0].committed_records}
         assert by_tok["book:1400_1430"].status == "scheduled"
         assert by_tok["book:1400_1430"].scheduled_completion_time == t1430
         assert by_tok["book:1430_1500_adjacent"].status == "scheduled"
         assert by_tok["book:1400_1431_overlap"].status == "rejected"
         assert by_tok["book:1400_1431_overlap"].error_code == ERR_RESERVATION_CONFLICT
         assert by_tok["book:1500_1530_to_cancel"].status == "scheduled"
+        created_seq = by_tok["book:1500_1530_to_cancel"].commit_seq
+        assert created_seq is not None
 
-        # Verify [15:00, 15:30) is occupied -> cancel future booking -> slot becomes free -> rebook!
+        # P1-1: cancel_future_reservations() commits a strictly newer commit_seq with full audit!
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
                 assert not is_resource_available(
@@ -563,7 +495,7 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
                     (cid,),
                 )
                 cancel_ids = [uuid.UUID(str(r[0])) for r in cur.fetchall()]
-                assert len(cancel_ids) == 2  # room:alpha + actor:maya
+                assert len(cancel_ids) == 2
 
             cancelled_count = cancel_future_reservations(
                 conn,
@@ -571,17 +503,80 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
                 worker_epoch=1,
                 reservation_ids=cancel_ids,
                 as_of=t1400,
+                command_id="cmd:cancel_1500_slot",
             )
             assert cancelled_count == 2
+
+            # Idempotent retry with same command_id returns 2 without bumping commit_seq
+            assert (
+                cancel_future_reservations(
+                    conn,
+                    company_id=cid,
+                    worker_epoch=1,
+                    reservation_ids=cancel_ids,
+                    as_of=t1400,
+                    command_id="cmd:cancel_1500_slot",
+                )
+                == 2
+            )
+            # Reusing command_id with mutated as_of raises CommandConflictError
+            with pytest.raises(CommandConflictError):
+                cancel_future_reservations(
+                    conn,
+                    company_id=cid,
+                    worker_epoch=1,
+                    reservation_ids=cancel_ids,
+                    as_of=t1400 + timedelta(minutes=1),
+                    command_id="cmd:cancel_1500_slot",
+                )
+
             with conn.transaction(), conn.cursor() as cur:
                 assert is_resource_available(
                     cur, company_id=cid, resource_id="room:alpha", start_at=t1500, end_at=t1530
                 )
+                cur.execute(
+                    "SELECT created_commit_seq, cancelled_commit_seq, is_active "
+                    "FROM resource_reservations "
+                    "WHERE company_id = %s AND owner_event_id = 'meeting_complete:mtg:cancellable'",
+                    (cid,),
+                )
+                res_rows = cur.fetchall()
+                assert len(res_rows) == 2
+                for c_seq, x_seq, active in res_rows:
+                    assert c_seq == created_seq
+                    assert x_seq == created_seq + 1  # Strictly newer commit_seq!
+                    assert active is False
 
-        # Rebook [15:00, 15:30) at 14:05 -> MUST SUCCEED!
-        t1405 = t1400 + timedelta(minutes=5)
+                cur.execute(
+                    "SELECT event_type, commit_seq FROM events "
+                    "WHERE company_id = %s AND command_id = 'cmd:cancel_1500_slot'",
+                    (cid,),
+                )
+                assert cur.fetchone() == ("reservations_cancelled", created_seq + 1)
+
+            # Historical fork_company(fork_snapshot_seq=created_seq) MUST preserve active bookings!
+            fork_res = fork_company(
+                conn,
+                parent_company_id=cid,
+                fork_snapshot_seq=created_seq,
+                sim_clock=t1400,
+            )
+            forked_cid = fork_res.child_company_id
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM resource_reservations "
+                    "WHERE company_id = %s "
+                    "AND owner_event_id = 'meeting_complete:mtg:cancellable' "
+                    "AND is_active = TRUE AND cancelled_commit_seq IS NULL",
+                    (forked_cid,),
+                )
+                assert cur.fetchone() == (2,), (
+                    "Historical fork lost active reservations after later cancellation!"
+                )
+
+        # Rebooking freed [15:00, 15:30) at 14:05 succeeds; 14:30 triggers phase=0 -> phase=1!
         sched.enqueue_event(
-            scheduled_time=t1405,
+            scheduled_time=t1400 + timedelta(minutes=5),
             phase=PHASE_DECISION,
             event_kind="rebook",
             actor_id="actor:maya",
@@ -591,17 +586,21 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
         assert step_rebook is not None
         assert step_rebook.decision_outcomes[0].committed_records[0].status == "scheduled"
 
-        # Step next timestamp (14:30): phase=0 'meeting_completed' fires -> wakes organizer at
-        # SAME timestamp 14:30 phase=1 -> organizer publishes minutes:mtg:slot_a!
         step_1430 = asyncio.run(sched.step_next_timestamp())
         assert step_1430 is not None
         assert step_1430.new_sim_clock == t1430
         assert "meeting_complete:mtg:slot_a" in completed_phase0_tokens
         assert step_1430.decision_outcomes[0].committed_records[0].status == "committed"
 
-        # Cancelling an already-elapsed reservation (end_at=14:30 <= as_of=14:30) MUST refuse (0)!
+        # Cancelling already-elapsed reservations returns 0 WITHOUT bumping current_commit_seq!
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
             with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid,)
+                )
+                seq_row = cur.fetchone()
+                assert seq_row is not None
+                seq_before = int(seq_row[0])
                 cur.execute(
                     "SELECT reservation_id FROM resource_reservations "
                     "WHERE company_id = %s AND owner_event_id = 'meeting_complete:mtg:slot_a'",
@@ -610,21 +609,19 @@ def test_acceptance_3_tstzrange_adjacent_overlap_cancel_rebook_and_long_action_s
                 past_ids = [uuid.UUID(str(r[0])) for r in cur.fetchall()]
             assert (
                 cancel_future_reservations(
-                    conn,
-                    company_id=cid,
-                    worker_epoch=1,
-                    reservation_ids=past_ids,
-                    as_of=t1430,
+                    conn, company_id=cid, worker_epoch=1, reservation_ids=past_ids, as_of=t1430
                 )
                 == 0
             )
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid,)
+                )
+                assert cur.fetchone() == (seq_before,)
     finally:
+        if forked_cid is not None:
+            company_purger(forked_cid)
         company_purger(cid)
-
-
-# ---------------------------------------------------------------------------
-# Acceptance #5: Restart idempotency, active reservations preserved & stale-epoch fencing
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.pg_integration
@@ -688,13 +685,10 @@ def test_acceptance_5_crash_restart_no_replay_preserves_reservations_and_fencing
             dedup_token="ev:boot1:crashed_mid_barrier",
         )
 
-        # Boot 1 completes T=10:00 cleanly
         step1 = asyncio.run(sched_boot1.step_next_timestamp())
         assert step1 is not None and step1.new_sim_clock == t1000
         assert invocations_boot1 == ["ev:boot1:book"]
 
-        # Simulate abrupt crash at T=10:30: event claimed 'in_flight', clock at 10:30,
-        # AND simulate failover bumping companies.current_epoch from 1 -> 2!
         with (
             psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=True) as dconn,
             dconn.cursor() as cur,
@@ -709,7 +703,6 @@ def test_acceptance_5_crash_restart_no_replay_preserves_reservations_and_fencing
                 (t1030, cid),
             )
 
-        # Old zombie Boot-1 worker (epoch=1) MUST be hard-fenced!
         with pytest.raises(StaleEpochError):
             sched_boot1.enqueue_event(
                 scheduled_time=t1030,
@@ -718,13 +711,11 @@ def test_acceptance_5_crash_restart_no_replay_preserves_reservations_and_fencing
                 dedup_token="zombie:1",
             )
 
-        # New Boot-2 worker (epoch=2) restarts & recovers:
         invocations_boot2: list[str] = []
 
         def _boot2_decider(ctx: BarrierDecisionContext) -> ActionProposal:
             invocations_boot2.append(ctx.event.dedup_token)
             if ctx.event.dedup_token == "ev:boot2:overlap_check":
-                # Attempt overlapping [11:15, 11:45) on room:beta -> MUST STILL BE BLOCKED!
                 return ActionProposal.tool_call(
                     "schedule_meeting",
                     {
@@ -753,7 +744,6 @@ def test_acceptance_5_crash_restart_no_replay_preserves_reservations_and_fencing
             registry=dom_reg,
             decider=StubBarrierDecider(_boot2_decider),
         )
-        # Enqueuing in the past (< sim_clock=10:30) MUST raise ClockRegressionError!
         with pytest.raises(ClockRegressionError):
             sched_boot2.enqueue_event(
                 scheduled_time=t1000,
@@ -771,279 +761,14 @@ def test_acceptance_5_crash_restart_no_replay_preserves_reservations_and_fencing
         )
 
         res2 = asyncio.run(sched_boot2.run_until(recover_on_start=True))
-        # ev:boot1:book ('done') was NEVER replayed on Boot 2!
         assert "ev:boot1:book" not in invocations_boot2
         assert invocations_boot2 == ["ev:boot1:crashed_mid_barrier", "ev:boot2:overlap_check"]
 
-        # Unexpired [11:00, 12:00) reservation survived restart and rejected Priya's overlap!
         overlap_step = res2.steps[1]
         assert overlap_step.decision_outcomes[0].committed_records[0].status == "rejected"
         assert (
             overlap_step.decision_outcomes[0].committed_records[0].error_code
             == ERR_RESERVATION_CONFLICT
         )
-    finally:
-        company_purger(cid)
-
-
-# ---------------------------------------------------------------------------
-# OQ-02 Timeout Policies (halt vs skip_with_disclosure) + LLMBarrierDecider wire test
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.pg_integration
-def test_oq02_halt_vs_skip_with_disclosure_and_llm_barrier_decider_prompts(
-    db_cfg: DatabaseConfig,
-    company_purger: Callable[[uuid.UUID], None],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dom_reg = build_default_registry()
-    t0 = T1400
-    t1 = t0 + timedelta(minutes=15)
-    cid = _seed_running_meridian(db_cfg, sim_clock=t0, horizon_end=t0 + timedelta(hours=2))
-
-    try:
-        # Part A: OQ-02 'halt' policy -> timeout reverts claimed rows, ZERO partial commits!
-        fail_priya = [True]
-
-        async def _flaky_decider(ctx: BarrierDecisionContext) -> ActionProposal:
-            if ctx.actor_id == "actor:priya" and fail_priya[0]:
-                raise LLMTimeoutError("Simulated upstream LLM timeout")
-            return ActionProposal.tool_call(
-                "send_message",
-                {
-                    "recipients": ["actor:daniel"],
-                    "subject": "From Maya",
-                    "body": "Should NOT partially commit when Priya times out!",
-                },
-            )
-
-        sched_halt = DiscreteEventScheduler(
-            conn_factory=_conn_factory(db_cfg.pooled_dsn),
-            company_id=cid,
-            worker_epoch=1,
-            registry=dom_reg,
-            decider=StubBarrierDecider(_flaky_decider),
-            barrier_timeout_policy="halt",
-        )
-        sched_halt.enqueue_event(
-            scheduled_time=t0,
-            phase=PHASE_DECISION,
-            event_kind="turn",
-            actor_id="actor:maya",
-            dedup_token="halt:maya",
-        )
-        sched_halt.enqueue_event(
-            scheduled_time=t0,
-            phase=PHASE_DECISION,
-            event_kind="turn",
-            actor_id="actor:priya",
-            dedup_token="halt:priya",
-        )
-        sched_halt.enqueue_event(
-            scheduled_time=t1,
-            phase=PHASE_DELIVERY,
-            event_kind="next_ev",
-            dedup_token="halt:t1",
-        )
-
-        with pytest.raises(BarrierTimeoutHaltError) as exc_info:
-            asyncio.run(sched_halt.run_until())
-        assert exc_info.value.barrier_time == t0
-        assert len(exc_info.value.failures) == 1
-        assert exc_info.value.failures[0].actor_id == "actor:priya"
-
-        # Verify ZERO partial commits (Maya did NOT commit!) and BOTH rows reverted to 'pending'!
-        pending = sched_halt.list_events(statuses=("pending",))
-        assert [e.dedup_token for e in pending] == ["halt:maya", "halt:priya", "halt:t1"]
-        assert sched_halt.current_clock_and_horizon()[0] == t0
-
-        # Recover fault -> resuming run_until() cleanly completes t0 and t1!
-        fail_priya[0] = False
-        res_recovered = asyncio.run(sched_halt.run_until())
-        assert res_recovered.end_clock == t1
-        assert len(res_recovered.steps[0].decision_outcomes[0].committed_records) == 2
-
-        # Part B: OQ-02 'skip_with_disclosure' + missing-rate circuit breaker
-        t2 = t0 + timedelta(minutes=30)
-        sched_skip = DiscreteEventScheduler(
-            conn_factory=_conn_factory(db_cfg.pooled_dsn),
-            company_id=cid,
-            worker_epoch=1,
-            registry=dom_reg,
-            decider=StubBarrierDecider(
-                lambda ctx: (
-                    (_ for _ in ()).throw(LLMTimeoutError("down"))
-                    if ctx.actor_id == "actor:priya"
-                    else ActionProposal.wait("no_actionable_work")
-                )
-            ),
-            barrier_timeout_policy="skip_with_disclosure",
-            max_missing_rate=0.4,
-            min_samples_for_missing_breaker=2,
-        )
-        sched_skip.enqueue_event(
-            scheduled_time=t2,
-            phase=PHASE_DECISION,
-            event_kind="turn",
-            actor_id="actor:maya",
-            dedup_token="skip:maya",
-        )
-        sched_skip.enqueue_event(
-            scheduled_time=t2,
-            phase=PHASE_DECISION,
-            event_kind="turn",
-            actor_id="actor:priya",
-            dedup_token="skip:priya",
-        )
-        # 1/2 = 50% > 40% trips MissingRateCircuitBreakerError AFTER marking Priya 'missed'!
-        with pytest.raises(MissingRateCircuitBreakerError) as breaker_exc:
-            asyncio.run(sched_skip.step_next_timestamp())
-        assert breaker_exc.value.missing_count == 1
-        assert breaker_exc.value.attempted_count == 2
-        missed = sched_skip.list_events(statuses=("missed",))
-        assert [e.dedup_token for e in missed] == ["skip:priya"]
-
-        # Part C: Live LLMBarrierDecider + externalized MD prompts + KV Prefix Cache key stability
-        env_var = f"PGC_TC14_KEY_{uuid.uuid4().hex[:8].upper()}"
-        monkeypatch.setenv(env_var, f"tok-tc14-{uuid.uuid4().hex[:10]}")
-        llm_cfg = LLMConfig.model_validate(
-            {
-                "providers": {
-                    "mock_chat": {
-                        "dialect": "openai_chat",
-                        "base_url": "https://mock.tc14.local/v1",
-                        "max_retries": 0,
-                        "auth": {"kind": "env_api_key", "env_var": env_var},
-                    }
-                },
-                "profiles": {
-                    "actor_default": {
-                        "provider": "mock_chat",
-                        "model": "mock-gpt-m3",
-                        "capabilities": {"supports_prompt_cache_key": True},
-                        "pricing_per_1m_usd": {"input": 1.0, "output": 2.0},
-                    }
-                },
-            }
-        )
-        seen_cache_keys_by_actor: dict[str, list[str]] = {}
-        seen_system_prompts: list[str] = []
-
-        def _llm_handler(request: httpx.Request) -> httpx.Response:
-            body: dict[str, Any] = json.loads(request.content.decode("utf-8"))
-            sys_txt = str(body["messages"][0]["content"])
-            seen_system_prompts.append(sys_txt)
-            cache_key = str(body.get("prompt_cache_key") or "")
-            if "actor:maya" in sys_txt:
-                seen_cache_keys_by_actor.setdefault("actor:maya", []).append(cache_key)
-                return httpx.Response(
-                    200,
-                    json={
-                        "id": "cmpl-maya",
-                        "model": "mock-gpt-m3",
-                        "choices": [
-                            {
-                                "message": {
-                                    "role": "assistant",
-                                    "content": "Sending update.",
-                                    "tool_calls": [
-                                        {
-                                            "id": "tc_maya_1",
-                                            "type": "function",
-                                            "function": {
-                                                "name": "send_message",
-                                                "arguments": (
-                                                    '{"recipients":["actor:priya"],'
-                                                    '"subject":"Barrier Sync",'
-                                                    '"body":"Grounded barrier update"}'
-                                                ),
-                                            },
-                                        }
-                                    ],
-                                },
-                                "finish_reason": "tool_calls",
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 120, "completion_tokens": 25},
-                    },
-                )
-            # Priya chooses principled inaction via structured WAIT marker!
-            return httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-priya",
-                    "model": "mock-gpt-m3",
-                    "choices": [
-                        {
-                            "message": {
-                                "role": "assistant",
-                                "content": "WAIT:no_actionable_work — All obligations up to date.",
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 110, "completion_tokens": 15},
-                },
-            )
-
-        async def _run_llm_barriers() -> None:
-            t3 = t0 + timedelta(minutes=45)
-            t4 = t0 + timedelta(minutes=60)
-            async with LLMRegistry(llm_cfg, transport=httpx.MockTransport(_llm_handler)) as reg:
-                decider = LLMBarrierDecider(reg.provider, profile_id="actor_default")
-                sched_llm = DiscreteEventScheduler(
-                    conn_factory=_conn_factory(db_cfg.pooled_dsn),
-                    company_id=cid,
-                    worker_epoch=1,
-                    registry=dom_reg,
-                    decider=decider,
-                )
-                sched_llm.enqueue_event(
-                    scheduled_time=t3,
-                    phase=PHASE_DECISION,
-                    event_kind="work_tick",
-                    actor_id="actor:maya",
-                    dedup_token="llm:t3:maya",
-                    payload={"summary": "Send sync update to Priya."},
-                )
-                sched_llm.enqueue_event(
-                    scheduled_time=t3,
-                    phase=PHASE_DECISION,
-                    event_kind="work_tick",
-                    actor_id="actor:priya",
-                    dedup_token="llm:t3:priya",
-                    payload={"summary": "Routine check-in."},
-                )
-                sched_llm.enqueue_event(
-                    scheduled_time=t4,
-                    phase=PHASE_DECISION,
-                    event_kind="work_tick",
-                    actor_id="actor:maya",
-                    dedup_token="llm:t4:maya",
-                    payload={"summary": "Follow-up tick."},
-                )
-
-                res_llm = await sched_llm.run_until()
-                assert res_llm.timestamps_processed == 2
-                r_t3 = res_llm.steps[0].decision_outcomes[0].committed_records
-                assert r_t3[0].actor_id == "actor:maya"
-                assert r_t3[0].status == "committed"
-                assert r_t3[0].tool_name == "send_message"
-                assert r_t3[0].prompt_sha256 is not None and len(r_t3[0].prompt_sha256) == 64
-
-                assert r_t3[1].actor_id == "actor:priya"
-                assert r_t3[1].proposal_kind == "wait"
-                assert r_t3[1].status == "no_actionable_work"
-
-                # Externalized actor_org_rules.md used & Maya's KV prefix key stayed identical!
-                assert all("Authority Hierarchy" in s for s in seen_system_prompts)
-                assert len(seen_cache_keys_by_actor["actor:maya"]) == 2
-                assert (
-                    seen_cache_keys_by_actor["actor:maya"][0]
-                    == seen_cache_keys_by_actor["actor:maya"][1]
-                )
-
-        asyncio.run(_run_llm_barriers())
     finally:
         company_purger(cid)

@@ -24,13 +24,16 @@ from uuid import UUID
 
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.contracts.simulation import (
+    PHASE_DECISION,
     PHASE_DELIVERY,
     PHASE_EXTERNAL,
+    BarrierOrderingError,
     BarrierOutcome,
     BarrierTimeoutPolicy,
     SchedulerRunResult,
     SchedulerStopReason,
     SimEvent,
+    SimEventStatus,
     SimulationSchedulerError,
     StepTimestampResult,
 )
@@ -118,7 +121,6 @@ class DiscreteEventScheduler:
         payload: Mapping[str, Any] | None = None,
         actor_id: str | None = None,
         reserved_seq: int | None = None,
-        allow_past_clock: bool = False,
     ) -> SimEvent:
         """Persistently enqueue one event into ``sim_event_queue`` (idempotent on dedup_token)."""
         with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
@@ -133,7 +135,6 @@ class DiscreteEventScheduler:
                 payload=payload,
                 actor_id=actor_id,
                 reserved_seq=reserved_seq,
-                allow_past_clock=allow_past_clock,
                 allowed_states=self._allowed_states,
             )
 
@@ -162,13 +163,15 @@ class DiscreteEventScheduler:
                 cur, company_id=self._company_id, up_to=up_to
             )
 
-    def list_events(self, *, statuses: Sequence[str] | None = None) -> tuple[SimEvent, ...]:
+    def list_events(
+        self, *, statuses: Sequence[SimEventStatus] | None = None
+    ) -> tuple[SimEvent, ...]:
         with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute("SET LOCAL TRANSACTION READ ONLY")
             return sim_queue_repo.list_sim_events(
                 cur,
                 company_id=self._company_id,
-                statuses=statuses,  # type: ignore[arg-type]
+                statuses=statuses,
             )
 
     async def _run_non_barrier_phase(
@@ -234,33 +237,45 @@ class DiscreteEventScheduler:
         decisions_all: list[BarrierOutcome] = []
         external_all: list[SimEvent] = []
 
-        # Drain phases 0 -> 1 -> 2 at next_time; loop if a phase enqueues same-timestamp follow-up
+        # Dynamically drain the earliest unresolved MIN(phase) at next_time so a phase=1
+        # action enqueuing a same-timestamp phase=0 delivery always drains phase=0 BEFORE phase=2.
         for _pass in range(_MAX_SAME_TIMESTAMP_PASSES):
-            p0 = await self._run_non_barrier_phase(
-                scheduled_time=next_time,
-                phase=PHASE_DELIVERY,
-                handlers=self._phase0_handlers,
-            )
-            delivered_all.extend(p0)
-
-            p1 = await self._barrier.execute_at(next_time)
-            if p1 is not None:
-                decisions_all.append(p1)
-
-            p2 = await self._run_non_barrier_phase(
-                scheduled_time=next_time,
-                phase=PHASE_EXTERNAL,
-                handlers=self._phase2_handlers,
-            )
-            external_all.extend(p2)
-
             with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
-                still_open = sim_queue_repo.count_unresolved_at_timestamp(
+                earliest = sim_queue_repo.peek_earliest_unresolved_phase_at(
                     cur, company_id=self._company_id, scheduled_time=next_time
                 )
-            if still_open == 0:
+            if earliest is None:
                 break
+
+            earliest_phase, earliest_status, earliest_seq = earliest
+            if earliest_status == "in_flight":
+                raise BarrierOrderingError(
+                    f"Unrecovered 'in_flight' event exists at ({next_time.isoformat()}, "
+                    f"phase={earliest_phase}, seq={earliest_seq}); call recover_in_flight() "
+                    "before stepping"
+                )
+
+            if earliest_phase == PHASE_DELIVERY:
+                p0 = await self._run_non_barrier_phase(
+                    scheduled_time=next_time,
+                    phase=PHASE_DELIVERY,
+                    handlers=self._phase0_handlers,
+                )
+                delivered_all.extend(p0)
+            elif earliest_phase == PHASE_DECISION:
+                p1 = await self._barrier.execute_at(next_time)
+                if p1 is not None:
+                    decisions_all.append(p1)
+            elif earliest_phase == PHASE_EXTERNAL:
+                p2 = await self._run_non_barrier_phase(
+                    scheduled_time=next_time,
+                    phase=PHASE_EXTERNAL,
+                    handlers=self._phase2_handlers,
+                )
+                external_all.extend(p2)
+            else:  # pragma: no cover - guarded by VALID_PHASES
+                raise SimulationSchedulerError(f"Unsupported phase={earliest_phase!r}")
         else:
             raise SimulationSchedulerError(
                 f"Exceeded {_MAX_SAME_TIMESTAMP_PASSES} passes at {next_time.isoformat()} "

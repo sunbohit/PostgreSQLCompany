@@ -6,13 +6,14 @@ Strictly obeys ``R1-CONTRACTS-PURE`` (zero DB, zero HTTP, zero internal imports 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
 from pgcompany.contracts.observation import ObservationEnvelope, ObservedObligation
-from pgcompany.contracts.tools import ActorIdentity, ToolShellSpec
+from pgcompany.contracts.tools import ActorIdentity, ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import ActionProposal
 
 PHASE_TABLE_VERSION: str = "v1"
@@ -172,6 +173,8 @@ class BarrierDecisionContext:
     prompt_sha256: str
     actor: ActorIdentity | None = None
     visible_tools: tuple[ToolShellSpec, ...] = ()
+    read_only_tool_names: frozenset[str] = frozenset()
+    read_tool_runner: Callable[[str, dict[str, Any]], ToolExecutionReceipt] | None = None
 
 
 @dataclass(frozen=True)

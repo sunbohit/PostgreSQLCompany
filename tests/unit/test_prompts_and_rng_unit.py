@@ -333,8 +333,8 @@ def test_sim_event_total_order_half_open_intervals_and_no_sleep_ast_guard() -> N
     with pytest.raises(ValueError):
         intervals_overlap(T0, T0, T0, T0 + timedelta(minutes=10))
 
-    # AST redline: simulation/{scheduler,barrier,rng}.py MUST NOT call sleep() or global random!
-    for fname in ("scheduler.py", "barrier.py", "rng.py"):
+    # AST redline: simulation/{scheduler,barrier,_barrier_deciders,rng}.py MUST NOT call sleep()!
+    for fname in ("scheduler.py", "barrier.py", "_barrier_deciders.py", "rng.py"):
         fpath = REPO_ROOT / "src" / "pgcompany" / "simulation" / fname
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
         for node in ast.walk(tree):

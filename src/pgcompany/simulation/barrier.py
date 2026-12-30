@@ -27,27 +27,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
-import re
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 from uuid import UUID
 
 import psycopg
 
-from pgcompany.agents.compaction import LLMBackedCompactor
-from pgcompany.agents.context_builder import HierarchicalContextBuilder
-from pgcompany.contracts.hashing import canonical_sha256
-from pgcompany.contracts.llm import (
-    LLMError,
-    LLMMessage,
-    LLMProvider,
-    LLMRequest,
-    ReasoningEffort,
-)
+from pgcompany.contracts.llm import LLMError
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.contracts.simulation import (
     PHASE_DECISION,
@@ -59,309 +49,24 @@ from pgcompany.contracts.simulation import (
     BarrierTimeoutHaltError,
     BarrierTimeoutPolicy,
     MissingRateCircuitBreakerError,
-    ReservationRecord,
     SimEvent,
 )
-from pgcompany.contracts.tools import ToolCallRequest, ToolShellProfile
-from pgcompany.contracts.trajectory import ActionProposal, WaitReason
+from pgcompany.contracts.tools import ToolCallRequest, ToolExecutionReceipt, ToolShellProfile
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.kernel.reservations import list_active_reservations
 from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
-from pgcompany.prompts import render_prompt
+from pgcompany.simulation._barrier_deciders import (
+    BarrierDecider,
+    LLMBarrierDecider,
+    StubBarrierDecider,
+    format_reservation_guidance,
+    parse_structured_wait_marker,
+    render_barrier_activation_prompt,
+)
 from pgcompany.simulation.observe import observe, observe_actor_obligations
 from pgcompany.store import sim_queue_repo
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
-
-_WAIT_MARKER_RE = re.compile(
-    r"^\s*WAIT:(waiting_dependency|need_clarification|no_actionable_work)\b",
-    flags=re.IGNORECASE,
-)
-
-_WAIT_OPTIONS_BULLETS = (
-    "- `WAIT:waiting_dependency — <reason>` (blocked on an external or colleague deliverable)\n"
-    "     - `WAIT:need_clarification — <reason>` (missing required decision input)\n"
-    "     - `WAIT:no_actionable_work — <reason>` (no open work requires action now)"
-)
-
-
-class BarrierDecider(Protocol):
-    """Pluggable actor proposal generator invoked in Phase 2 (zero DB connections open)."""
-
-    async def propose(self, ctx: BarrierDecisionContext) -> BarrierProposal: ...
-
-
-def format_reservation_guidance(
-    reservations: Sequence[ReservationRecord],
-    *,
-    barrier_time: datetime,
-) -> str:
-    """Format active ``[start, end)`` reservations into concise decision-prompt guidance."""
-    if not reservations:
-        return (
-            "You currently have no active overlapping `[start, end)` bookings in the next 24h. "
-            "Remember that bookings use half-open intervals `[start, end)`: adjacent slots "
-            "(e.g. `[14:00, 14:30)` followed by `[14:30, 15:00)`) are valid, while any overlap "
-            "will be rejected."
-        )
-    windows = ", ".join(
-        f"{r.activity_kind}[{r.start_at.isoformat()}, {r.end_at.isoformat()})"
-        for r in reservations[:6]
-    )
-    suffix = f" (+{len(reservations) - 6} more)" if len(reservations) > 6 else ""
-    return (
-        f"Your active half-open `[start, end)` reservations near {barrier_time.isoformat()}: "
-        f"{windows}{suffix}. Schedule any new long action in a non-overlapping free window "
-        "(adjacent boundaries are permitted)."
-    )
-
-
-def render_barrier_activation_prompt(
-    event: SimEvent,
-    *,
-    reservations: Sequence[ReservationRecord],
-    override_dir: str | Path | None = None,
-) -> tuple[str, str]:
-    """Render externalized ``agents/barrier_activation_turn.md`` and return ``(text, sha256)``."""
-    trigger_summary = str(event.payload.get("summary") or "").strip()
-    if not trigger_summary:
-        if event.payload:
-            trigger_summary = json.dumps(event.payload, ensure_ascii=False, sort_keys=True)
-        else:
-            trigger_summary = f"Scheduled activation ({event.event_kind})."
-    rendered = render_prompt(
-        "agents/barrier_activation_turn",
-        {
-            "sim_time_iso": event.scheduled_time.isoformat(),
-            "activation_reason": event.event_kind,
-            "trigger_summary": trigger_summary,
-            "reservation_guidance": format_reservation_guidance(
-                reservations, barrier_time=event.scheduled_time
-            ),
-            "wait_options": _WAIT_OPTIONS_BULLETS,
-        },
-        override_dir=override_dir,
-    )
-    return rendered.text, rendered.prompt_sha256
-
-
-def parse_structured_wait_marker(text: str) -> WaitReason | None:
-    """Detect principled structured ``WAIT:<reason>`` inaction markers in model output."""
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        m = _WAIT_MARKER_RE.match(stripped)
-        if m is not None:
-            raw = m.group(1).lower()
-            if raw == "waiting_dependency":
-                return "waiting_dependency"
-            if raw == "need_clarification":
-                return "need_clarification"
-            return "no_actionable_work"
-        break
-    return None
-
-
-StubHandler = Callable[
-    [BarrierDecisionContext],
-    ActionProposal
-    | Sequence[ActionProposal]
-    | Awaitable[ActionProposal | Sequence[ActionProposal]],
-]
-
-
-class StubBarrierDecider:
-    """Zero-LLM deterministic stand-in decider (permanent M1+ regression baseline)."""
-
-    def __init__(self, handler: StubHandler) -> None:
-        self._handler = handler
-
-    async def propose(self, ctx: BarrierDecisionContext) -> BarrierProposal:
-        raw = self._handler(ctx)
-        resolved = await raw if inspect.isawaitable(raw) else raw
-        if isinstance(resolved, ActionProposal):
-            proposals: tuple[ActionProposal, ...] = (resolved,)
-        else:
-            proposals = tuple(resolved)
-        return BarrierProposal(
-            event=ctx.event,
-            proposals=proposals,
-            prompt_sha256=ctx.prompt_sha256,
-            model_calls=0,
-        )
-
-
-class LLMBarrierDecider:
-    """Production LLM decider using ``LLMProvider`` + ``HierarchicalContextBuilder`` + MD prompts.
-
-    Holds ZERO database connections: consumes the immutable ``BarrierDecisionContext`` built in
-    Phase 1 and preserves a byte-identical Section-1 Static Prefix per actor for KV Prefix Cache.
-    """
-
-    def __init__(
-        self,
-        provider: LLMProvider,
-        *,
-        role: str | None = "actor_default",
-        profile_id: str | None = None,
-        caller_family: str = "sim_barrier",
-        max_output_tokens: int | None = None,
-        temperature: float | None = None,
-        reasoning_effort: ReasoningEffort | None = None,
-        pinned: bool | None = None,
-        prompt_override_dir: str | Path | None = None,
-        async_compactor: LLMBackedCompactor | None = None,
-        max_dialog_chars: int = 16_000,
-    ) -> None:
-        self._provider = provider
-        self._role = role
-        self._profile_id = profile_id
-        self._caller_family = caller_family
-        self._max_output_tokens = max_output_tokens
-        self._temperature = temperature
-        self._reasoning_effort = reasoning_effort
-        self._pinned = pinned
-        self._prompt_override_dir = prompt_override_dir
-        self._async_compactor = async_compactor
-        self._max_dialog_chars = max_dialog_chars
-        self._builders: dict[tuple[UUID, str], HierarchicalContextBuilder] = {}
-        self._histories: dict[tuple[UUID, str], list[LLMMessage]] = {}
-        self._turn_counts: dict[tuple[UUID, str], int] = {}
-
-    def _get_builder(self, ctx: BarrierDecisionContext) -> HierarchicalContextBuilder:
-        key = (ctx.company_id, ctx.actor_id)
-        existing = self._builders.get(key)
-        if existing is not None:
-            return existing
-        if ctx.actor is None:
-            raise ValueError(
-                f"LLMBarrierDecider requires BarrierDecisionContext.actor for {ctx.actor_id!r}"
-            )
-        builder = HierarchicalContextBuilder(
-            actor=ctx.actor,
-            visible_tools=ctx.visible_tools,
-            prompt_override_dir=self._prompt_override_dir,
-            async_compactor=self._async_compactor,
-            max_dialog_chars=self._max_dialog_chars,
-        )
-        self._builders[key] = builder
-        self._histories[key] = []
-        self._turn_counts[key] = 0
-        return builder
-
-    async def propose(self, ctx: BarrierDecisionContext) -> BarrierProposal:
-        builder = self._get_builder(ctx)
-        key = (ctx.company_id, ctx.actor_id)
-        turn_num = self._turn_counts[key] + 1
-        self._turn_counts[key] = turn_num
-        history = self._histories[key]
-
-        assembled = await builder.aassemble(
-            obs=ctx.observation,
-            task_prompt=ctx.activation_prompt,
-            dialog_history=history,
-            obligations=ctx.active_obligations,
-            append_dynamic_tail=True,
-            delta_mode=turn_num > 1,
-        )
-        combined_prompt_sha = canonical_sha256(
-            {
-                "static_prefix_prompt_sha256": builder.static_prefix.prompt_sha256,
-                "activation_prompt_sha256": ctx.prompt_sha256,
-            }
-        )
-        req = LLMRequest(
-            messages=assembled.messages,
-            system_prefix=builder.static_prefix.system_text,
-            tools=builder.static_prefix.tools,
-            role=self._role if self._profile_id is None else None,
-            profile_id=self._profile_id,
-            company_id=ctx.company_id,
-            caller_family=self._caller_family,
-            prefix_cache_key=builder.static_prefix.sha256,
-            max_output_tokens=self._max_output_tokens,
-            temperature=self._temperature,
-            reasoning_effort=self._reasoning_effort,
-            pinned=self._pinned,
-        )
-        resp = await self._provider.complete(req)
-
-        # Keep concise, valid tool-free summary in actor's cross-barrier dialog memory
-        summary_line = resp.text.strip() or (
-            "Proposed tools: " + ", ".join(tc.name for tc in resp.tool_calls)
-        )
-        self._histories[key] = [
-            *assembled.messages,
-            LLMMessage(role="assistant", content=summary_line),
-        ]
-
-        if resp.tool_calls:
-            valid_calls = [tc for tc in resp.tool_calls if tc.arguments is not None]
-            if not valid_calls:
-                return BarrierProposal(
-                    event=ctx.event,
-                    proposals=(
-                        ActionProposal.wait(
-                            "need_clarification",
-                            content_text="Malformed tool arguments returned by model",
-                            token_ids=resp.token_ids,
-                            logprobs=resp.logprobs,
-                        ),
-                    ),
-                    prompt_sha256=combined_prompt_sha,
-                    model_calls=1,
-                    raw_text=resp.text,
-                    notes="all_tool_calls_had_parse_error",
-                )
-            proposals = tuple(
-                ActionProposal.tool_call(
-                    tc.name,
-                    tc.arguments,
-                    content_text=resp.text if idx == 0 else "",
-                    token_ids=resp.token_ids if idx == 0 else None,
-                    logprobs=resp.logprobs if idx == 0 else None,
-                )
-                for idx, tc in enumerate(valid_calls)
-                if tc.arguments is not None
-            )
-            return BarrierProposal(
-                event=ctx.event,
-                proposals=proposals,
-                prompt_sha256=combined_prompt_sha,
-                model_calls=1,
-                raw_text=resp.text,
-            )
-
-        wait_reason = parse_structured_wait_marker(resp.text)
-        if wait_reason is not None:
-            return BarrierProposal(
-                event=ctx.event,
-                proposals=(
-                    ActionProposal.wait(
-                        wait_reason,
-                        content_text=resp.text,
-                        token_ids=resp.token_ids,
-                        logprobs=resp.logprobs,
-                    ),
-                ),
-                prompt_sha256=combined_prompt_sha,
-                model_calls=1,
-                raw_text=resp.text,
-            )
-        return BarrierProposal(
-            event=ctx.event,
-            proposals=(
-                ActionProposal.final_response(
-                    resp.text,
-                    token_ids=resp.token_ids,
-                    logprobs=resp.logprobs,
-                ),
-            ),
-            prompt_sha256=combined_prompt_sha,
-            model_calls=1,
-            raw_text=resp.text,
-        )
 
 
 def _classify_proposal_exception(exc: BaseException) -> tuple[str, str, bool]:
@@ -427,79 +132,131 @@ class DecisionBarrier:
             return 0.0
         return self.total_disclosures / self.total_decisions_attempted
 
+    def _make_read_tool_runner(
+        self,
+        *,
+        actor_id: str,
+        observed_seq: int,
+        barrier_time: datetime,
+        read_only_names: frozenset[str],
+    ) -> Callable[[str, dict[str, Any]], ToolExecutionReceipt]:
+        """Short-lived READ ONLY tool runner pinned strictly to ``(observed_seq, barrier_time)``."""
+
+        def _run_read(tool_name: str, arguments: dict[str, Any]) -> ToolExecutionReceipt:
+            if tool_name not in read_only_names:
+                raise ValueError(
+                    f"Tool {tool_name!r} is not read-only and cannot execute in Phase 2"
+                )
+            with self._conn_factory() as rconn:
+                return execute_tool(
+                    rconn,
+                    ToolCallRequest(
+                        company_id=self._company_id,
+                        command_id=f"barrier_read:{uuid.uuid4().hex}",
+                        worker_epoch=self._worker_epoch,
+                        actor_id=actor_id,
+                        observed_seq=observed_seq,
+                        as_of=barrier_time,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        origin_kind="actor",
+                    ),
+                    registry=self._registry,
+                    shell_profile=self._shell_profile,
+                    memory_revocation_mode=self._memory_revocation_mode,
+                    record_audit_on_reject=False,
+                )
+
+        return _run_read
+
     def _phase1_claim_and_build_contexts(
         self, barrier_time: datetime
     ) -> tuple[int, tuple[SimEvent, ...], tuple[BarrierDecisionContext, ...]]:
-        """Phase 1 (short PG transaction): claim ``phase=1`` rows & build immutable read views."""
-        with self._conn_factory() as conn:
-            with conn.transaction(), conn.cursor() as cur:
-                observed_seq, claimed = sim_queue_repo.claim_due_phase_batch(
-                    cur,
-                    company_id=self._company_id,
-                    worker_epoch=self._worker_epoch,
-                    scheduled_time=barrier_time,
-                    phase=PHASE_DECISION,
-                    allowed_states=self._allowed_states,
-                )
+        """Phase 1 (SINGLE atomic PG transaction): claim ``phase=1`` rows & build read views.
+
+        Running both claim and read-view construction inside ONE transaction guarantees that
+        any error (e.g. unknown/inactive actor) rolls back the ``in_flight`` transition
+        atomically with zero orphaned ``in_flight`` rows.
+        """
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            observed_seq, claimed = sim_queue_repo.claim_due_phase_batch(
+                cur,
+                company_id=self._company_id,
+                worker_epoch=self._worker_epoch,
+                scheduled_time=barrier_time,
+                phase=PHASE_DECISION,
+                allowed_states=self._allowed_states,
+            )
             if not claimed:
                 return observed_seq, (), ()
 
             contexts: list[BarrierDecisionContext] = []
             window_end = barrier_time + timedelta(hours=24)
-            # Build read-only observation & obligation snapshots in one short READ ONLY txn
-            with conn.transaction(), conn.cursor() as cur:
-                cur.execute("SET LOCAL TRANSACTION READ ONLY")
-                for ev in claimed:
-                    if not ev.actor_id:
-                        raise ValueError(
-                            f"phase=1 decision event {ev.dedup_token!r} requires non-empty actor_id"
-                        )
-                    domain_pack_id, actor_ident = load_session_bootstrap_cur(
-                        cur, company_id=self._company_id, principal_id=ev.actor_id
+            for ev in claimed:
+                if not ev.actor_id:
+                    raise ValueError(
+                        f"phase=1 decision event {ev.dedup_token!r} requires non-empty actor_id"
                     )
-                    visible_tools = self._registry.list_visible_tools(
-                        domain_pack_id, actor_ident, shell_profile=self._shell_profile
-                    )
-                    active_res = list_active_reservations(
-                        cur,
+                domain_pack_id, actor_ident = load_session_bootstrap_cur(
+                    cur, company_id=self._company_id, principal_id=ev.actor_id
+                )
+                pack = self._registry.get(domain_pack_id)
+                visible_tools = self._registry.list_visible_tools(
+                    domain_pack_id, actor_ident, shell_profile=self._shell_profile
+                )
+                read_canonical = {
+                    t.canonical_name for t in pack.canonical_tools() if t.kind == "read"
+                }
+                read_only_names = frozenset(
+                    t.exposed_name for t in visible_tools if t.canonical_name in read_canonical
+                )
+                active_res = list_active_reservations(
+                    cur,
+                    company_id=self._company_id,
+                    resource_ids=(ev.actor_id,),
+                    window_start=barrier_time,
+                    window_end=window_end,
+                )
+                prompt_text, prompt_sha = render_barrier_activation_prompt(
+                    ev,
+                    reservations=active_res,
+                    override_dir=self._prompt_override_dir,
+                )
+                contexts.append(
+                    BarrierDecisionContext(
                         company_id=self._company_id,
-                        resource_ids=(ev.actor_id,),
-                        window_start=barrier_time,
-                        window_end=window_end,
-                    )
-                    prompt_text, prompt_sha = render_barrier_activation_prompt(
-                        ev,
-                        reservations=active_res,
-                        override_dir=self._prompt_override_dir,
-                    )
-                    contexts.append(
-                        BarrierDecisionContext(
+                        barrier_time=barrier_time,
+                        snapshot_seq=observed_seq,
+                        event=ev,
+                        actor_id=ev.actor_id,
+                        observation=observe(
+                            conn,
                             company_id=self._company_id,
-                            barrier_time=barrier_time,
+                            principal_id=ev.actor_id,
                             snapshot_seq=observed_seq,
-                            event=ev,
+                            as_of=barrier_time,
+                        ),
+                        active_obligations=observe_actor_obligations(
+                            conn,
+                            company_id=self._company_id,
+                            principal_id=ev.actor_id,
+                            snapshot_seq=observed_seq,
+                            as_of=barrier_time,
+                        ),
+                        active_reservations=active_res,
+                        activation_prompt=prompt_text,
+                        prompt_sha256=prompt_sha,
+                        actor=actor_ident,
+                        visible_tools=visible_tools,
+                        read_only_tool_names=read_only_names,
+                        read_tool_runner=self._make_read_tool_runner(
                             actor_id=ev.actor_id,
-                            observation=observe(
-                                conn,
-                                company_id=self._company_id,
-                                principal_id=ev.actor_id,
-                                snapshot_seq=observed_seq,
-                                as_of=barrier_time,
-                            ),
-                            active_obligations=observe_actor_obligations(
-                                conn,
-                                company_id=self._company_id,
-                                principal_id=ev.actor_id,
-                                snapshot_seq=observed_seq,
-                                as_of=barrier_time,
-                            ),
-                            active_reservations=active_res,
-                            activation_prompt=prompt_text,
-                            prompt_sha256=prompt_sha,
-                            actor=actor_ident,
-                            visible_tools=visible_tools,
-                        )
+                            observed_seq=observed_seq,
+                            barrier_time=barrier_time,
+                            read_only_names=read_only_names,
+                        ),
                     )
+                )
             return observed_seq, claimed, tuple(contexts)
 
     async def _phase2_collect_proposals(
@@ -589,19 +346,25 @@ class DecisionBarrier:
                 ev = bp.event
                 actor_id = ev.actor_id or ""
                 last_ev_seq: int | None = None
+                # Different concurrent actors MUST share the barrier's initial observed_seq so
+                # conflicting edits trigger VERSION_CONFLICT; within ONE actor's sequential
+                # tool chain, advance actor_observed_seq across that actor's own prior commits.
+                actor_observed_seq = observed_seq
+                ev_records: list[BarrierCommitRecord] = []
+                ev_receipts: list[ToolExecutionReceipt] = []
 
                 if not bp.proposals:
-                    records.append(
-                        BarrierCommitRecord(
-                            reserved_seq=ev.reserved_seq,
-                            dedup_token=ev.dedup_token,
-                            actor_id=actor_id,
-                            proposal_kind="wait",
-                            tool_name=None,
-                            status="no_actionable_work",
-                            prompt_sha256=bp.prompt_sha256,
-                        )
+                    rec_wait = BarrierCommitRecord(
+                        reserved_seq=ev.reserved_seq,
+                        dedup_token=ev.dedup_token,
+                        actor_id=actor_id,
+                        proposal_kind="wait",
+                        tool_name=None,
+                        status="no_actionable_work",
+                        prompt_sha256=bp.prompt_sha256,
                     )
+                    records.append(rec_wait)
+                    ev_records.append(rec_wait)
                 for idx, prop in enumerate(bp.proposals):
                     if prop.proposal_kind == "tool_call" and prop.tool_name is not None:
                         cmd_id = prop.command_id or f"barrier:{ev.dedup_token}:p{idx}"
@@ -612,7 +375,7 @@ class DecisionBarrier:
                                 command_id=cmd_id,
                                 worker_epoch=self._worker_epoch,
                                 actor_id=actor_id,
-                                observed_seq=observed_seq,
+                                observed_seq=actor_observed_seq,
                                 as_of=barrier_time,
                                 tool_name=prop.tool_name,
                                 arguments=prop.arguments,
@@ -622,52 +385,54 @@ class DecisionBarrier:
                             shell_profile=self._shell_profile,
                             memory_revocation_mode=self._memory_revocation_mode,
                         )
+                        ev_receipts.append(receipt)
                         if receipt.commit_seq is not None:
                             last_ev_seq = receipt.commit_seq
+                            actor_observed_seq = max(actor_observed_seq, receipt.commit_seq)
                             latest_commit_seq = max(latest_commit_seq, receipt.commit_seq)
                         raw_comp = receipt.result.get("scheduled_completion_time")
                         comp_dt = (
                             datetime.fromisoformat(raw_comp) if isinstance(raw_comp, str) else None
                         )
-                        records.append(
-                            BarrierCommitRecord(
-                                reserved_seq=ev.reserved_seq,
-                                dedup_token=ev.dedup_token,
-                                actor_id=actor_id,
-                                proposal_kind="tool_call",
-                                tool_name=receipt.canonical_tool_name,
-                                status=receipt.status,
-                                commit_seq=receipt.commit_seq,
-                                error_code=receipt.error_code,
-                                scheduled_completion_time=comp_dt,
-                                replayed=receipt.replayed,
-                                prompt_sha256=bp.prompt_sha256,
-                            )
+                        rec_tool = BarrierCommitRecord(
+                            reserved_seq=ev.reserved_seq,
+                            dedup_token=ev.dedup_token,
+                            actor_id=actor_id,
+                            proposal_kind="tool_call",
+                            tool_name=receipt.canonical_tool_name,
+                            status=receipt.status,
+                            commit_seq=receipt.commit_seq,
+                            error_code=receipt.error_code,
+                            scheduled_completion_time=comp_dt,
+                            replayed=receipt.replayed,
+                            prompt_sha256=bp.prompt_sha256,
                         )
+                        records.append(rec_tool)
+                        ev_records.append(rec_tool)
                     elif prop.proposal_kind == "wait":
-                        records.append(
-                            BarrierCommitRecord(
-                                reserved_seq=ev.reserved_seq,
-                                dedup_token=ev.dedup_token,
-                                actor_id=actor_id,
-                                proposal_kind="wait",
-                                tool_name=None,
-                                status=prop.wait_reason or "no_actionable_work",
-                                prompt_sha256=bp.prompt_sha256,
-                            )
+                        rec_w = BarrierCommitRecord(
+                            reserved_seq=ev.reserved_seq,
+                            dedup_token=ev.dedup_token,
+                            actor_id=actor_id,
+                            proposal_kind="wait",
+                            tool_name=None,
+                            status=prop.wait_reason or "no_actionable_work",
+                            prompt_sha256=bp.prompt_sha256,
                         )
+                        records.append(rec_w)
+                        ev_records.append(rec_w)
                     else:
-                        records.append(
-                            BarrierCommitRecord(
-                                reserved_seq=ev.reserved_seq,
-                                dedup_token=ev.dedup_token,
-                                actor_id=actor_id,
-                                proposal_kind="final_response",
-                                tool_name=None,
-                                status="acknowledged",
-                                prompt_sha256=bp.prompt_sha256,
-                            )
+                        rec_f = BarrierCommitRecord(
+                            reserved_seq=ev.reserved_seq,
+                            dedup_token=ev.dedup_token,
+                            actor_id=actor_id,
+                            proposal_kind="final_response",
+                            tool_name=None,
+                            status="acknowledged",
+                            prompt_sha256=bp.prompt_sha256,
                         )
+                        records.append(rec_f)
+                        ev_records.append(rec_f)
 
                 with conn.transaction(), conn.cursor() as cur:
                     sim_queue_repo.mark_sim_event_status(
@@ -679,6 +444,10 @@ class DecisionBarrier:
                         completed_commit_seq=last_ev_seq,
                         allowed_states=self._allowed_states,
                     )
+
+                on_committed = getattr(self._decider, "on_barrier_committed", None)
+                if callable(on_committed):
+                    on_committed(event=ev, records=tuple(ev_records), receipts=tuple(ev_receipts))
 
         return tuple(records), latest_commit_seq
 
@@ -695,6 +464,9 @@ class DecisionBarrier:
 
         if disclosures and self._timeout_policy == "halt":
             self._revert_halted_barrier(claimed)
+            on_reverted = getattr(self._decider, "on_barrier_reverted", None)
+            if callable(on_reverted):
+                on_reverted(claimed)
             raise BarrierTimeoutHaltError(
                 company_id=self._company_id,
                 barrier_time=barrier_time,

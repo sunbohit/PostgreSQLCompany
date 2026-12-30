@@ -7,16 +7,27 @@ while cancelling a future booking (``is_active = FALSE``) immediately frees its 
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 import psycopg
 
-from pgcompany.contracts.kernel import ReservationSpec
+from pgcompany.contracts.hashing import canonical_sha256
+from pgcompany.contracts.kernel import (
+    ActorKind,
+    CommandConflictError,
+    CompanyNotWritableError,
+    EventSpec,
+    KernelCommand,
+    OriginKind,
+    ReservationSpec,
+    StaleEpochError,
+)
 from pgcompany.contracts.simulation import ReservationRecord
-from pgcompany.store import kernel_repo, sim_queue_repo
+from pgcompany.store import kernel_repo, sim_queue_repo, tool_queries
 
 
 def intervals_overlap(
@@ -109,27 +120,100 @@ def cancel_future_reservations(
     worker_epoch: int,
     reservation_ids: Sequence[UUID],
     as_of: datetime,
+    command_id: str | None = None,
+    actor_id: str = "system",
+    actor_kind: ActorKind = "system",
+    origin_kind: OriginKind = "system",
     allowed_lifecycle_states: Sequence[str] = sim_queue_repo.DEFAULT_SCHEDULER_WRITABLE_STATES,
 ) -> int:
-    """Fenced transaction cancelling ONLY future/ongoing active reservations (``end_at > as_of``).
+    """Atomically cancel ONLY future/ongoing active reservations (``end_at > as_of``) via the
+    Company Kernel ``commit_command()`` pipeline.
 
-    Releasing ``is_active = FALSE`` immediately frees the ``tstzrange`` GiST exclusion slot so
-    the same ``[start, end)`` window can be re-booked.
+    Allocates a strictly newer ``commit_seq`` (preserving bitemporal history and historical
+    ``fork_company()`` snapshots) and records immutable ``events`` / ``action_ledger`` /
+    ``command_receipts`` audit rows. Returns ``0`` without bumping ``commit_seq`` if none of
+    the supplied reservations are active and strictly after ``as_of``.
     """
+    if as_of.tzinfo is None:
+        raise ValueError("cancel_future_reservations() requires timezone-aware as_of")
+    unique_ids = tuple(sorted(set(reservation_ids), key=str))
+    req_digest = canonical_sha256(
+        {
+            "reservation_ids": [str(rid) for rid in unique_ids],
+            "as_of": as_of.astimezone(UTC).isoformat(),
+        }
+    )
+
     with conn.transaction(), conn.cursor() as cur:
-        _epoch, current_seq, _clock, _horizon = sim_queue_repo.lock_company_clock_and_epoch(
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        company_meta = tool_queries.fetch_company_tool_meta(cur, company_id=company_id)
+        if company_meta is None:
+            raise CompanyNotWritableError(f"Company {company_id} does not exist")
+        _domain_pack, lifecycle_state, current_epoch, current_seq = company_meta
+        if current_epoch != worker_epoch:
+            raise StaleEpochError(company_id, worker_epoch, current_epoch)
+        if lifecycle_state not in allowed_lifecycle_states:
+            raise CompanyNotWritableError(
+                f"Company {company_id} is in lifecycle_state={lifecycle_state!r} "
+                f"(allowed: {tuple(allowed_lifecycle_states)})"
+            )
+
+        if command_id is not None:
+            existing_row = tool_queries.fetch_command_receipt_row(
+                cur, company_id=company_id, command_id=command_id
+            )
+            if existing_row is not None:
+                stored_res = dict(existing_row[3]) if isinstance(existing_row[3], dict) else {}
+                if stored_res.get("_cancel_req_sha256") != req_digest:
+                    raise CommandConflictError(
+                        f"command_id={command_id!r} already committed for different "
+                        "cancel_future_reservations payload"
+                    )
+                return int(stored_res.get("cancelled_reservation_count", 0))
+
+        eligible_ids = sim_queue_repo.fetch_eligible_future_reservation_ids(
             cur,
             company_id=company_id,
-            worker_epoch=worker_epoch,
-            allowed_states=allowed_lifecycle_states,
-        )
-        return sim_queue_repo.cancel_future_reservation_rows(
-            cur,
-            company_id=company_id,
-            reservation_ids=reservation_ids,
+            reservation_ids=unique_ids,
             as_of=as_of,
-            commit_seq=current_seq,
         )
+
+    if not eligible_ids:
+        return 0
+
+    from pgcompany.kernel.commit import commit_command
+
+    eff_cmd_id = command_id or f"cancel_future_res:{uuid.uuid4().hex}"
+    cmd = KernelCommand(
+        company_id=company_id,
+        command_id=eff_cmd_id,
+        worker_epoch=worker_epoch,
+        actor_id=actor_id,
+        actor_kind=actor_kind,
+        origin_kind=origin_kind,
+        observed_seq=current_seq,
+        occurred_at=as_of,
+        tool_name="cancel_future_reservations",
+        expected_versions={},
+        cancel_reservation_ids=eligible_ids,
+        events=(
+            EventSpec(
+                event_type="reservations_cancelled",
+                payload={
+                    "reservation_ids": [str(rid) for rid in eligible_ids],
+                    "as_of": as_of.astimezone(UTC).isoformat(),
+                },
+            ),
+        ),
+        is_measurable_act=False,
+    )
+    receipt = commit_command(
+        conn,
+        cmd,
+        allowed_lifecycle_states=allowed_lifecycle_states,
+        extra_result={"_cancel_req_sha256": req_digest},
+    )
+    return int(receipt.result.get("cancelled_reservation_count", 0))
 
 
 __all__ = [

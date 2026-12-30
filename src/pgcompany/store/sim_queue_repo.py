@@ -9,7 +9,7 @@ or virtual clock directly. Belongs to ``pgcompany.store`` (imports only ``contra
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
@@ -47,7 +47,7 @@ def _event_canonical_digest(
 ) -> str:
     return canonical_sha256(
         {
-            "scheduled_time": scheduled_time.isoformat(),
+            "scheduled_time": scheduled_time.astimezone(UTC).isoformat(),
             "phase": phase,
             "event_kind": event_kind,
             "actor_id": actor_id,
@@ -160,7 +160,6 @@ def enqueue_sim_event(
     payload: Mapping[str, Any] | None = None,
     actor_id: str | None = None,
     reserved_seq: int | None = None,
-    allow_past_clock: bool = False,
     allowed_states: Sequence[str] = DEFAULT_SCHEDULER_WRITABLE_STATES,
 ) -> SimEvent:
     """Idempotently enqueue one discrete event in ``sim_event_queue`` with monotonic seq."""
@@ -217,7 +216,7 @@ def enqueue_sim_event(
             )
         return existing_ev
 
-    if not allow_past_clock and scheduled_time < sim_clock:
+    if scheduled_time < sim_clock:
         raise ClockRegressionError(
             f"Cannot enqueue event {dedup_token!r} at {scheduled_time.isoformat()} "
             f"before current sim_clock {sim_clock.isoformat()}"
@@ -390,25 +389,36 @@ def count_pending_events(
     return int(row[0]) if row is not None else 0
 
 
-def count_unresolved_at_timestamp(
+def peek_earliest_unresolved_phase_at(
     cur: psycopg.Cursor[Any],
     *,
     company_id: UUID,
     scheduled_time: datetime,
-) -> int:
+) -> tuple[int, SimEventStatus, int] | None:
+    """Return ``(phase, status, reserved_seq)`` of the earliest unresolved event at ``T``.
+
+    Prioritizes ``in_flight`` ahead of ``pending`` within the same ``phase`` so unrecovered
+    in-flight rows are immediately surfaced instead of being masked by later phases.
+    """
     _require_aware(scheduled_time, "scheduled_time")
     cur.execute(
         """
-        SELECT count(*)
+        SELECT phase, status, reserved_seq
           FROM sim_event_queue
          WHERE company_id = %s
            AND scheduled_time = %s
            AND status IN ('pending', 'in_flight')
+         ORDER BY phase ASC,
+                  CASE WHEN status = 'in_flight' THEN 0 ELSE 1 END ASC,
+                  reserved_seq ASC
+         LIMIT 1
         """,
         (company_id, scheduled_time),
     )
     row = cur.fetchone()
-    return int(row[0]) if row is not None else 0
+    if row is None:
+        return None
+    return int(row[0]), cast(SimEventStatus, str(row[1])), int(row[2])
 
 
 def advance_sim_clock_if_clear(
@@ -503,18 +513,22 @@ def claim_due_phase_batch(
           FROM sim_event_queue
          WHERE company_id = %s
            AND status IN ('pending', 'in_flight')
-           AND (scheduled_time < %s OR (scheduled_time = %s AND phase < %s))
+           AND (
+                scheduled_time < %s
+                OR (scheduled_time = %s AND phase < %s)
+                OR (scheduled_time = %s AND phase = %s AND status = 'in_flight')
+           )
          ORDER BY scheduled_time ASC, phase ASC, reserved_seq ASC
          LIMIT 1
         """,
-        (company_id, scheduled_time, scheduled_time, phase),
+        (company_id, scheduled_time, scheduled_time, phase, scheduled_time, phase),
     )
     blocker = cur.fetchone()
     if blocker is not None:
         raise BarrierOrderingError(
-            f"Cannot claim ({scheduled_time.isoformat()}, phase={phase}): earlier unresolved "
+            f"Cannot claim ({scheduled_time.isoformat()}, phase={phase}): unresolved "
             f"{blocker[3]!r} event at ({blocker[0].isoformat()}, phase={blocker[1]}, "
-            f"seq={blocker[2]})"
+            f"seq={blocker[2]}) must converge or be recovered first"
         )
 
     cur.execute(
@@ -692,28 +706,27 @@ def query_active_reservations(
     return tuple(out)
 
 
-def cancel_future_reservation_rows(
+def fetch_eligible_future_reservation_ids(
     cur: psycopg.Cursor[Any],
     *,
     company_id: UUID,
     reservation_ids: Sequence[UUID],
     as_of: datetime,
-    commit_seq: int | None = None,
-) -> int:
-    """Deactivate ONLY reservations whose ``upper(occupied_range) > as_of`` (never erase past)."""
+) -> tuple[UUID, ...]:
+    """Return active reservation IDs whose ``upper(occupied_range) > as_of`` (sorted)."""
     _require_aware(as_of, "as_of")
     if not reservation_ids:
-        return 0
+        return ()
     cur.execute(
         """
-        UPDATE resource_reservations
-           SET is_active = FALSE,
-               cancelled_commit_seq = COALESCE(%s, cancelled_commit_seq)
+        SELECT reservation_id
+          FROM resource_reservations
          WHERE company_id = %s
            AND reservation_id = ANY(%s)
            AND is_active = TRUE
            AND upper(occupied_range) > %s
+         ORDER BY reservation_id ASC
         """,
-        (commit_seq, company_id, list(reservation_ids), as_of),
+        (company_id, list(reservation_ids), as_of),
     )
-    return int(cur.rowcount)
+    return tuple(UUID(str(r[0])) for r in cur.fetchall())
