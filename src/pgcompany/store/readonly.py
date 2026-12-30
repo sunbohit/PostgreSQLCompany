@@ -564,12 +564,38 @@ def fetch_visible_actor_memories(
     actor_id: str,
     snapshot_seq: int,
     as_of: datetime,
+    memory_kinds: Sequence[str] | None = None,
 ) -> list[tuple[Any, ...]]:
     """Read active subjective memories for ``actor_id`` at bitemporal slice ``(S, T)``."""
+    if memory_kinds is not None:
+        kinds = sorted({str(k) for k in memory_kinds})
+        if not kinds:
+            return []
+        cur.execute(
+            """
+            SELECT memory_id, memory_kind, content_text, confidence,
+                   observed_seq, observed_at, source_entity_refs, metadata_json
+              FROM actor_memories
+             WHERE company_id = %s
+               AND actor_id = %s
+               AND memory_kind = ANY(%s::text[])
+               AND observed_seq <= %s
+               AND observed_at <= %s
+               AND (
+                   invalidated_at_seq IS NULL
+                   OR invalidated_at_seq > %s
+                   OR invalidated_at_time > %s
+               )
+             ORDER BY observed_at ASC, observed_seq ASC, memory_id ASC
+            """,
+            (company_id, actor_id, kinds, snapshot_seq, as_of, snapshot_seq, as_of),
+        )
+        return list(cur.fetchall())
+
     cur.execute(
         """
         SELECT memory_id, memory_kind, content_text, confidence,
-               observed_seq, observed_at, source_entity_refs
+               observed_seq, observed_at, source_entity_refs, metadata_json
           FROM actor_memories
          WHERE company_id = %s
            AND actor_id = %s
@@ -585,3 +611,80 @@ def fetch_visible_actor_memories(
         (company_id, actor_id, snapshot_seq, as_of, snapshot_seq, as_of),
     )
     return list(cur.fetchall())
+
+
+def fetch_actor_obligations_at_slice(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    actor_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+    active_only: bool = True,
+) -> list[tuple[Any, ...]]:
+    """Read authoritative obligations owned or requested by ``actor_id`` at ``(S, T)``.
+
+    Applies exact bitemporal rollback when an obligation was closed at a future
+    ``witness_commit_seq > snapshot_seq`` or witness event ``occurred_at > as_of``.
+    """
+    cur.execute(
+        """
+        SELECT ob.obligation_id, ob.owner_id, ob.requester_id, ob.source_entity_id,
+               ob.obligation_kind, ob.state, ob.due_at, ob.required_artifact,
+               ob.witness_commit_seq, ob.cadence_json, w_ev.occurred_at
+          FROM obligations ob
+          LEFT JOIN events w_ev
+            ON w_ev.company_id = ob.company_id
+           AND w_ev.commit_seq = ob.witness_commit_seq
+           AND w_ev.event_ordinal = 0
+         WHERE ob.company_id = %s
+           AND (ob.owner_id = %s OR ob.requester_id = %s)
+           AND (
+               NOT EXISTS (
+                   SELECT 1 FROM entity_versions ev
+                    WHERE ev.company_id = ob.company_id
+                      AND ev.entity_id = ob.source_entity_id
+               )
+               OR EXISTS (
+                   SELECT 1 FROM entity_versions ev
+                    WHERE ev.company_id = ob.company_id
+                      AND ev.entity_id = ob.source_entity_id
+                      AND ev.commit_seq <= %s
+                      AND ev.available_at <= %s
+               )
+           )
+         ORDER BY ob.due_at ASC NULLS LAST, ob.obligation_id ASC
+        """,
+        (company_id, actor_id, actor_id, snapshot_seq, as_of),
+    )
+    results: list[tuple[Any, ...]] = []
+    for row in cur.fetchall():
+        raw_state = str(row[5])
+        raw_witness = int(row[8]) if row[8] is not None else None
+        witness_time = row[10]
+        if raw_witness is not None and (
+            raw_witness > snapshot_seq or (witness_time is not None and witness_time > as_of)
+        ):
+            eff_state = "open" if raw_state == "done" else raw_state
+            eff_witness: int | None = None
+        else:
+            eff_state = raw_state
+            eff_witness = raw_witness
+
+        if active_only and eff_state not in ("open", "waiting"):
+            continue
+        results.append(
+            (
+                str(row[0]),
+                str(row[1]),
+                str(row[2]),
+                str(row[3]),
+                str(row[4]),
+                eff_state,
+                row[6],
+                str(row[7]) if row[7] is not None else None,
+                eff_witness,
+                dict(row[9]) if isinstance(row[9], dict) else None,
+            )
+        )
+    return results

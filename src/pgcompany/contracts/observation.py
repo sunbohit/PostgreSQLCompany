@@ -13,6 +13,7 @@ NEUTRAL_UNAVAILABLE_MESSAGE: str = "Resource unavailable"
 
 VisibilityReceiptKind = Literal["delivered", "shown", "import_preserved"]
 MemoryRevocationMode = Literal["strict_revoke", "human_like"]
+MemoryKind = Literal["episodic", "belief", "procedural", "summary"]
 
 
 class AccessDeniedError(PermissionError):
@@ -75,6 +76,27 @@ class ObservedMemory:
     observed_seq: int
     observed_at: datetime
     source_entity_refs: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ObservedObligation:
+    """Authoritative active/historical obligation ledger snapshot visible to an actor.
+
+    Lives strictly in the kernel ``obligations`` table; subjective summaries in
+    ``actor_memories`` can NEVER mutate this state.
+    """
+
+    obligation_id: str
+    owner_id: str
+    requester_id: str
+    source_entity_id: str
+    obligation_kind: str
+    state: str
+    due_at: datetime | None
+    required_artifact: str | None
+    witness_commit_seq: int | None
+    cadence: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

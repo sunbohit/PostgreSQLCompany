@@ -232,6 +232,10 @@ class LocalEnvSession:
         return self._turns[0].content_text if self._turns else ""
 
     @property
+    def actor(self) -> ActorIdentity | None:
+        return self._actor
+
+    @property
     def visible_tools(self) -> tuple[ToolShellSpec, ...]:
         return self._visible_tools
 

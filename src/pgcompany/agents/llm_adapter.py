@@ -222,6 +222,7 @@ class LLMDecisionAdapter:
 
         for turn_num in range(1, self._max_turns + 1):
             sys_prefix = session.system_prompt_text
+            prefix_key = session.prefix_sha256
             turn_messages: tuple[LLMMessage, ...] = tuple(messages)
             if self._context_builder is not None:
                 sys_override, turn_messages = self._context_builder.build_turn_context(
@@ -232,6 +233,14 @@ class LLMDecisionAdapter:
                 )
                 if sys_override is not None:
                     sys_prefix = sys_override
+                static_bundle = getattr(self._context_builder, "static_prefix", None)
+                if static_bundle is not None and isinstance(
+                    getattr(static_bundle, "sha256", None), str
+                ):
+                    prefix_key = static_bundle.sha256
+                # Keep local history synced with what Turn 1 (or compaction/delta) actually sent
+                # so Turn 1 -> Turn 2 preserve a byte-identical KV Prefix Cache!
+                messages = list(turn_messages)
 
             req = LLMRequest(
                 messages=turn_messages,
@@ -241,7 +250,7 @@ class LLMDecisionAdapter:
                 profile_id=self._profile_id,
                 company_id=anchor.company_id,
                 caller_family=self._caller_family,
-                prefix_cache_key=session.prefix_sha256,
+                prefix_cache_key=prefix_key,
                 max_output_tokens=self._max_output_tokens,
                 temperature=self._temperature,
                 reasoning_effort=self._reasoning_effort,

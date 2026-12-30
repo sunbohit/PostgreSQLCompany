@@ -30,6 +30,7 @@ from pgcompany.contracts.observation import (
     ObservationEnvelope,
     ObservedAttachment,
     ObservedMemory,
+    ObservedObligation,
     ObservedRecord,
 )
 from pgcompany.store import readonly
@@ -279,6 +280,7 @@ def _observe_on_cursor(
                 observed_seq=int(r[4]),
                 observed_at=r[5],
                 source_entity_refs=tuple(str(x) for x in (r[6] or ())),
+                metadata=dict(r[7]) if isinstance(r[7], dict) else {},
             )
             for r in mem_rows
         )
@@ -468,3 +470,62 @@ def read_entity_as(
             as_of=as_of,
             token_resolver=_token_resolver,
         )
+
+
+def observe_actor_obligations(
+    conn: psycopg.Connection[Any],
+    *,
+    company_id: UUID,
+    principal_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+    active_only: bool = True,
+    branch: BranchScope | None = None,
+) -> tuple[ObservedObligation, ...]:
+    """Read authoritative obligations owned or requested by ``principal_id`` at ``(S, T)``.
+
+    Strictly read-only with automatic short transaction closure on idle connections and exact
+    bitemporal rollback for future witness closures.
+    """
+    if branch is not None and branch.branch_id is not None:
+        raise UnsupportedBranchError(
+            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
+        )
+    if as_of.tzinfo is None:
+        raise ValueError("observe_actor_obligations() requires timezone-aware as_of datetime")
+    if snapshot_seq < 0:
+        raise ValueError("snapshot_seq must be >= 0")
+
+    def _run(cur: psycopg.Cursor[Any]) -> tuple[ObservedObligation, ...]:
+        rows = readonly.fetch_actor_obligations_at_slice(
+            cur,
+            company_id=company_id,
+            actor_id=principal_id,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            active_only=active_only,
+        )
+        return tuple(
+            ObservedObligation(
+                obligation_id=r[0],
+                owner_id=r[1],
+                requester_id=r[2],
+                source_entity_id=r[3],
+                obligation_kind=r[4],
+                state=r[5],
+                due_at=r[6],
+                required_artifact=r[7],
+                witness_commit_seq=r[8],
+                cadence=r[9],
+            )
+            for r in rows
+        )
+
+    in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+    if in_outer_tx:
+        with conn.cursor() as cur:
+            return _run(cur)
+
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        return _run(cur)

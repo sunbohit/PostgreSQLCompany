@@ -53,7 +53,19 @@ def encode_anthropic_payload(
             if msg.content:
                 extra_sys.append(msg.content)
         elif msg.role == "user":
-            messages.append({"role": "user", "content": msg.content})
+            # Anthropic forbids two consecutive user turns (e.g. tool_result followed by a
+            # dynamic tail delta): merge cleanly into the preceding user content block list.
+            if messages and messages[-1]["role"] == "user":
+                prev_content = messages[-1]["content"]
+                if isinstance(prev_content, list):
+                    prev_content.append({"type": "text", "text": msg.content})
+                else:
+                    messages[-1]["content"] = [
+                        {"type": "text", "text": str(prev_content)},
+                        {"type": "text", "text": msg.content},
+                    ]
+            else:
+                messages.append({"role": "user", "content": msg.content})
         elif msg.role == "assistant":
             blocks: list[dict[str, Any]] = []
             if msg.content:
