@@ -1,6 +1,6 @@
-# Local plans, project docs, task card reports, and paper drafts (not committed)
+# Local plans, internal project docs, task card reports, and paper drafts (not committed)
 plans/
-docs/
+internal-docs/
 reports/
 papers/
 
@@ -18,4 +18,5 @@ __pycache__/
 .coverage
 dist/
 build/
+site/
 *.egg-info/

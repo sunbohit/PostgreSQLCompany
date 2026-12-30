@@ -13,8 +13,8 @@ Enforces the six non-negotiable module boundaries of PostgreSQLCompany using str
 
 Plus:
 - Tracked runtime code (``src/``, ``scripts/``) must never perform filesystem I/O targeting
-  local-only gitignored folders (``plans/``, ``docs/``, ``reports/``), checking both positional
-  and keyword arguments.
+  local-only gitignored folders (``plans/``, ``internal-docs/``, ``reports/``, ``papers/``),
+  checking both positional and keyword arguments.
 - Single-file line-count gate: ``> 800`` lines emits a warning; ``> 1,200`` lines fails CI.
 """
 
@@ -31,7 +31,7 @@ from pathlib import Path
 WARN_LINE_LIMIT = 800
 HARD_LINE_LIMIT = 1_200
 
-_GITIGNORED_LOCAL_DIRS: frozenset[str] = frozenset({"plans", "docs", "reports"})
+_GITIGNORED_LOCAL_DIRS: frozenset[str] = frozenset({"plans", "internal-docs", "reports", "papers"})
 _IO_CALL_NAMES: frozenset[str] = frozenset({"open", "Path", "PurePath", "PosixPath", "WindowsPath"})
 
 # Explicit read-only / infrastructure whitelist inside pgcompany.store.

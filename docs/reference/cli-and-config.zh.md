@@ -1,0 +1,92 @@
+---
+title: CLI、配置与路线图
+description: 严格版本化 YAML 配置、CLI 工具入口、本地 CI 验证命令、公开演进路线图与 BibTeX 引用信息。
+---
+
+# CLI、配置与路线图
+
+## 1. 严格版本化配置（`configs/`）
+
+PostgreSQLCompany 采用 fail-closed 的 Pydantic v2 配置校验（`extra="forbid"`、`frozen=True`）：拼错键名、未知字段、明文 API Key 或已退役旧键都会直接报错并给出迁移提示，绝不静默退回默认值。
+
+- **`configs/local.example.yaml`**：PostgreSQL 直连与 PgBouncer 池化 DSN、`5s`/`15s` 超时、CAS 对象目录、日志 Spool 目录及默认撤权策略（`strict_revoke`）；
+- **`configs/llm.example.yaml`**：多厂商协议方言配置（`openai_responses`、`openai_chat`、`anthropic_messages`、`openai_embeddings`、`rerank`）、环境变量鉴权、Profile 能力声明、单企业预算硬上限与 Fallback 路由。
+
+---
+
+## 2. 内置 CLI 入口
+
+### `pgcompany-config-migrate`
+
+无损迁移旧版 YAML 配置（如 `v1 -> v2`），原样保留配置值并拒绝静默丢弃未识别键：
+
+```bash
+# 仅预览精确的重命名差异，不改动磁盘文件
+uv run pgcompany-config-migrate configs/my-legacy.yaml --dry-run
+
+# 原地执行迁移
+uv run pgcompany-config-migrate configs/my-legacy.yaml
+```
+
+### `pgcompany-llm-probe`
+
+对指定模型 Profile 执行 4 步真实协议体检（连通性、工具调用、多轮 `tool_result` 与 Prompt Cache 遥测）。未显式传入 `--confirm-live` 时将以退出码 `2` 安全退出：
+
+```bash
+uv run pgcompany-llm-probe primary_reasoning \
+  --config configs/llm.example.yaml \
+  --confirm-live
+```
+
+---
+
+## 3. 本地开发与 CI 验证命令
+
+贡献者可在本地运行与 GitHub Actions 完全同源的全部门禁：
+
+```bash
+# 快速门禁：ruff（含 S 安全规则）、mypy --strict（零 type: ignore）、11 条静态红线（R1–R11）与离线单测
+uv run python scripts/ci_local.py fast
+
+# 真机 PG 17 门禁：Alembic head -> base -> head（0 残留）、集成测试与黄金反事实套件
+uv run python scripts/ci_local.py pg
+
+# 10,000 文档同库混合检索压测
+uv run python scripts/bench_retrieval.py --docs 10000
+
+# 64 并发池化 UNLOGGED Overlay Rollout 压测
+uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
+
+# 本地预览本文档站
+uv sync --extra docs --extra llm
+uv run mkdocs serve
+```
+
+---
+
+## 4. 公开路线图 {#roadmap}
+
+| 轨道 / 模块 | 当前状态 | 核心内容 |
+|---|---|---|
+| **共享核心：双时态权限、提交内核与 CAS** | **已实现** | 28 张核心表 + 12 张池化 `UNLOGGED` 叠加表（96 张叶子分区）、5 组触发器、五合一 ACID 提交、`current_epoch` Fencing、`tstzrange` GiST 排他、`O(1)` `observe()`、SHA-256 CAS |
+| **共享核心：行业包、检索与 SQL 验卷** | **已实现** | `knowledge_collab`（14 工具）、`software_eng`（9 工具）、`supply_chain`（7 工具）、可见集 BM25 + `pgvector` HNSW、分页读取、`EvidenceBundle`、`fork_company()`、三联 `SQLTaskVerifier` + 变异证明 |
+| **路径 A：合成、诊断与池化 Overlay** | **已实现** | `quickstart_2min.py`、6 轴 LHS 程序化合成（`8.86 s` / 20 家公司）、`extract_rl_tasks_from_company()`、三行业 36 题五类诊断、8 槽 `UNLOGGED` Overlay（64 并发 `110.4 steps/s`） |
+| **路径 B：多模型、虚拟时间、Director 与 Inspector** | **已实现** | `pgcompany[llm]`（纯 `httpx` 5 方言）、`LLMDecisionAdapter`、三层记忆、库外 zstd `log_segments`、`DiscreteEventScheduler`、三段式 `DecisionBarrier`、`bootstrap_company()`、`continue_company()`、受限 `Director`、双透镜 `Inspector` |
+| **路径 A：OpenEnv / MCP 与轨迹数据工厂** | **规划中** | 基于池化 Overlay 的 OpenEnv / MCP 薄壳 Gym 服务、Parquet `TrajectoryRecord` 导出（RFT / 反事实 DPO）、`ToolShellRandomizer` |
+| **路径 B：评测平台与分布式扩容** | **规划中** | 四路径任务生成、`pass^k` 成绩单与裁判校准、五维体检报告、`COPY BINARY` 高速 ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关、Pilot Light 灾备 |
+
+---
+
+## 5. 引用与开源协议
+
+```bibtex
+@software{postgresqlcompany2026,
+  title   = {PostgreSQLCompany: A Bitemporal, Access-Controlled PostgreSQL 17 Kernel for Organization Simulation and Verifiable Agent Evaluation},
+  author  = {PostgreSQLCompany Contributors},
+  year    = {2026},
+  url     = {https://github.com/sunbohit/PostgreSQLCompany},
+  license = {Apache-2.0}
+}
+```
+
+本项目基于 **Apache License 2.0** 开源。

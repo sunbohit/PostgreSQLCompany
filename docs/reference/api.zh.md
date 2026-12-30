@@ -1,0 +1,74 @@
+---
+title: Python API 参考
+description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany 公开 Python API 文档。
+---
+
+# Python API 参考
+
+以下全部类型签名与文档说明由 `src/pgcompany/`（`mypy --strict` 零 `# type: ignore`）源码自动解析生成。
+
+---
+
+## 数据契约与严格配置（`pgcompany.contracts`）
+
+::: pgcompany.contracts.branch.BranchScope
+
+::: pgcompany.contracts.config.load_config
+
+---
+
+## 确定性内核与只读观察（`pgcompany.kernel`、`pgcompany.simulation`）
+
+::: pgcompany.kernel.commit.commit_command
+
+::: pgcompany.simulation.observe.observe
+
+---
+
+## 行业领域包（`pgcompany.domains`）
+
+::: pgcompany.domains.build_default_registry
+
+---
+
+## 同库混合检索与证据包（`pgcompany.retrieval`）
+
+::: pgcompany.retrieval.PgHybridRetriever
+
+::: pgcompany.retrieval.read_record_page
+
+::: pgcompany.retrieval.build_evidence_bundle
+
+---
+
+## 确定性 SQL 验卷与会话协议（`pgcompany.evaluation`、`pgcompany.agents`）
+
+::: pgcompany.evaluation.SQLTaskVerifier
+
+::: pgcompany.agents.env_session.LocalEnvSession
+
+---
+
+## 路径 A：程序化合成、抽题与池化 Overlay（`pgcompany.env_adapters`）
+
+::: pgcompany.env_adapters.synthesize_light_companies
+
+::: pgcompany.env_adapters.build_counterfactual_tasks_for_company
+
+::: pgcompany.env_adapters.extract_rl_tasks_from_company
+
+::: pgcompany.env_adapters.OverlayStoreAdapter
+
+---
+
+## 多厂商 LLM 传输层（`pgcompany.llm`）
+
+::: pgcompany.llm.LLMRegistry
+
+---
+
+## 路径 B：受限控制面与双透镜透视器（`pgcompany.operations`）
+
+::: pgcompany.operations.Director
+
+::: pgcompany.operations.explain_visibility_gap

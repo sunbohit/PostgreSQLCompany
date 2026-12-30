@@ -203,7 +203,7 @@ def test_cli_subprocess_exits_nonzero_on_violation(tmp_path: Path) -> None:
         ),
         (
             "src/pgcompany/kernel/bad_io.py",
-            'from pathlib import Path\nP = Path("docs/contracts/golden.md")\n',
+            'from pathlib import Path\nP = Path("internal-docs/contracts/golden.md")\n',
             "R7-NO-GITIGNORED-IO",
         ),
         (

@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 364" width="960" height="364" role="img" aria-label="Pooled UNLOGGED Overlay Architecture for High-Concurrency RLVR Rollouts Inside PostgreSQL 17">
+  <defs>
+    <marker id="ov-arr-blue-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58A6FF"/>
+    </marker>
+    <marker id="ov-arr-em-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="363" rx="4" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="24" y="25" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">
+    Track A RLVR Scale — Frozen Base Company × Pre-Allocated Pooled UNLOGGED Overlay Slots
+  </text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" fill="#8B949E">
+    <circle cx="660" cy="21" r="4" fill="#58A6FF"/>
+    <text x="669" y="24.5">Immutable Base</text>
+    <circle cx="766" cy="21" r="4" fill="#34D399"/>
+    <text x="775" y="24.5">UNLOGGED Delta</text>
+    <circle cx="878" cy="21" r="4" fill="#8B949E"/>
+    <text x="887" y="24.5">O(1) Reuse</text>
+  </g>
+  <line x1="24" y1="36" x2="936" y2="36" stroke="#21262D" stroke-width="1"/>
+
+  <!-- ==================== LEFT: FROZEN BASE COMPANY ==================== -->
+  <rect x="24" y="52" width="246" height="240" rx="4" fill="#102038" stroke="#1F6FEB" stroke-width="1.2"/>
+  <rect x="24" y="52" width="246" height="28" rx="4" fill="#1F6FEB"/>
+  <text x="147" y="70" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
+    Frozen Base Company (READ ONLY)
+  </text>
+
+  <rect x="36" y="92" width="222" height="62" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="46" y="109" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2" font-weight="700">Any PG 17 Company State</text>
+  <text x="46" y="124" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">• 6-axis procedural synth ($0)</text>
+  <text x="46" y="137" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">• Or Track B evolved company</text>
+  <text x="46" y="149" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3" font-weight="600">0 row locks · 0 bytes mutated</text>
+
+  <rect x="36" y="162" width="222" height="52" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="46" y="178" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2" font-weight="700">Shared SHA-256 CAS Blobs</text>
+  <text x="46" y="193" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">Content-addressed attachments</text>
+  <text x="46" y="206" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3" font-weight="600">0 B disk copy across rollouts</text>
+
+  <rect x="36" y="222" width="222" height="58" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="46" y="238" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2" font-weight="700">Calibrated TaskContract</text>
+  <text x="46" y="253" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">extract_rl_tasks_from_company()</text>
+  <text x="46" y="266" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">Paired ACL / time / write tasks</text>
+
+  <!-- Fan-out connectors Left -> Middle -->
+  <path d="M 270 116 L 304 116" fill="none" stroke="#58A6FF" stroke-width="1.5" marker-end="url(#ov-arr-blue-d)"/>
+  <path d="M 270 172 L 304 172" fill="none" stroke="#58A6FF" stroke-width="1.5" marker-end="url(#ov-arr-blue-d)"/>
+  <path d="M 270 228 L 304 228" fill="none" stroke="#58A6FF" stroke-width="1.5" marker-end="url(#ov-arr-blue-d)"/>
+
+  <!-- ==================== MIDDLE: POOLED UNLOGGED OVERLAY ==================== -->
+  <rect x="308" y="52" width="356" height="240" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <rect x="308" y="52" width="356" height="28" rx="4" fill="#21262D"/>
+  <text x="486" y="70" text-anchor="middle" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
+    OverlayStoreAdapter — 8 UNLOGGED Slots (96 Leaf Tables)
+  </text>
+
+  <!-- Slot 0 -->
+  <rect x="320" y="90" width="332" height="46" rx="3" fill="#0D2B22" stroke="#059669" stroke-width="1.1"/>
+  <text x="330" y="106" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">
+    Slot 0 (LIST partition) — Rollout #1..#8
+  </text>
+  <text x="330" y="122" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">
+    base ⊕ branch_delta · tombstones · per-slot GiST · 0 WAL
+  </text>
+
+  <!-- Slot 1 -->
+  <rect x="320" y="144" width="332" height="46" rx="3" fill="#0D2B22" stroke="#059669" stroke-width="1.1"/>
+  <text x="330" y="160" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">
+    Slot 1 (LIST partition) — Rollout #9..#16
+  </text>
+  <text x="330" y="176" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">
+    Merged observe() · PgHybridRetriever · DomainPack (0 edits)
+  </text>
+
+  <!-- Slot 2..7 -->
+  <rect x="320" y="198" width="332" height="46" rx="3" fill="#0D1117" stroke="#484F58" stroke-width="1.1" stroke-dasharray="4 2.5"/>
+  <text x="330" y="214" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">
+    Slots 2..7 — Rollouts #17..#64 (Parallel Isolation)
+  </text>
+  <text x="330" y="230" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">
+    Zero dynamic CREATE TABLE · pg_class_delta = 0 · No lock contention
+  </text>
+
+  <!-- Slot Recycle Pill inside Middle -->
+  <rect x="320" y="252" width="332" height="30" rx="3" fill="#102038" stroke="#1F6FEB" stroke-width="1"/>
+  <text x="486" y="270.5" text-anchor="middle" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6" font-weight="700">
+    O(1) Recycle: pgcompany_truncate_overlay_slot(slot_id) — max 44.2 ms
+  </text>
+
+  <!-- Connectors Middle -> Right -->
+  <path d="M 664 116 L 698 116" fill="none" stroke="#34D399" stroke-width="1.5" marker-end="url(#ov-arr-em-d)"/>
+  <path d="M 664 172 L 698 172" fill="none" stroke="#34D399" stroke-width="1.5" marker-end="url(#ov-arr-em-d)"/>
+  <path d="M 664 228 L 698 228" fill="none" stroke="#34D399" stroke-width="1.5" marker-end="url(#ov-arr-em-d)"/>
+
+  <!-- ==================== RIGHT: VERIFICATION & RLVR LOOP ==================== -->
+  <rect x="702" y="52" width="234" height="240" rx="4" fill="#0D2B22" stroke="#059669" stroke-width="1.2"/>
+  <rect x="702" y="52" width="234" height="28" rx="4" fill="#047857"/>
+  <text x="819" y="70" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
+    RLVR Reward &amp; Diagnostics
+  </text>
+
+  <rect x="714" y="92" width="210" height="58" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="724" y="108" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">SQLTaskVerifier ($0)</text>
+  <text x="724" y="122" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Grades base ⊕ branch_delta</text>
+  <text x="724" y="136" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2" font-weight="600">Anti-reward-hacking veto</text>
+
+  <rect x="714" y="158" width="210" height="58" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="724" y="174" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">5-Category Scorecard</text>
+  <text x="724" y="188" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Perm · Time · Attrib · Collat</text>
+  <text x="724" y="201" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Over-Refusal · InfraErr excl.</text>
+
+  <rect x="714" y="224" width="210" height="56" rx="3" fill="#0D1117" stroke="#484F58" stroke-width="1" stroke-dasharray="3.5 2"/>
+  <text x="724" y="240" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">RL Trainers (Next)</text>
+  <text x="724" y="254" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">OpenEnv / MCP thin adapters</text>
+  <text x="724" y="267" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">RFT / Counterfactual DPO</text>
+
+  <!-- ==================== BOTTOM MEASURED METRICS STRIP ==================== -->
+  <rect x="24" y="304" width="912" height="44" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="480" y="330" text-anchor="middle" fill="#E6EDF3" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600">
+    Measured on PG 17 (5 × 64 = 320/320 passed):  <tspan fill="#58A6FF">110.4 steps/s</tspan> (9.05 ms/step)  ·  Hot p50 <tspan fill="#34D399">23.05 ms</tspan>  ·  <tspan fill="#34D399">0</tspan> pg_class delta  ·  <tspan fill="#34D399">0</tspan> base bytes changed
+  </text>
+</svg>

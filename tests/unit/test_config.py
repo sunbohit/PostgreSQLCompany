@@ -136,7 +136,9 @@ def test_live_llm_mode_requires_explicit_positive_budget_caps() -> None:
     assert valid.llm is not None
 
 
-@pytest.mark.parametrize("bad_dir", ["plans/cas", "docs/blobs", "reports/spool"])
+@pytest.mark.parametrize(
+    "bad_dir", ["plans/cas", "internal-docs/blobs", "reports/spool", "papers/drafts"]
+)
 def test_runtime_storage_rejects_gitignored_doc_folders(bad_dir: str) -> None:
     with pytest.raises(ConfigValidationError, match="gitignored"):
         parse_config_dict({"config_version": 2, "storage": {"cas_root": bad_dir}})

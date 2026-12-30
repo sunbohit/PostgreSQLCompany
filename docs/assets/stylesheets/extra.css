@@ -1,0 +1,132 @@
+/* Editorial PostgreSQL-Blue design tokens aligned with assets/*.svg */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #1e3a8a;
+  --md-primary-fg-color--light: #2563eb;
+  --md-primary-fg-color--dark: #172554;
+  --md-accent-fg-color: #2563eb;
+  --pgc-surface: #f8fafc;
+  --pgc-border: #cbd5e1;
+  --pgc-emerald: #059669;
+  --pgc-blue: #2563eb;
+  --pgc-red: #dc2626;
+  --pgc-muted: #475569;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #0d1117;
+  --md-primary-fg-color--light: #161b22;
+  --md-primary-fg-color--dark: #010409;
+  --md-accent-fg-color: #58a6ff;
+  --md-default-bg-color: #0d1117;
+  --md-default-fg-color: #e6edf3;
+  --pgc-surface: #161b22;
+  --pgc-border: #30363d;
+  --pgc-emerald: #34d399;
+  --pgc-blue: #58a6ff;
+  --pgc-red: #f87171;
+  --pgc-muted: #8b949e;
+}
+
+/* Crisp SVG presentation without overriding Material's #only-light / #only-dark hiding */
+.md-typeset img[src$=".svg#only-light"],
+.md-typeset img[src$=".svg#only-dark"] {
+  width: 100%;
+  height: auto;
+  margin: 1rem auto;
+  border-radius: 6px;
+}
+
+[data-md-color-scheme="default"] .md-typeset img[src$="#only-dark"],
+[data-md-color-scheme="slate"] .md-typeset img[src$="#only-light"] {
+  display: none !important;
+}
+
+.pgc-hero-banner img {
+  margin-top: 0 !important;
+  margin-bottom: 1.25rem !important;
+}
+
+/* Editorial KPI Metric Strip — always balanced 4x1, 2x2, or 1x4 (never 3+1 orphan) */
+.pgc-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin: 1.25rem 0 1.5rem 0;
+}
+
+@media (max-width: 960px) {
+  .pgc-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .pgc-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pgc-kpi-card {
+  background: var(--pgc-surface);
+  border: 1px solid var(--pgc-border);
+  border-top: 3px solid var(--pgc-blue);
+  border-radius: 6px;
+  padding: 0.9rem 1rem;
+}
+
+.pgc-kpi-card.pgc-kpi-emerald {
+  border-top-color: var(--pgc-emerald);
+}
+
+.pgc-kpi-value {
+  font-family: var(--md-code-font-family);
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--pgc-blue);
+  line-height: 1.25;
+}
+
+.pgc-kpi-card.pgc-kpi-emerald .pgc-kpi-value {
+  color: var(--pgc-emerald);
+}
+
+.pgc-kpi-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  margin-top: 0.3rem;
+}
+
+.pgc-kpi-sub {
+  font-size: 0.72rem;
+  color: var(--pgc-muted);
+  margin-top: 0.2rem;
+  line-height: 1.35;
+}
+
+/* Story callout */
+.pgc-quote-banner {
+  border-left: 4px solid var(--pgc-blue);
+  background: var(--pgc-surface);
+  padding: 0.9rem 1.1rem;
+  border-radius: 0 6px 6px 0;
+  margin: 1.1rem 0 1.3rem 0;
+}
+
+.pgc-quote-banner p {
+  margin: 0.25rem 0;
+}
+
+/* Subtle figure captions */
+.pgc-caption {
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--pgc-muted);
+  margin-top: -0.5rem;
+  margin-bottom: 1.4rem;
+}
+
+/* Cleaner tables */
+.md-typeset table:not([class]) th {
+  background-color: var(--pgc-surface);
+}

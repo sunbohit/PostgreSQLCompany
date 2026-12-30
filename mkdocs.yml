@@ -1,0 +1,151 @@
+site_name: PostgreSQLCompany
+site_url: https://sunbohit.github.io/PostgreSQLCompany/
+site_description: >-
+  Run simulated multi-department companies inside PostgreSQL 17 for verifiable
+  AI agent evaluation, diagnostics, and RLVR post-training.
+repo_name: sunbohit/PostgreSQLCompany
+repo_url: https://github.com/sunbohit/PostgreSQLCompany
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; 2026 PostgreSQLCompany Contributors · Apache-2.0 License
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  logo: assets/images/logo.svg
+  favicon: assets/images/logo.svg
+  icon:
+    repo: fontawesome/brands/github
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+plugins:
+  - search
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: zh
+          name: 简体中文
+          build: true
+          site_description: >-
+            在单个 PostgreSQL 17 数据库中运行真实多部门模拟公司，用确定性 SQL 评测、诊断并 RLVR 训练企业级 AI Agent。
+          nav_translations:
+            Home: 首页
+            Getting Started: 快速上手
+            2-Minute Quickstart: 两分钟上手
+            Core Concepts & Invariants: 核心原理与不变量
+            Architecture: 系统架构
+            System Overview: 架构总览
+            Domain Packs & Extensibility: 行业领域包与扩展
+            Guides: 使用指南
+            Track A — RLVR & Pooled Overlay: 路径 A：RLVR 与池化 Overlay
+            Track B — Simulation & Control Plane: 路径 B：长周期仿真与控制面
+            Benchmarks: 实证基准
+            Reference: 参考文档
+            Python API Reference: Python API 参考
+            CLI, Config & Roadmap: CLI、配置与路线图
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: numpy
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            show_signature_annotations: true
+            separate_signature: true
+            merge_init_into_class: true
+            members_order: source
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/sunbohit/PostgreSQLCompany
+      name: GitHub Repository
+
+extra_css:
+  - assets/stylesheets/extra.css
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - 2-Minute Quickstart: getting-started/quickstart.md
+      - Core Concepts & Invariants: getting-started/concepts.md
+  - Architecture:
+      - System Overview: architecture/overview.md
+      - Domain Packs & Extensibility: architecture/domain-packs.md
+  - Guides:
+      - Track A — RLVR & Pooled Overlay: guides/rlvr-and-overlay.md
+      - Track B — Simulation & Control Plane: guides/simulation-and-ops.md
+  - Benchmarks: benchmarks.md
+  - Reference:
+      - Python API Reference: reference/api.md
+      - CLI, Config & Roadmap: reference/cli-and-config.md

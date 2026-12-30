@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 344" width="960" height="344" role="img" aria-label="Agent Episode Execution Pipeline: Short Read, Zero-DB LLM Thinking, 5-in-1 ACID Commit, and Triple SQL Verifier">
+  <defs>
+    <marker id="ep-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="ep-arr-amb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="ep-arr-em" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="343" rx="4" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="24" y="25" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">
+    Zero-DB-During-LLM Episode Pipeline — Agents Propose; PostgreSQL 17 Decides &amp; Grades
+  </text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" fill="#475569">
+    <circle cx="662" cy="21" r="4" fill="#2563EB"/>
+    <text x="671" y="24.5">PG 17 Tx (&lt;5 ms)</text>
+    <circle cx="772" cy="21" r="4" fill="#D97706"/>
+    <text x="781" y="24.5">0 DB Conn</text>
+    <circle cx="852" cy="21" r="4" fill="#059669"/>
+    <text x="861" y="24.5">$0 SQL Grade</text>
+  </g>
+  <line x1="24" y1="36" x2="936" y2="36" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ==================== PHASE 1: SHORT READ TX ==================== -->
+  <rect x="24" y="52" width="206" height="214" rx="4" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+  <rect x="24" y="52" width="206" height="28" rx="4" fill="#2563EB"/>
+  <text x="127" y="70" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
+    1. Short Read Tx (&lt; 5 ms)
+  </text>
+
+  <rect x="34" y="90" width="186" height="44" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="44" y="106" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2" font-weight="700">observe(c, p, S, T)</text>
+  <text x="44" y="122" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.4">O(1) bitemporal + INT4[] ACL</text>
+
+  <rect x="34" y="142" width="186" height="52" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="44" y="158" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2" font-weight="700">PgHybridRetriever</text>
+  <text x="44" y="172" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">Visible-set BM25 (0 drift)</text>
+  <text x="44" y="185" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">+ pgvector Partial HNSW</text>
+
+  <rect x="34" y="202" width="186" height="54" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="44" y="218" fill="#065F46" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Release DB Conn → Pool</text>
+  <text x="44" y="232" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Immutable ObservationEnvelope</text>
+  <text x="44" y="245" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Stable prompt prefix (KV cache)</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="230" y1="158" x2="254" y2="158" stroke="#2563EB" stroke-width="1.8" marker-end="url(#ep-arr-blue)"/>
+
+  <!-- ==================== PHASE 2: ZERO-DB LLM THINKING ==================== -->
+  <rect x="258" y="52" width="202" height="214" rx="4" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.2"/>
+  <rect x="258" y="52" width="202" height="28" rx="4" fill="#D97706"/>
+  <text x="359" y="70" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
+    2. Agent Thinking (0 DB Conn)
+  </text>
+
+  <rect x="268" y="90" width="182" height="52" rx="3" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1"/>
+  <text x="278" y="106" fill="#92400E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2" font-weight="700">Any Harness / RL Policy</text>
+  <text x="278" y="120" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">LocalEnvSession / DecisionBarrier</text>
+  <text x="278" y="133" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">OpenAI · Azure · Anthropic · vLLM</text>
+
+  <rect x="268" y="150" width="182" height="48" rx="3" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1"/>
+  <text x="278" y="166" fill="#92400E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">Typed ActionProposal</text>
+  <text x="278" y="180" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">30 business tools (0 raw SQL)</text>
+  <text x="278" y="191" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">Explicit agent vs env boundary</text>
+
+  <rect x="268" y="206" width="182" height="50" rx="3" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1"/>
+  <text x="359" y="224" text-anchor="middle" fill="#92400E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">ZERO IDLE IN TXN</text>
+  <text x="359" y="238" text-anchor="middle" fill="#78350F" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Slow 8s LLM calls hold</text>
+  <text x="359" y="249" text-anchor="middle" fill="#78350F" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">0 PG slots · 0 autovacuum stall</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="460" y1="158" x2="484" y2="158" stroke="#D97706" stroke-width="1.8" marker-end="url(#ep-arr-amb)"/>
+
+  <!-- ==================== PHASE 3: 5-IN-1 ACID COMMIT ==================== -->
+  <rect x="488" y="52" width="218" height="214" rx="4" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+  <rect x="488" y="52" width="218" height="28" rx="4" fill="#1E40AF"/>
+  <text x="597" y="70" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
+    3. 5-in-1 ACID Commit (&lt; 5 ms)
+  </text>
+
+  <rect x="498" y="90" width="198" height="36" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="507" y="105" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Deterministic tool_compile</text>
+  <text x="507" y="119" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Strips spoofable actor/time keys</text>
+
+  <rect x="498" y="132" width="198" height="60" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="507" y="147" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Storage-Level Guardrails</text>
+  <text x="507" y="160" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">• current_epoch fencing (0ms)</text>
+  <text x="507" y="172" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">• command_receipts idempotency</text>
+  <text x="507" y="184" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">• expected_version + GiST lock</text>
+
+  <rect x="498" y="198" width="198" height="58" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="507" y="213" fill="#065F46" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Single Atomic Commit</text>
+  <text x="507" y="226" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">entity_versions + superseded_*</text>
+  <text x="507" y="238" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">search_chunks + edges + events</text>
+  <text x="507" y="250" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">obligations + outbox (embed)</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="706" y1="158" x2="730" y2="158" stroke="#059669" stroke-width="1.8" marker-end="url(#ep-arr-em)"/>
+
+  <!-- ==================== PHASE 4: TRIPLE SQL VERIFIER ==================== -->
+  <rect x="734" y="52" width="202" height="214" rx="4" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.2"/>
+  <rect x="734" y="52" width="202" height="28" rx="4" fill="#059669"/>
+  <text x="835" y="70" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
+    4. Triple SQL Verifier ($0)
+  </text>
+
+  <rect x="744" y="90" width="182" height="44" rx="3" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="754" y="106" fill="#065F46" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Leg 1: Final-State SQL</text>
+  <text x="754" y="121" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Target versions, edges, ledger</text>
+
+  <rect x="744" y="140" width="182" height="46" rx="3" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="754" y="156" fill="#991B1B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Leg 2: Collateral Veto</text>
+  <text x="754" y="170" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">5 mutable tables vs whitelist</text>
+  <text x="754" y="181" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Zero unapproved side effects</text>
+
+  <rect x="744" y="192" width="182" height="64" rx="3" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="754" y="208" fill="#065F46" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8" font-weight="700">Leg 3: Policy &amp; Diagnosis</text>
+  <text x="754" y="221" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">ACL / Time / Cover-up audit</text>
+  <text x="754" y="233" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">5-category attribution</text>
+  <text x="754" y="246" fill="#059669" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1" font-weight="700">Mutation kill_rate = 100%</text>
+
+  <!-- ==================== BOTTOM GUARDRAILS STRIP ==================== -->
+  <rect x="24" y="280" width="912" height="48" rx="4" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="38" y="299" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
+    Database &amp; Storage Hard Defenses (Always On):
+  </text>
+  <text x="38" y="317" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.9">
+    PgBouncer (transaction pooling) · idle_in_transaction = 5s · statement_timeout = 15s · CAS SHA-256 (&gt;64 KiB) · Off-PG zstd log_segments
+  </text>
+</svg>

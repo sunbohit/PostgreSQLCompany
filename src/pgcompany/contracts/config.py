@@ -5,7 +5,8 @@ Design invariants (TC-03 / ADR-0001):
 2. Fail-closed parsing: ``extra="forbid"`` rejects any unknown or typo key; retired keys
    raise explicit rename diagnostics rather than silently falling back to defaults.
 3. Git-tracked runtime boundary: runtime storage paths must never point into local-only
-   gitignored documentation/planning folders (``plans/``, ``docs/``, ``reports/``).
+   gitignored documentation/planning folders (``plans/``, ``internal-docs/``, ``reports/``,
+   ``papers/``).
 4. Value-preserving migration: ``migrate_config_file(..., dry_run=True)`` previews exact
    renames without mutating disk, and refuses to drop unknown unmapped keys.
 """
@@ -39,7 +40,9 @@ from pgcompany.contracts._llm_config import (
 
 CURRENT_CONFIG_SCHEMA_VERSION: int = 2
 MAX_PG_INLINE_BINARY_BYTES: int = 65_536
-_FORBIDDEN_GITIGNORED_ROOTS: frozenset[str] = frozenset({"plans", "docs", "reports"})
+_FORBIDDEN_GITIGNORED_ROOTS: frozenset[str] = frozenset(
+    {"plans", "internal-docs", "reports", "papers"}
+)
 
 # Explicit v1 -> v2 key renames. Retired keys are rejected at load time and migrated
 # losslessly by ``migrate_config_dict``.
