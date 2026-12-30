@@ -120,6 +120,8 @@ jobs:
               "agents/actor_org_rules",
               "agents/barrier_activation_turn",
               "agents/dialog_compaction",
+              "agents/external_arrival_author",
+              "agents/role_work_profile",
           ):
               tpl = load_prompt_template(pname)
               assert len(tpl.template_sha256) == 64

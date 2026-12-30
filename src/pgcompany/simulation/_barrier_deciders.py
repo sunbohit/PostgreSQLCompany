@@ -46,6 +46,7 @@ from pgcompany.contracts.simulation import (
 from pgcompany.contracts.tools import ToolExecutionReceipt
 from pgcompany.contracts.trajectory import ActionProposal, WaitReason
 from pgcompany.prompts import render_prompt
+from pgcompany.simulation.local_clock import ActorLocalClock
 
 _MAX_RECEIPT_CONTENT_CHARS: int = 4_000
 
@@ -246,9 +247,11 @@ class LLMBarrierDecider:
             raise ValueError(
                 f"LLMBarrierDecider requires BarrierDecisionContext.actor for {ctx.actor_id!r}"
             )
+        role_brief = str(ctx.actor.profile.get("role_brief") or "")
         builder = HierarchicalContextBuilder(
             actor=ctx.actor,
             visible_tools=ctx.visible_tools,
+            role_responsibilities=role_brief,
             prompt_override_dir=self._prompt_override_dir,
             async_compactor=self._async_compactor,
             max_dialog_chars=self._max_dialog_chars,
@@ -320,11 +323,24 @@ class LLMBarrierDecider:
         next_turn_num = self._turn_counts.get(key, 0) + 1
         history = self._histories.get(key, [])
 
+        work_window = None
+        if ctx.actor is not None:
+            raw_ws = ctx.actor.profile.get("work_schedule")
+            if isinstance(raw_ws, dict):
+                try:
+                    clk = ActorLocalClock.from_work_schedule_json(
+                        raw_ws, default_timezone=ctx.actor.timezone
+                    )
+                    work_window = clk.current_working_window(ctx.barrier_time)
+                except ValueError:
+                    work_window = None
+
         assembled = await builder.aassemble(
             obs=ctx.observation,
             task_prompt=ctx.activation_prompt,
             dialog_history=history,
             obligations=ctx.active_obligations,
+            work_window=work_window,
             append_dynamic_tail=True,
             delta_mode=next_turn_num > 1,
         )
