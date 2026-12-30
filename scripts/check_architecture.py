@@ -42,6 +42,8 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "tool_queries",
         "verify_queries",
         "log_segments",
+        "_log_object_store",
+        "_log_reader",
         "store_map",
     }
 )

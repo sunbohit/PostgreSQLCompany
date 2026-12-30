@@ -67,6 +67,7 @@ jobs:
               "pgcompany.store",
               "pgcompany.store.pool",
               "pgcompany.store.cas",
+              "pgcompany.store.log_segments",
               "pgcompany.store.store_map",
               "pgcompany.store.readonly",
               "pgcompany.store.tool_queries",
