@@ -9,10 +9,25 @@
 <p align="center">
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-fast.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-fast.yml?branch=main&label=ci-fast" alt="CI Fast" /></a>
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-pg.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-pg.yml?branch=main&label=ci-pg17" alt="CI PostgreSQL 17" /></a>
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/docs.yml?branch=main&label=docs" alt="Documentation" /></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-3776AB" alt="Python 3.12+" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="License: Apache-2.0" /></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <strong>English</strong> · <a href="README_zh.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/"><strong>Documentation</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/getting-started/quickstart/">Quickstart</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/getting-started/concepts/">Core Concepts</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/guides/rlvr-and-overlay/">RLVR Guide</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/benchmarks/">Benchmarks</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/reference/api/">API Reference</a>
 </p>
 
 **Run a simulated multi-department company inside a single PostgreSQL 17 database** — complete with org charts, access permissions, messages, documents, pull requests, and purchase orders — to **evaluate, diagnose, and RL-train AI agents** with deterministic SQL instead of LLM judges.
@@ -210,6 +225,8 @@ uv run pgcompany-llm-probe primary_reasoning --config configs/llm.example.yaml -
 
 </details>
 
+*Full guides: [Quickstart](https://sunbohit.github.io/PostgreSQLCompany/getting-started/quickstart/) · [Python API Reference](https://sunbohit.github.io/PostgreSQLCompany/reference/api/) · [CLI & Configuration](https://sunbohit.github.io/PostgreSQLCompany/reference/cli-and-config/)*
+
 ---
 
 <a id="why"></a>
@@ -278,6 +295,8 @@ Core tables contain zero industry-specific columns. Eight primitives (`Org/Group
 
 Adding both `software_eng` and `supply_chain` required **0 lines modified** in `contracts/`, `kernel/`, `simulation/`, `agents/`, or `evaluation/`. [`scripts/check_architecture.py`](scripts/check_architecture.py) enforces **11 static rules (`R1`–`R11`)** on every commit: `R1` pure `contracts/`; `R2` `agents/` forbidden from both `store/` (`R2-AGENTS-NO-STORE`) and raw HTTP/LLM SDKs (`R2-AGENTS-NO-TRANSPORT`); `R3` read-only `evaluation/`; `R4` `operations/` via `kernel/`; `R5` isolated `domains/`; `R6` `[core]`/`env_adapters/` dependency whitelist; `R7` zero gitignored runtime I/O; `R8` single-file line ceiling (`> 800` warn, `> 1,200` fail); `R9-LLM-PURE-TRANSPORT`; `R10-PROMPTS-PURE`; and `R11-DIRECTOR-NO-EVAL-SECRETS` (full-graph BFS transitive import & `task_cases` isolation firewall preventing Director/Inspector from accessing evaluation secrets).
 
+*Architecture & track guides: [System Overview](https://sunbohit.github.io/PostgreSQLCompany/architecture/overview/) · [Domain Packs & Extensibility](https://sunbohit.github.io/PostgreSQLCompany/architecture/domain-packs/) · [Track A: RLVR & Overlay](https://sunbohit.github.io/PostgreSQLCompany/guides/rlvr-and-overlay/) · [Track B: Simulation & Control Plane](https://sunbohit.github.io/PostgreSQLCompany/guides/simulation-and-ops/)*
+
 ---
 
 <a id="formal-model"></a>
@@ -345,6 +364,8 @@ Inside [`src/pgcompany/kernel/commit.py`](src/pgcompany/kernel/commit.py): (1) `
 
 </details>
 
+*Illustrated walkthrough with bitemporal ACL and commit-pipeline diagrams: [Core Concepts & Invariants](https://sunbohit.github.io/PostgreSQLCompany/getting-started/concepts/)*
+
 ---
 
 <a id="evaluation"></a>
@@ -411,6 +432,8 @@ Because PostgreSQLCompany separates **one-time company creation** from **zero-co
 | **Full-horizon live multi-actor** (tiered model routing) | Modeled Estimate | **`~$1.1k–$1.6k`** | Several hours | `$0` |
 | **Downstream reuse** (`fork_company()`, `continue_company()`, pooled `UNLOGGED` Overlay) | Measured (`fork_company`: `398.4 ms` / `0 B` CAS at 10k) | **`$0`** | Milliseconds–seconds | Unlimited evals / RL rollouts |
 
+*Full benchmark tables, hardware notes & methodology: [Benchmarks](https://sunbohit.github.io/PostgreSQLCompany/benchmarks/)*
+
 ---
 
 <a id="status"></a>
@@ -445,6 +468,9 @@ uv run python scripts/ci_local.py pg
 
 # 10,000-document cold/warm/hot in-database hybrid retrieval benchmark
 uv run python scripts/bench_retrieval.py --docs 10000
+
+# Local bilingual documentation site preview (MkDocs Material + mkdocstrings)
+uv sync --python 3.12 --extra docs --extra llm && uv run mkdocs serve
 ```
 
 ### 6.3 Scope, Design Trade-offs & Non-Goals
@@ -465,8 +491,10 @@ PostgreSQLCompany/
 ├── assets/                  # Editorial light/dark SVGs (wordmark, mechanism, architecture) & social-preview.png
 ├── benchmarks/              # Cross-industry 36-task 5-category model failure diagnostics (cross_domain_model_diag.py)
 ├── configs/                 # Strict versioned config templates (local.example.yaml, llm.example.yaml)
+├── docs/                    # Bilingual MkDocs Material site (EN & 简体中文, published to GitHub Pages)
 ├── examples/                # Pure [core] 0.35s zero-key walkthrough (quickstart_2min.py)
 ├── infra/postgres/          # Extension bootstrap & role-level 5s/15s hard timeouts (init.sql)
+├── mkdocs.yml               # MkDocs Material + mkdocstrings + static-i18n site configuration
 ├── src/pgcompany/
 │   ├── contracts/           # Pure contracts: config, kernel, observation, evidence, verification, llm, bootstrap, operations & 6-axis LHS sampler
 │   ├── prompts/             # 5 packaged external .md prompt assets + strict {{var}} loader (R10-PROMPTS-PURE)
@@ -482,7 +510,7 @@ PostgreSQLCompany/
 │   └── operations/          # Restricted 3-stage director.py & Dual-Lens read-only inspector.py (planned: ETL, SKIP LOCKED, API)
 ├── scripts/                 # Unified CI runner (ci_local.py), 11-rule architecture checker (R1–R11), bench_retrieval.py
 ├── tests/                   # unit/ (220), integration/ (138), acceptance/ (18 golden counterfactual & crash checks)
-└── .github/workflows/       # ci-fast.yml (static + [core]/[env]/[llm] wheel isolation + gitleaks) and ci-pg.yml (live PG 17)
+└── .github/workflows/       # ci-fast.yml (static + wheel isolation + gitleaks), ci-pg.yml (live PG 17), docs.yml (GitHub Pages)
 ```
 
 </details>

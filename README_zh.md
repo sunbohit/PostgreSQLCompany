@@ -9,10 +9,25 @@
 <p align="center">
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-fast.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-fast.yml?branch=main&label=ci-fast" alt="CI Fast" /></a>
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-pg.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-pg.yml?branch=main&label=ci-pg17" alt="CI PostgreSQL 17" /></a>
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/docs.yml?branch=main&label=docs" alt="在线文档站" /></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-3776AB" alt="Python 3.12+" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="License: Apache-2.0" /></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
+
+<p align="center">
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/"><strong>在线文档站</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/getting-started/quickstart/">两分钟上手</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/getting-started/concepts/">核心原理</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/guides/rlvr-and-overlay/">RLVR 指南</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/benchmarks/">实证基准</a>
+  &nbsp;·&nbsp;
+  <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/reference/api/">API 参考</a>
 </p>
 
 **在单个 PostgreSQL 17 数据库里跑起一家真实的多部门模拟公司**——内置组织架构、权限体系、消息、文档、PR 与采购单——用确定性 SQL 替代 LLM 裁判来**评测、诊断和 RL 训练企业级 AI Agent**。
@@ -210,6 +225,8 @@ uv run pgcompany-llm-probe primary_reasoning --config configs/llm.example.yaml -
 
 </details>
 
+*完整指南：[两分钟快速上手](https://sunbohit.github.io/PostgreSQLCompany/zh/getting-started/quickstart/) · [Python API 参考](https://sunbohit.github.io/PostgreSQLCompany/zh/reference/api/) · [CLI 与配置参考](https://sunbohit.github.io/PostgreSQLCompany/zh/reference/cli-and-config/)*
+
 ---
 
 <a id="why"></a>
@@ -278,6 +295,8 @@ PostgreSQLCompany 将**确定性环境与验证内核**同 **Agent Harness** 彻
 
 连续接入 `software_eng` 与 `supply_chain` 两个异构行业包对 `contracts/`、`kernel/`、`simulation/`、`agents/` 与 `evaluation/` 的改动行数为 **0**。[`scripts/check_architecture.py`](scripts/check_architecture.py) 在每次提交强制校验 **11 条静态规则（`R1`–`R11`）**：`R1` 纯净 `contracts/`、`R2` `agents/` 禁导 `store/`（`R2-AGENTS-NO-STORE`）且禁导底层 HTTP/LLM SDK（`R2-AGENTS-NO-TRANSPORT`）、`R3` 只读 `evaluation/`、`R4` `operations/` 经 `kernel/`、`R5` 隔离 `domains/`、`R6` `[core]`/`env_adapters/` 白名单隔离、`R7` 禁止运行时读写 `.gitignore` 目录、`R8` 单文件行数门禁（`> 800` 告警、`> 1,200` 阻断）、`R9-LLM-PURE-TRANSPORT`、`R10-PROMPTS-PURE`，以及 **`R11-DIRECTOR-NO-EVAL-SECRETS`**（全图 BFS 传递导入与 `task_cases` 隔离防火墙，彻底阻断 Director/Inspector 接触评测机密）。
 
+*架构与轨道指南：[系统架构总览](https://sunbohit.github.io/PostgreSQLCompany/zh/architecture/overview/) · [行业领域包与扩展](https://sunbohit.github.io/PostgreSQLCompany/zh/architecture/domain-packs/) · [路径 A：RLVR 与池化 Overlay](https://sunbohit.github.io/PostgreSQLCompany/zh/guides/rlvr-and-overlay/) · [路径 B：长周期仿真与控制面](https://sunbohit.github.io/PostgreSQLCompany/zh/guides/simulation-and-ops/)*
+
 ---
 
 <a id="formal-model"></a>
@@ -345,6 +364,8 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 
 </details>
 
+*带双时态 ACL 与提交流水线图解的完整说明：[核心原理与不变量](https://sunbohit.github.io/PostgreSQLCompany/zh/getting-started/concepts/)*
+
 ---
 
 <a id="evaluation"></a>
@@ -411,6 +432,8 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 | **100% 满血多主体模拟**（分层模型路由） | 建模估算 | **`~$1.1k–$1.6k`** | 数小时 | `$0` |
 | **下游无限复用**（`fork_company()`、`continue_company()`、池化 `UNLOGGED` Overlay） | 实测（`fork_company`：`398.4 ms` / `0 B` CAS @ 10k） | **`$0`** | 毫秒–秒级 | 无限评测 / RL Rollout |
 
+*完整实测表、硬件口径与复现方法：[实证基准](https://sunbohit.github.io/PostgreSQLCompany/zh/benchmarks/)*
+
 ---
 
 <a id="status"></a>
@@ -445,6 +468,9 @@ uv run python scripts/ci_local.py pg
 
 # 10,000 文档同库冷/温/热混合检索基准
 uv run python scripts/bench_retrieval.py --docs 10000
+
+# 本地预览双语在线文档站（MkDocs Material + mkdocstrings）
+uv sync --python 3.12 --extra docs --extra llm && uv run mkdocs serve
 ```
 
 ### 6.3 范围、设计权衡与非目标
@@ -465,8 +491,10 @@ PostgreSQLCompany/
 ├── assets/                  # 明暗双主题编辑部风格 SVG（wordmark、mechanism、architecture）与 social-preview.png
 ├── benchmarks/              # 跨三行业 36 题五类失败诊断基准（cross_domain_model_diag.py）
 ├── configs/                 # 严格版本化配置模板（local.example.yaml, llm.example.yaml）
+├── docs/                    # 双语 MkDocs Material 文档站源码（EN 与简体中文，发布至 GitHub Pages）
 ├── examples/                # 纯 [core] 0.35s 零 Key 端到端演示（quickstart_2min.py）
 ├── infra/postgres/          # 扩展初始化与角色级 5s/15s 硬超时护栏（init.sql）
+├── mkdocs.yml               # MkDocs Material + mkdocstrings + static-i18n 站点配置
 ├── src/pgcompany/
 │   ├── contracts/           # 纯契约：config、kernel、observation、evidence、verification、llm、bootstrap、operations 与 6 轴 LHS 采样器
 │   ├── prompts/             # 5 份打包外置 .md Prompt 资产 + 严格 {{var}} 加载器（R10-PROMPTS-PURE）
@@ -482,7 +510,7 @@ PostgreSQLCompany/
 │   └── operations/          # 受限三阶段 director.py 与双视角只读 inspector.py（规划中：ETL、SKIP LOCKED、API）
 ├── scripts/                 # 统一 CI 入口（ci_local.py）、11 规则静态架构检查（R1–R11）、bench_retrieval.py
 ├── tests/                   # unit/ (220)、integration/ (138)、acceptance/ (18 项黄金反事实与崩溃检查)
-└── .github/workflows/       # ci-fast.yml（静态门禁 + [core]/[env]/[llm] wheel 隔离 + gitleaks）与 ci-pg.yml（真机 PG 17）
+└── .github/workflows/       # ci-fast.yml（静态门禁 + wheel 隔离 + gitleaks）、ci-pg.yml（真机 PG 17）、docs.yml（GitHub Pages）
 ```
 
 </details>
