@@ -61,6 +61,7 @@ _CORE_EXACT_MODULES: frozenset[str] = frozenset(
 )
 
 _HEAVY_PLATFORM_THIRD_PARTY: frozenset[str] = frozenset({"fastapi", "uvicorn", "starlette"})
+_LLM_TRANSPORT_THIRD_PARTY: frozenset[str] = frozenset({"httpx", "openai", "anthropic", "litellm"})
 
 
 @dataclass(frozen=True)
@@ -243,11 +244,12 @@ def _check_imports_for_module(
 
             # Rule 6 (Whitelist): core modules may only import core whitelist;
             # Path A (env_adapters) may only import core whitelist + env_adapters.
+            # Neither core nor env_adapters may depend on heavy web frameworks or HTTP/LLM SDKs.
             is_core = _is_core_module(module_name, top_layer)
             is_path_a = top_layer == "env_adapters"
             if is_core or is_path_a:
                 root_pkg = target.split(".")[0]
-                if root_pkg in _HEAVY_PLATFORM_THIRD_PARTY:
+                if root_pkg in (_HEAVY_PLATFORM_THIRD_PARTY | _LLM_TRANSPORT_THIRD_PARTY):
                     findings.append(
                         Finding(
                             "ERROR",
@@ -269,6 +271,36 @@ def _check_imports_for_module(
                                 lineno,
                                 "R6-PACKAGE-DECOUPLING",
                                 f"core/env module '{module_name}' cannot import '{target}'",
+                            )
+                        )
+
+            # Rule 9: pgcompany.llm is a pure neutral transport layer (only contracts/ + llm/)
+            if top_layer == "llm":
+                root_pkg = target.split(".")[0]
+                if root_pkg in _HEAVY_PLATFORM_THIRD_PARTY:
+                    findings.append(
+                        Finding(
+                            "ERROR",
+                            rel_file,
+                            lineno,
+                            "R9-LLM-PURE-TRANSPORT",
+                            f"llm/ must not import heavy platform framework '{target}'",
+                        )
+                    )
+                elif _matches_prefix(target, "pgcompany"):
+                    allowed_llm = (
+                        target == "pgcompany"
+                        or _matches_prefix(target, "pgcompany.contracts")
+                        or _matches_prefix(target, "pgcompany.llm")
+                    )
+                    if not allowed_llm:
+                        findings.append(
+                            Finding(
+                                "ERROR",
+                                rel_file,
+                                lineno,
+                                "R9-LLM-PURE-TRANSPORT",
+                                f"llm/ may only depend on contracts/ and llm/, got '{target}'",
                             )
                         )
 

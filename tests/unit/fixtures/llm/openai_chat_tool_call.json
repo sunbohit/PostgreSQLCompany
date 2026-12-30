@@ -1,0 +1,42 @@
+{
+  "id": "chatcmpl_wire_001",
+  "object": "chat.completion",
+  "model": "qwen2.5-32b-instruct-fp8",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "tool_calls",
+      "message": {
+        "role": "assistant",
+        "content": "Checking the delivery plan now.",
+        "tool_calls": [
+          {
+            "id": "call_chat_1",
+            "type": "function",
+            "function": {
+              "name": "read_record",
+              "arguments": "{\"entity_id\":\"doc:meridian_plan\"}"
+            }
+          }
+        ]
+      },
+      "logprobs": {
+        "content": [
+          {"token": "Check", "token_id": 1001, "logprob": -0.05},
+          {"token": "ing", "token_id": 1002, "logprob": -0.01}
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 500,
+    "prompt_tokens_details": {
+      "cached_tokens": 200
+    },
+    "completion_tokens": 60,
+    "completion_tokens_details": {
+      "reasoning_tokens": 15
+    },
+    "total_tokens": 560
+  }
+}

@@ -125,6 +125,36 @@ def test_real_repository_passes_under_two_seconds() -> None:
             "R6-PACKAGE-DECOUPLING",
         ),
         (
+            "src/pgcompany/kernel/bad_httpx.py",
+            "import httpx\n",
+            "R6-PACKAGE-DECOUPLING",
+        ),
+        (
+            "src/pgcompany/env_adapters/bad_httpx.py",
+            "import httpx\n",
+            "R6-PACKAGE-DECOUPLING",
+        ),
+        (
+            "src/pgcompany/kernel/bad_core_to_llm.py",
+            "from pgcompany.llm import registry\n",
+            "R6-PACKAGE-DECOUPLING",
+        ),
+        (
+            "src/pgcompany/llm/bad_store.py",
+            "from pgcompany.store import pool\n",
+            "R9-LLM-PURE-TRANSPORT",
+        ),
+        (
+            "src/pgcompany/llm/bad_agents.py",
+            "from pgcompany.agents import env_session\n",
+            "R9-LLM-PURE-TRANSPORT",
+        ),
+        (
+            "src/pgcompany/llm/bad_fastapi.py",
+            "import fastapi\n",
+            "R9-LLM-PURE-TRANSPORT",
+        ),
+        (
             "src/pgcompany/kernel/bad_io.py",
             'from pathlib import Path\nP = Path("docs/contracts/golden.md")\n',
             "R7-NO-GITIGNORED-IO",
@@ -161,6 +191,11 @@ def test_whitelisted_readonly_and_core_imports_are_allowed(tmp_path: Path) -> No
             "from pgcompany.agents.env_session import EnvSession\n"
             "from pgcompany.evaluation import sql_verifier\n"
         ),
+    )
+    _write_py(
+        tmp_path,
+        "src/pgcompany/llm/good_driver.py",
+        "import httpx\nfrom pgcompany.contracts.llm import LLMRequest\n",
     )
     res = _run_checker(tmp_path)
     assert res.returncode == 0, res.stderr

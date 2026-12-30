@@ -46,8 +46,8 @@ jobs:
           import importlib
           import importlib.util
 
-          # Heavy platform packages must NOT leak into [core] or [env]
-          for forbidden in ("fastapi", "uvicorn", "starlette"):
+          # Heavy platform packages and HTTP LLM transport must NOT leak into [core] or [env]
+          for forbidden in ("fastapi", "uvicorn", "starlette", "httpx"):
               assert importlib.util.find_spec(forbidden) is None, f"Unexpected dependency: {forbidden}"
 
           modules = [
@@ -58,6 +58,7 @@ jobs:
               "pgcompany.contracts.evidence",
               "pgcompany.contracts.hashing",
               "pgcompany.contracts.kernel",
+              "pgcompany.contracts.llm",
               "pgcompany.contracts.observation",
               "pgcompany.contracts.retrieval",
               "pgcompany.contracts.tools",

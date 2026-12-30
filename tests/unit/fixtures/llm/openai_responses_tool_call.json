@@ -1,0 +1,38 @@
+{
+  "id": "resp_wire_001",
+  "object": "response",
+  "status": "completed",
+  "model": "gpt-6-luna-2026-09",
+  "output": [
+    {
+      "type": "reasoning",
+      "id": "rs_001",
+      "summary": []
+    },
+    {
+      "type": "function_call",
+      "id": "fc_001",
+      "call_id": "call_read_plan",
+      "name": "read_record",
+      "arguments": "{\"entity_id\":\"doc:meridian_plan\"}"
+    },
+    {
+      "type": "function_call",
+      "id": "fc_002",
+      "call_id": "call_bad_json",
+      "name": "read_record",
+      "arguments": "{\"entity_id\": \"broken"
+    }
+  ],
+  "usage": {
+    "input_tokens": 1200,
+    "input_tokens_details": {
+      "cached_tokens": 800
+    },
+    "output_tokens": 180,
+    "output_tokens_details": {
+      "reasoning_tokens": 120
+    },
+    "total_tokens": 1380
+  }
+}

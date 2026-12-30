@@ -3,6 +3,10 @@ plans/
 docs/
 reports/
 
+# Local environment secrets (never commit real API keys)
+.env*
+!.env.example
+
 # Python virtual environments & tool caches
 .venv/
 __pycache__/

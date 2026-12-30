@@ -21,11 +21,19 @@ dependencies = [
 [project.optional-dependencies]
 core = []
 env = []
+llm = [
+    "httpx>=0.28,<1",
+]
+azure-auth = [
+    "azure-identity>=1.19,<2",
+]
 platform = [
+    "httpx>=0.28,<1",
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
 ]
 dev = [
+    "httpx>=0.28,<1",
     "pytest>=8.3,<9",
     "pytest-socket>=0.7,<1",
     "ruff>=0.8,<1",
@@ -35,6 +43,7 @@ dev = [
 
 [project.scripts]
 pgcompany-config-migrate = "pgcompany.contracts.config:main"
+pgcompany-llm-probe = "pgcompany.llm.probe:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pgcompany"]

@@ -23,6 +23,20 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from pgcompany.contracts._llm_config import (
+    LLMAuthConfig,
+    LLMAuthKind,
+    LLMCacheStyle,
+    LLMConfig,
+    LLMDialect,
+    LLMPricingConfig,
+    LLMProfileCapabilities,
+    LLMProfileConfig,
+    LLMProviderConfig,
+    LLMUrlStyle,
+    MaxTokensField,
+)
+
 CURRENT_CONFIG_SCHEMA_VERSION: int = 2
 MAX_PG_INLINE_BINARY_BYTES: int = 65_536
 _FORBIDDEN_GITIGNORED_ROOTS: frozenset[str] = frozenset({"plans", "docs", "reports"})
@@ -127,6 +141,15 @@ class AppConfig(_StrictModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     company_defaults: CompanyDefaultsConfig = Field(default_factory=CompanyDefaultsConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    llm: LLMConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_live_llm_requires_llm_section(self) -> AppConfig:
+        if self.budget.mode == "live_llm" and self.llm is None:
+            raise ValueError(
+                "budget.mode='live_llm' requires an explicit 'llm' configuration section"
+            )
+        return self
 
 
 def _has_nested_key(data: Mapping[str, Any], path: tuple[str, ...]) -> bool:
@@ -323,6 +346,36 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("  no key renames required")
     return 0
+
+
+__all__ = [
+    "CURRENT_CONFIG_SCHEMA_VERSION",
+    "MAX_PG_INLINE_BINARY_BYTES",
+    "RETIRED_KEY_RENAMES",
+    "AppConfig",
+    "BudgetConfig",
+    "CompanyDefaultsConfig",
+    "ConfigMigrationResult",
+    "ConfigValidationError",
+    "DatabaseConfig",
+    "LLMAuthConfig",
+    "LLMAuthKind",
+    "LLMCacheStyle",
+    "LLMConfig",
+    "LLMDialect",
+    "LLMPricingConfig",
+    "LLMProfileCapabilities",
+    "LLMProfileConfig",
+    "LLMProviderConfig",
+    "LLMUrlStyle",
+    "MaxTokensField",
+    "StorageConfig",
+    "load_config",
+    "main",
+    "migrate_config_dict",
+    "migrate_config_file",
+    "parse_config_dict",
+]
 
 
 if __name__ == "__main__":

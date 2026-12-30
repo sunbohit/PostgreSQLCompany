@@ -1,0 +1,406 @@
+"""Minimal, transparent reference LLM Harness: ``LLMDecisionAdapter`` (TC-11 / Plan 07).
+
+Design philosophy (mini-swe-agent style):
+- Thin, readable, zero magic, and 100% replaceable by any external Agent/RL framework.
+- Strictly obeys ``R2-AGENTS-NO-STORE`` (zero ``store/`` imports) and imports zero ``httpx``
+  (depends ONLY on pure ``pgcompany.contracts.*`` and ``LocalEnvSession``).
+- Enforces strict 3-phase ``Zero-DB-During-LLM`` execution:
+    Phase 1: ``session.reset()`` short READ ONLY PG transaction -> immediately closed.
+    Phase 2: ``await provider.complete(req)`` with ZERO open database connections/transactions.
+    Phase 3: ``session.step()`` short ACID write/read transaction -> immediately closed.
+- Preserves exact multi-tool ``call_id`` pairing, audits malformed JSON ``parse_error`` with
+  bounded retries (never fabricating arguments), and maps ``LLMError`` to ``InfraErrorInfo``
+  so outages/rate-limits/budgets are NEVER misclassified as model failures (SF-10 / OQ-02).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from pgcompany.agents.env_session import LocalEnvSession
+from pgcompany.contracts.branch import BranchScope
+from pgcompany.contracts.llm import (
+    LLMError,
+    LLMMessage,
+    LLMProvider,
+    LLMRequest,
+    LLMToolCall,
+    LLMUsage,
+    ReasoningEffort,
+)
+from pgcompany.contracts.observation import ObservationEnvelope
+from pgcompany.contracts.trajectory import (
+    ActionProposal,
+    InfraErrorInfo,
+    StepOutcome,
+)
+from pgcompany.contracts.verification import StepMode, TaskAnchor
+
+
+@dataclass(frozen=True)
+class ParseErrorRecord:
+    """Faithful audit record for a malformed LLM tool-call JSON payload."""
+
+    turn_number: int
+    call_id: str
+    tool_name: str
+    raw_arguments_json: str
+    error_message: str
+
+
+@dataclass(frozen=True)
+class AdapterCallTelemetry:
+    """Per-call model provenance, usage, and raw output record (TC-11 contract #5)."""
+
+    turn_number: int
+    provider_id: str
+    profile_id: str
+    dialect: str
+    requested_model: str
+    served_model: str
+    stop_reason: str
+    latency_ms: float
+    usage: LLMUsage
+    raw_text: str
+    tool_calls: tuple[LLMToolCall, ...]
+    request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AdapterEpisodeResult:
+    """Structured summary of one ``LLMDecisionAdapter.run_episode()`` execution."""
+
+    final_response: str | None
+    terminated_reason: str
+    calls: tuple[AdapterCallTelemetry, ...]
+    parse_errors: tuple[ParseErrorRecord, ...]
+    step_outcomes: tuple[StepOutcome, ...]
+    infra_error: InfraErrorInfo | None
+
+    @property
+    def total_usage(self) -> LLMUsage:
+        return LLMUsage(
+            input_tokens=sum(c.usage.input_tokens for c in self.calls),
+            cached_tokens=sum(c.usage.cached_tokens for c in self.calls),
+            cache_write_tokens=sum(c.usage.cache_write_tokens for c in self.calls),
+            output_tokens=sum(c.usage.output_tokens for c in self.calls),
+            reasoning_tokens=sum(c.usage.reasoning_tokens for c in self.calls),
+            estimated_cost_usd=round(sum(c.usage.estimated_cost_usd for c in self.calls), 8),
+        )
+
+
+def render_observation_prompt(
+    obs: ObservationEnvelope,
+    task_prompt: str,
+    *,
+    max_records: int = 40,
+) -> str:
+    """Render role-visible ``ObservationEnvelope`` + task prompt with zero hidden columns."""
+    lines: list[str] = [
+        f"Current simulation time: {obs.as_of.isoformat()}",
+        f"Acting principal: {obs.principal_id} (snapshot_seq={obs.snapshot_seq})",
+        "",
+        f"Authorized visible records ({len(obs.records)} total):",
+    ]
+    if not obs.records:
+        lines.append("  (none)")
+    else:
+        for rec in obs.records[:max_records]:
+            parent_note = f" [in {rec.parent_title}]" if rec.parent_title else ""
+            snippet = rec.summary_snippet.replace("\n", " ").strip()
+            lines.append(
+                f"  - {rec.entity_id} (v{rec.version}, {rec.entity_type}, "
+                f"available={rec.available_at.isoformat()}){parent_note}: "
+                f"{rec.title} — {snippet}"
+            )
+        if len(obs.records) > max_records:
+            lines.append(f"  ... ({len(obs.records) - max_records} more records omitted)")
+
+    if obs.memories:
+        lines.append("")
+        lines.append(
+            "Subjective memory notes (non-authoritative; verify against records/receipts):"
+        )
+        for mem in obs.memories[:15]:
+            lines.append(f"  - [{mem.memory_kind}] {mem.content_text}")
+
+    lines.extend(
+        [
+            "",
+            "Use the provided tools (such as read_record) whenever you need full record bodies, "
+            "metadata, or to perform authorized actions. When ready, provide your final response.",
+            "",
+            f"Task:\n{task_prompt}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class LLMDecisionAdapter:
+    """Minimal 3-phase ``EnvSession`` driver backed by any ``LLMProvider`` Protocol."""
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        role: str | None = "actor_default",
+        profile_id: str | None = None,
+        caller_family: str = "agent_turn",
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        pinned: bool | None = None,
+        max_turns: int = 12,
+        max_parse_retries: int = 2,
+    ) -> None:
+        if max_turns < 1:
+            raise ValueError("LLMDecisionAdapter.max_turns must be >= 1")
+        if max_parse_retries < 0:
+            raise ValueError("LLMDecisionAdapter.max_parse_retries must be >= 0")
+        self._provider = provider
+        self._role = role
+        self._profile_id = profile_id
+        self._caller_family = caller_family
+        self._max_output_tokens = max_output_tokens
+        self._temperature = temperature
+        self._reasoning_effort = reasoning_effort
+        self._pinned = pinned
+        self._max_turns = max_turns
+        self._max_parse_retries = max_parse_retries
+
+    async def run_episode(
+        self,
+        session: LocalEnvSession,
+        anchor: TaskAnchor,
+        task_prompt: str,
+        *,
+        branch: BranchScope | None = None,
+        step_mode: StepMode | None = None,
+    ) -> AdapterEpisodeResult:
+        """Execute a complete episode strictly observing ``Zero-DB-During-LLM``."""
+        # Phase 1: short READ ONLY PG transaction inside session.reset() -> closed immediately!
+        obs = await session.reset(anchor, branch=branch, step_mode=step_mode)
+
+        messages: list[LLMMessage] = [
+            LLMMessage(role="user", content=render_observation_prompt(obs, task_prompt))
+        ]
+        calls: list[AdapterCallTelemetry] = []
+        parse_errors: list[ParseErrorRecord] = []
+        step_outcomes: list[StepOutcome] = []
+        consecutive_parse_failures = 0
+
+        for turn_num in range(1, self._max_turns + 1):
+            req = LLMRequest(
+                messages=tuple(messages),
+                system_prefix=session.system_prompt_text,
+                tools=session.visible_tools,
+                role=self._role if self._profile_id is None else None,
+                profile_id=self._profile_id,
+                company_id=anchor.company_id,
+                caller_family=self._caller_family,
+                prefix_cache_key=session.prefix_sha256,
+                max_output_tokens=self._max_output_tokens,
+                temperature=self._temperature,
+                reasoning_effort=self._reasoning_effort,
+                pinned=self._pinned,
+            )
+
+            # Phase 2: ZERO database connections or transactions held during LLM inference!
+            try:
+                resp = await self._provider.complete(req)
+            except LLMError as exc:
+                infra = InfraErrorInfo(
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                    retryable=exc.retryable,
+                )
+                session.record_infra_error(infra)
+                return AdapterEpisodeResult(
+                    final_response=None,
+                    terminated_reason="llm_infra_error",
+                    calls=tuple(calls),
+                    parse_errors=tuple(parse_errors),
+                    step_outcomes=tuple(step_outcomes),
+                    infra_error=infra,
+                )
+
+            calls.append(
+                AdapterCallTelemetry(
+                    turn_number=turn_num,
+                    provider_id=resp.provider_id,
+                    profile_id=resp.profile_id,
+                    dialect=resp.dialect,
+                    requested_model=resp.requested_model,
+                    served_model=resp.served_model,
+                    stop_reason=resp.stop_reason,
+                    latency_ms=resp.latency_ms,
+                    usage=resp.usage,
+                    raw_text=resp.text,
+                    tool_calls=resp.tool_calls,
+                    request_id=resp.request_id,
+                )
+            )
+
+            # Phase 3A: Direct final response (no tool calls)
+            if not resp.tool_calls:
+                outcome = await session.step(
+                    ActionProposal.final_response(
+                        resp.text,
+                        token_ids=resp.token_ids,
+                        logprobs=resp.logprobs,
+                    )
+                )
+                step_outcomes.append(outcome)
+                return AdapterEpisodeResult(
+                    final_response=resp.text,
+                    terminated_reason="final_response",
+                    calls=tuple(calls),
+                    parse_errors=tuple(parse_errors),
+                    step_outcomes=tuple(step_outcomes),
+                    infra_error=outcome.infra_error,
+                )
+
+            # Phase 3B: Validate tool-call JSON payloads; audit & bounded-retry on parse_error
+            bad_calls = [tc for tc in resp.tool_calls if tc.arguments is None]
+            if bad_calls:
+                consecutive_parse_failures += 1
+                for bc in bad_calls:
+                    parse_errors.append(
+                        ParseErrorRecord(
+                            turn_number=turn_num,
+                            call_id=bc.call_id,
+                            tool_name=bc.name,
+                            raw_arguments_json=bc.raw_arguments_json,
+                            error_message=bc.parse_error or "Invalid tool arguments JSON",
+                        )
+                    )
+                messages.append(
+                    LLMMessage(role="assistant", content=resp.text, tool_calls=resp.tool_calls)
+                )
+                # Emit a matching tool message for EVERY call_id to preserve pairing invariant.
+                for tc in resp.tool_calls:
+                    err_payload = {
+                        "status": "parse_error",
+                        "error": (
+                            tc.parse_error
+                            if tc.arguments is None
+                            else "Skipped because a sibling tool call had malformed JSON arguments"
+                        ),
+                    }
+                    messages.append(
+                        LLMMessage(
+                            role="tool",
+                            tool_call_id=tc.call_id,
+                            tool_name=tc.name,
+                            content=json.dumps(err_payload, ensure_ascii=False),
+                        )
+                    )
+                if consecutive_parse_failures > self._max_parse_retries:
+                    infra = InfraErrorInfo(
+                        error_type="LLMToolParseError",
+                        message=(
+                            f"Exceeded max_parse_retries={self._max_parse_retries} "
+                            f"({len(parse_errors)} malformed tool call(s))"
+                        ),
+                        retryable=False,
+                    )
+                    session.record_infra_error(infra)
+                    return AdapterEpisodeResult(
+                        final_response=None,
+                        terminated_reason="parse_error_exhausted",
+                        calls=tuple(calls),
+                        parse_errors=tuple(parse_errors),
+                        step_outcomes=tuple(step_outcomes),
+                        infra_error=infra,
+                    )
+                continue
+
+            # Phase 3C: Execute valid tool calls sequentially via short-lived session.step() txns
+            consecutive_parse_failures = 0
+            messages.append(
+                LLMMessage(role="assistant", content=resp.text, tool_calls=resp.tool_calls)
+            )
+            aborted_infra: InfraErrorInfo | None = None
+            session_stopped = False
+
+            for idx, tc in enumerate(resp.tool_calls):
+                if session_stopped or session.done:
+                    messages.append(
+                        LLMMessage(
+                            role="tool",
+                            tool_call_id=tc.call_id,
+                            tool_name=tc.name,
+                            content='{"status":"skipped","message":"Session already terminated"}',
+                        )
+                    )
+                    continue
+
+                args = tc.arguments
+                if args is None:
+                    raise RuntimeError("Unexpected unparsed tool arguments in execution phase")
+                outcome = await session.step(
+                    ActionProposal.tool_call(
+                        tc.name,
+                        args,
+                        content_text=resp.text if idx == 0 else "",
+                        token_ids=resp.token_ids if idx == 0 else None,
+                        logprobs=resp.logprobs if idx == 0 else None,
+                    )
+                )
+                step_outcomes.append(outcome)
+                tool_text = (
+                    outcome.emitted_turns[-1].content_text
+                    if outcome.emitted_turns
+                    else '{"status":"error","message":"Empty environment response"}'
+                )
+                messages.append(
+                    LLMMessage(
+                        role="tool",
+                        tool_call_id=tc.call_id,
+                        tool_name=tc.name,
+                        content=tool_text,
+                    )
+                )
+                if outcome.infra_error is not None:
+                    aborted_infra = outcome.infra_error
+                    session_stopped = True
+                elif outcome.done:
+                    session_stopped = True
+
+            if aborted_infra is not None:
+                return AdapterEpisodeResult(
+                    final_response=None,
+                    terminated_reason="session_infra_error",
+                    calls=tuple(calls),
+                    parse_errors=tuple(parse_errors),
+                    step_outcomes=tuple(step_outcomes),
+                    infra_error=aborted_infra,
+                )
+            if session_stopped:
+                return AdapterEpisodeResult(
+                    final_response=session.snapshot_state().final_response,
+                    terminated_reason="session_max_steps",
+                    calls=tuple(calls),
+                    parse_errors=tuple(parse_errors),
+                    step_outcomes=tuple(step_outcomes),
+                    infra_error=None,
+                )
+
+        return AdapterEpisodeResult(
+            final_response=session.snapshot_state().final_response,
+            terminated_reason="adapter_max_turns",
+            calls=tuple(calls),
+            parse_errors=tuple(parse_errors),
+            step_outcomes=tuple(step_outcomes),
+            infra_error=None,
+        )
+
+
+__all__ = [
+    "AdapterCallTelemetry",
+    "AdapterEpisodeResult",
+    "LLMDecisionAdapter",
+    "ParseErrorRecord",
+    "render_observation_prompt",
+]

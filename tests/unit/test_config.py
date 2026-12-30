@@ -27,6 +27,11 @@ def test_load_tracked_example_config_matches_schema_defaults() -> None:
     assert cfg.config_version == CURRENT_CONFIG_SCHEMA_VERSION
     assert cfg == defaults
 
+    llm_cfg = load_config(REPO_ROOT / "configs" / "llm.example.yaml")
+    assert llm_cfg.budget.mode == "live_llm"
+    assert llm_cfg.llm is not None
+    assert "actor_default" in llm_cfg.llm.roles
+
 
 def test_top_level_unknown_key_is_strictly_rejected(tmp_path: Path) -> None:
     bad_file = tmp_path / "bad_top.yaml"
@@ -92,6 +97,19 @@ def test_live_llm_mode_requires_explicit_positive_budget_caps() -> None:
             }
         )
 
+    # live_llm mode MUST also declare an explicit llm configuration section (Plan 07 #4)
+    with pytest.raises(ConfigValidationError, match="llm"):
+        parse_config_dict(
+            {
+                "config_version": 2,
+                "budget": {
+                    "mode": "live_llm",
+                    "max_usd_per_company": 10.0,
+                    "max_tokens_per_company": 200_000,
+                },
+            }
+        )
+
     valid = parse_config_dict(
         {
             "config_version": 2,
@@ -100,10 +118,22 @@ def test_live_llm_mode_requires_explicit_positive_budget_caps() -> None:
                 "max_usd_per_company": 10.0,
                 "max_tokens_per_company": 200_000,
             },
+            "llm": {
+                "providers": {
+                    "local": {
+                        "dialect": "openai_chat",
+                        "base_url": "http://127.0.0.1:8000/v1",
+                        "auth": {"kind": "none"},
+                    }
+                },
+                "profiles": {"p1": {"provider": "local", "model": "qwen2.5"}},
+                "roles": {"actor_default": "p1"},
+            },
         }
     )
     assert valid.budget.max_usd_per_company == 10.0
     assert valid.budget.max_tokens_per_company == 200_000
+    assert valid.llm is not None
 
 
 @pytest.mark.parametrize("bad_dir", ["plans/cas", "docs/blobs", "reports/spool"])

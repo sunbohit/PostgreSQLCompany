@@ -1,0 +1,27 @@
+{
+  "id": "msg_wire_001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20260514",
+  "stop_reason": "tool_use",
+  "content": [
+    {
+      "type": "text",
+      "text": "Let me inspect the delivery plan."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_001",
+      "name": "read_record",
+      "input": {
+        "entity_id": "doc:meridian_plan"
+      }
+    }
+  ],
+  "usage": {
+    "input_tokens": 100,
+    "cache_creation_input_tokens": 400,
+    "cache_read_input_tokens": 500,
+    "output_tokens": 80
+  }
+}

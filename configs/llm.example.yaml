@@ -1,0 +1,145 @@
+# Git-tracked example configuration with multi-provider LLM setup (Schema v2).
+# 100% safe for Git: contains ZERO plaintext API keys (references env vars only).
+config_version: 2
+
+database:
+  direct_dsn: "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+  pooled_dsn: "postgresql://pgcompany_app:pgcompany_app_dev@127.0.0.1:6432/pgcompany"
+  idle_in_transaction_timeout_ms: 5000
+  statement_timeout_ms: 15000
+  pool_min_size: 2
+  pool_max_size: 20
+  prepare_threshold: 5
+
+storage:
+  cas_root: ".local-data/cas"
+  max_inline_binary_bytes: 65536
+  log_spool_dir: ".local-data/log_spool"
+  log_spool_max_bytes: 268435456
+
+company_defaults:
+  domain_pack: "knowledge_collab"
+  policy_version: "v1"
+  memory_revocation_mode: "strict_revoke"
+  barrier_timeout_policy: "halt"
+  max_actors_per_company: 500
+
+budget:
+  mode: "live_llm"
+  max_usd_per_company: 5.0
+  max_tokens_per_company: 500000
+
+llm:
+  providers:
+    azure_responses:
+      dialect: "openai_responses"
+      base_url: "https://your-resource.openai.azure.com"
+      url_style: "custom"
+      path_template: "/openai/responses"
+      extra_query_params:
+        api-version: "2025-04-01-preview"
+      timeout_seconds: 60.0
+      total_request_timeout_seconds: 120.0
+      auth:
+        kind: "env_api_key"
+        env_var: "AZURE_OPENAI_API_KEY"
+        header: "api-key"
+        prefix: ""
+
+    openai_direct:
+      dialect: "openai_responses"
+      base_url: "https://api.openai.com/v1"
+      timeout_seconds: 60.0
+      total_request_timeout_seconds: 120.0
+      auth:
+        kind: "env_api_key"
+        env_var: "OPENAI_API_KEY"
+        header: "Authorization"
+        prefix: "Bearer "
+
+    anthropic_direct:
+      dialect: "anthropic_messages"
+      base_url: "https://api.anthropic.com"
+      extra_headers:
+        anthropic-version: "2023-06-01"
+      timeout_seconds: 60.0
+      total_request_timeout_seconds: 120.0
+      auth:
+        kind: "env_api_key"
+        env_var: "ANTHROPIC_API_KEY"
+        header: "x-api-key"
+        prefix: ""
+
+    local_vllm:
+      dialect: "openai_chat"
+      base_url: "http://127.0.0.1:8000/v1"
+      timeout_seconds: 60.0
+      total_request_timeout_seconds: 120.0
+      auth:
+        kind: "none"
+
+    local_embed_tei:
+      dialect: "openai_embeddings"
+      base_url: "http://127.0.0.1:8081/v1"
+      timeout_seconds: 30.0
+      total_request_timeout_seconds: 60.0
+      auth:
+        kind: "none"
+
+  profiles:
+    primary_reasoning:
+      provider: "azure_responses"
+      model: "gpt-5"
+      max_output_tokens: 4096
+      capabilities:
+        supports_tools: true
+        supports_temperature: false
+        reasoning_effort: "medium"
+        cache_style: "implicit_prefix"
+        max_tokens_field: "max_output_tokens"
+      pricing_per_1m_usd:
+        input: 2.0
+        cached_input: 0.5
+        cache_write: 0.0
+        output: 8.0
+      pinned: false
+      fallbacks: []
+
+    judge_strict:
+      provider: "anthropic_direct"
+      model: "claude-sonnet-4-5"
+      max_output_tokens: 2048
+      capabilities:
+        supports_tools: true
+        supports_temperature: true
+        cache_style: "anthropic_explicit"
+      pricing_per_1m_usd:
+        input: 3.0
+        cached_input: 0.3
+        cache_write: 3.75
+        output: 15.0
+      pinned: true
+      fallbacks: []
+
+    local_fast:
+      provider: "local_vllm"
+      model: "qwen2.5-32b-instruct"
+      max_output_tokens: 2048
+      capabilities:
+        supports_tools: true
+        supports_temperature: true
+        cache_style: "implicit_prefix"
+        max_tokens_field: "max_tokens"
+      pinned: false
+      fallbacks: []
+
+    embed_default:
+      provider: "local_embed_tei"
+      model: "BAAI/bge-small-en-v1.5"
+      dimensions: 384
+
+  roles:
+    actor_default: "primary_reasoning"
+    actor_fast: "local_fast"
+    judge: "judge_strict"
+    embedder: "embed_default"

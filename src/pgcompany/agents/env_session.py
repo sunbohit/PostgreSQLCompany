@@ -228,8 +228,41 @@ class LocalEnvSession:
         return self._prefix_sha256
 
     @property
+    def system_prompt_text(self) -> str:
+        return self._turns[0].content_text if self._turns else ""
+
+    @property
     def visible_tools(self) -> tuple[ToolShellSpec, ...]:
         return self._visible_tools
+
+    @property
+    def done(self) -> bool:
+        return self._done
+
+    def record_infra_error(
+        self,
+        infra: InfraErrorInfo,
+        *,
+        tool_name: str | None = None,
+    ) -> TurnRecord:
+        """Record an out-of-band infrastructure fault (e.g. LLM timeout/rate-limit/budget)."""
+        anchor = self._require_active()
+        self._had_infra_error = True
+        self._last_infra_error = infra
+        self._done = True
+        err_turn = TurnRecord(
+            turn_index=len(self._turns),
+            producer="env_returned",
+            role="tool",
+            content_text=f"Infrastructure error ({infra.error_type}): {infra.message}",
+            tool_name=tool_name,
+            tool_receipt=None,
+            infra_error=infra,
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+        )
+        self._turns.append(err_turn)
+        return err_turn
 
     @property
     def turns(self) -> tuple[TurnRecord, ...]:
