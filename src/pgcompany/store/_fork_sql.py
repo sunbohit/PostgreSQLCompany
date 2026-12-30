@@ -58,9 +58,45 @@ SELECT %s,
        %s,
        now()
   FROM actors a
-  LEFT JOIN combined c ON c.actor_id = a.actor_id
+  LEFT JOIN combined c
+    ON c.actor_id = a.actor_id
+   AND a.is_active = TRUE
  WHERE a.company_id = %s
  GROUP BY a.actor_id
+"""
+
+HAS_LATE_ACL_CHANGES_SQL = """
+SELECT (
+    EXISTS (
+        SELECT 1 FROM group_memberships
+         WHERE company_id = %s AND commit_seq > %s
+    )
+    OR EXISTS (
+        SELECT 1 FROM actors
+         WHERE company_id = %s
+           AND (profile_json ? 'departed_at_seq')
+           AND (profile_json->>'departed_at_seq')::bigint > %s
+    )
+)
+"""
+
+COPY_ACTORS_SQL = """
+INSERT INTO actors
+SELECT %s, actor_id, actor_kind, display_name, role_title, timezone,
+       work_schedule_json,
+       CASE
+           WHEN (profile_json ? 'departed_at_seq')
+            AND (profile_json->>'departed_at_seq')::bigint > %s
+           THEN profile_json - 'departed_at_seq' - 'departed_at_time'
+           ELSE profile_json
+       END,
+       CASE
+           WHEN (profile_json ? 'departed_at_seq')
+            AND (profile_json->>'departed_at_seq')::bigint > %s
+           THEN TRUE
+           ELSE is_active
+       END
+  FROM actors WHERE company_id = %s
 """
 
 SELECT_PARENT_RESERVATIONS_SQL = """

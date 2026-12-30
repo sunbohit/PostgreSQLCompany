@@ -145,7 +145,7 @@ def sample_enterprise_structures(
         raise ValueError("start_time must be timezone-aware")
     horizon_end = t0 + timedelta(days=b.horizon_days)
 
-    lhs = _lhs_unit_samples(root_seed, count, dims=6)
+    lhs = _lhs_unit_samples(root_seed, count, dims=8)
     samples: list[EnterpriseStructureSample] = []
 
     for idx, u in enumerate(lhs):
@@ -153,10 +153,10 @@ def sample_enterprise_structures(
         internal_n = _interp_int(u[0], *b.internal_size_range)
         depth = min(internal_n, _interp_int(u[1], *b.hierarchy_depth_range))
         ext_n = _interp_int(u[2], *b.external_count_range)
-        vis_posture: VisibilityPosture = _pick_cat(u[1], b.visibility_postures)
-        tz_spread: TimezoneSpread = _pick_cat(u[2], b.timezone_spreads)
-        target_load = _interp_float(u[3], *b.target_load_ratio_range)
-        domain_pack = _pick_cat(u[5], b.domain_packs)
+        vis_posture: VisibilityPosture = _pick_cat(u[3], b.visibility_postures)
+        tz_spread: TimezoneSpread = _pick_cat(u[4], b.timezone_spreads)
+        target_load = _interp_float(u[5], *b.target_load_ratio_range)
+        domain_pack = _pick_cat(u[6], b.domain_packs)
         tz_pool = _TZ_POOLS[tz_spread]
 
         # Build acyclic reporting tree of exact depth across internal_n actors
@@ -215,7 +215,7 @@ def sample_enterprise_structures(
                         daily_meeting_overhead_minutes=60.0,
                     ),
                     work_conventions=WorkConventionsSpec(
-                        written_documentation_bias="high" if u[4] >= 0.5 else "medium",
+                        written_documentation_bias="high" if u[7] >= 0.5 else "medium",
                         communication_cadence=conventions_cadences[i % 3],
                         reporting_detail=conventions_details[(i + idx) % 3],
                         compliance_conservatism="strict"

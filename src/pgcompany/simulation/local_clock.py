@@ -206,10 +206,18 @@ class ActorLocalClock:
         cadence: RoutineCadenceSpec,
         start_utc: datetime,
         end_utc: datetime,
+        *,
+        series_origin: datetime | None = None,
     ) -> tuple[datetime, ...]:
-        """Enumerate deterministic UTC trigger timestamps for ``cadence`` in ``[start, end]``."""
+        """Enumerate deterministic UTC trigger timestamps for ``cadence`` in ``[start, end]``.
+
+        When ``series_origin`` is provided, ``biweekly`` even/odd calendar-week parity stays
+        pinned to ``series_origin`` across crash restarts instead of drifting to ``start_utc``.
+        """
         if start_utc.tzinfo is None or end_utc.tzinfo is None:
             raise ValueError("start_utc and end_utc must be timezone-aware")
+        if series_origin is not None and series_origin.tzinfo is None:
+            raise ValueError("series_origin must be timezone-aware")
         s_all = start_utc.astimezone(UTC)
         e_all = end_utc.astimezone(UTC)
         if e_all < s_all:
@@ -218,7 +226,9 @@ class ActorLocalClock:
         target_t = _parse_hhmm(cadence.local_time)
         first_day = s_all.astimezone(self.tz).date() - timedelta(days=1)
         last_day = e_all.astimezone(self.tz).date() + timedelta(days=1)
-        anchor_day = s_all.astimezone(self.tz).date()
+        anchor_src = series_origin.astimezone(UTC) if series_origin is not None else s_all
+        anchor_day = anchor_src.astimezone(self.tz).date()
+        anchor_monday = anchor_day - timedelta(days=anchor_day.weekday())
 
         occurrences: list[datetime] = []
         cur_day = first_day
@@ -231,7 +241,8 @@ class ActorLocalClock:
                 matches_freq = cur_day.weekday() == target_wd
             elif cadence.frequency == "biweekly":
                 target_wd = cadence.weekday if cadence.weekday is not None else min(self.workdays)
-                week_delta = (cur_day - anchor_day).days // 7
+                cur_monday = cur_day - timedelta(days=cur_day.weekday())
+                week_delta = (cur_monday - anchor_monday).days // 7
                 matches_freq = cur_day.weekday() == target_wd and (week_delta % 2 == 0)
             elif cadence.frequency == "monthly":
                 target_dom = cadence.day_of_month if cadence.day_of_month is not None else 1

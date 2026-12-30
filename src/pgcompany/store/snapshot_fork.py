@@ -481,13 +481,8 @@ def _fork_company_once(
             )
 
         cur.execute(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM group_memberships
-                 WHERE company_id = %s AND commit_seq > %s
-            )
-            """,
-            (resolved_parent, resolved_seq),
+            _fork_sql.HAS_LATE_ACL_CHANGES_SQL,
+            (resolved_parent, resolved_seq, resolved_parent, resolved_seq),
         )
         has_late_group_changes = bool((cur.fetchone() or (False,))[0])
 
@@ -548,13 +543,8 @@ def _fork_company_once(
 
         with conn.pipeline():
             cur.execute(
-                """
-                INSERT INTO actors
-                SELECT %s, actor_id, actor_kind, display_name, role_title, timezone,
-                       work_schedule_json, profile_json, is_active
-                  FROM actors WHERE company_id = %s
-                """,
-                (new_wid, resolved_parent),
+                _fork_sql.COPY_ACTORS_SQL,
+                (new_wid, resolved_seq, resolved_seq, resolved_parent),
             )
             cur.execute(
                 """

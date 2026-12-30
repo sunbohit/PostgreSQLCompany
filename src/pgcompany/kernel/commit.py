@@ -26,7 +26,11 @@ from pgcompany.contracts.kernel import (
     UnsupportedBranchError,
 )
 from pgcompany.contracts.observation import MemoryRevocationMode
-from pgcompany.kernel.acl import invalidate_revoked_entity_memories, record_group_membership
+from pgcompany.kernel.acl import (
+    invalidate_revoked_entity_memories,
+    record_group_membership,
+    revoke_actor_acl,
+)
 from pgcompany.kernel.reservations import cancel_reservations, reserve_resources
 from pgcompany.store import kernel_repo
 
@@ -107,6 +111,15 @@ def commit_command(
                 available_at=gmw.available_at,
                 is_active=gmw.is_active,
                 role_in_group=gmw.role_in_group,
+                memory_revocation_mode=memory_revocation_mode,
+            )
+        for revoked_aid in command.revoked_actor_ids:
+            revoke_actor_acl(
+                cur,
+                company_id=command.company_id,
+                actor_id=revoked_aid,
+                commit_seq=commit_seq,
+                effective_at=command.occurred_at,
                 memory_revocation_mode=memory_revocation_mode,
             )
         # OQ-01 write-time invalidation: in strict_revoke mode, atomically invalidate

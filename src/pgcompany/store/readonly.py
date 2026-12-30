@@ -155,13 +155,25 @@ def fetch_historical_principal_tokens(
     recipient snapshots on each message).
     """
     cur.execute(
-        "SELECT actor_kind FROM actors WHERE company_id = %s AND actor_id = %s",
+        "SELECT actor_kind, is_active, profile_json "
+        "FROM actors WHERE company_id = %s AND actor_id = %s",
         (company_id, principal_id),
     )
     actor_row = cur.fetchone()
     if actor_row is None:
         return ()
     actor_kind = str(actor_row[0])
+    is_active = bool(actor_row[1])
+    profile = actor_row[2] if isinstance(actor_row[2], dict) else {}
+    dep_seq_raw = profile.get("departed_at_seq")
+    dep_time_raw = profile.get("departed_at_time")
+    if dep_seq_raw is not None:
+        dep_seq = int(dep_seq_raw)
+        dep_time = datetime.fromisoformat(str(dep_time_raw)) if dep_time_raw else None
+        if snapshot_seq >= dep_seq and (dep_time is None or as_of >= dep_time):
+            return ()
+    elif not is_active:
+        return ()
 
     keys = [principal_id]
     if actor_kind == "internal":

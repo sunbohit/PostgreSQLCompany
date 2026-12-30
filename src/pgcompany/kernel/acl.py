@@ -169,13 +169,30 @@ def refresh_principal_token_set(
 ) -> tuple[int, ...]:
     """Recompute and persist live ``principal_token_sets`` for ``principal_id`` (cycle-safe)."""
     cur.execute(
-        "SELECT actor_kind FROM actors WHERE company_id = %s AND actor_id = %s",
+        "SELECT actor_kind, is_active FROM actors WHERE company_id = %s AND actor_id = %s",
         (company_id, principal_id),
     )
     actor_row = cur.fetchone()
     if actor_row is None:
         return ()
     actor_kind = str(actor_row[0])
+    is_active = bool(actor_row[1])
+    if not is_active:
+        cur.execute(
+            """
+            INSERT INTO principal_token_sets (
+                company_id, principal_id, token_ids, policy_seq, updated_at
+            )
+            VALUES (%s, %s, %s, %s, now())
+            ON CONFLICT (company_id, principal_id)
+            DO UPDATE SET
+                token_ids = '{}'::int4[],
+                policy_seq = GREATEST(principal_token_sets.policy_seq + 1, EXCLUDED.policy_seq),
+                updated_at = now()
+            """,
+            (company_id, principal_id, [], policy_seq),
+        )
+        return ()
 
     keys = [principal_id]
     if actor_kind == "internal":
@@ -394,6 +411,56 @@ def record_group_membership(
                 commit_seq=commit_seq,
                 effective_at=available_at,
             )
+
+
+def revoke_actor_acl(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    actor_id: str,
+    commit_seq: int,
+    effective_at: datetime,
+    memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
+) -> int:
+    """Offboard ``actor_id`` atomically: deactivate, clear all live tokens (incl. ``@internal``),
+    stamp bitemporal departure metadata, and apply ``strict_revoke`` memory invalidation."""
+    cur.execute(
+        """
+        UPDATE actors
+           SET is_active = FALSE,
+               profile_json = COALESCE(profile_json, '{}'::jsonb) || jsonb_build_object(
+                   'departed_at_seq', %s::bigint,
+                   'departed_at_time', %s::text
+               )
+         WHERE company_id = %s
+           AND actor_id = %s
+        """,
+        (commit_seq, effective_at.isoformat(), company_id, actor_id),
+    )
+    cur.execute(
+        """
+        INSERT INTO principal_token_sets (
+            company_id, principal_id, token_ids, policy_seq, updated_at
+        )
+        VALUES (%s, %s, %s, %s, now())
+        ON CONFLICT (company_id, principal_id)
+        DO UPDATE SET
+            token_ids = '{}'::int4[],
+            policy_seq = GREATEST(principal_token_sets.policy_seq + 1, EXCLUDED.policy_seq),
+            updated_at = now()
+        """,
+        (company_id, actor_id, [], commit_seq),
+    )
+    if memory_revocation_mode == "strict_revoke":
+        return invalidate_actor_memories_for_lost_access(
+            cur,
+            company_id=company_id,
+            actor_id=actor_id,
+            current_tokens=(),
+            commit_seq=commit_seq,
+            effective_at=effective_at,
+        )
+    return 0
 
 
 def freeze_mail_group_recipient_tokens(

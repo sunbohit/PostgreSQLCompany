@@ -228,7 +228,9 @@ def bootstrap_company(
                 )
             )
         for rt in spec.routines:
-            occs = actor_clocks[rt.owner_id].iter_routine_occurrences(rt.cadence, t0, horizon_end)
+            occs = actor_clocks[rt.owner_id].iter_routine_occurrences(
+                rt.cadence, t0, horizon_end, series_origin=t0
+            )
             ob_writes.append(
                 ObligationWrite(
                     obligation_id=rt.obligation_id,
@@ -306,6 +308,7 @@ def bootstrap_company(
                 actor_clocks=actor_clocks,
                 window_start=t0,
                 window_end=horizon_end,
+                series_origin=t0,
             )
             sched_arrivals = schedule_arrival_flows(
                 cur,

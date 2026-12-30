@@ -254,6 +254,7 @@ class KernelCommand:
     reservations: tuple[ReservationSpec, ...] = ()
     cancel_reservation_ids: tuple[UUID, ...] = ()
     group_membership_writes: tuple[GroupMembershipWrite, ...] = ()
+    revoked_actor_ids: tuple[str, ...] = ()
     scheduled_events: tuple[ScheduledEventWrite, ...] = ()
     complete_scheduled_dedup_tokens: tuple[str, ...] = ()
     sim_cost_minutes: float = 0.0
@@ -270,6 +271,9 @@ class KernelCommand:
         _require_aware(self.occurred_at, "KernelCommand.occurred_at")
         if not self.events:
             raise ValueError("KernelCommand must declare at least one EventSpec")
+        for aid in self.revoked_actor_ids:
+            if not aid.strip():
+                raise ValueError("KernelCommand.revoked_actor_ids must contain non-empty strings")
 
         seen_ids: set[str] = set()
         for ew in self.entity_writes:
@@ -304,6 +308,7 @@ class KernelCommand:
                 "reservations": self.reservations,
                 "cancel_reservation_ids": self.cancel_reservation_ids,
                 "group_membership_writes": self.group_membership_writes,
+                "revoked_actor_ids": self.revoked_actor_ids,
                 "scheduled_events": self.scheduled_events,
                 "complete_scheduled_dedup_tokens": self.complete_scheduled_dedup_tokens,
                 "sim_cost_minutes": self.sim_cost_minutes,

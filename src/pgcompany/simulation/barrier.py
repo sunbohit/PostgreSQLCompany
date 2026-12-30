@@ -64,7 +64,7 @@ from pgcompany.simulation._barrier_deciders import (
     render_barrier_activation_prompt,
 )
 from pgcompany.simulation.observe import observe, observe_actor_obligations
-from pgcompany.store import sim_queue_repo
+from pgcompany.store import bootstrap_repo, sim_queue_repo
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
 
@@ -444,6 +444,18 @@ class DecisionBarrier:
                         completed_commit_seq=last_ev_seq,
                         allowed_states=self._allowed_states,
                     )
+                    if ev.event_kind == "routine_check" and any(
+                        r.status in ("committed", "scheduled") for r in ev_records
+                    ):
+                        rt_ob_id = str(ev.payload.get("obligation_id") or "")
+                        if rt_ob_id:
+                            bootstrap_repo.increment_routine_cycles_completed(
+                                cur,
+                                company_id=self._company_id,
+                                obligation_id=rt_ob_id,
+                                completed_at=barrier_time,
+                                commit_seq=last_ev_seq,
+                            )
 
                 on_committed = getattr(self._decider, "on_barrier_committed", None)
                 if callable(on_committed):

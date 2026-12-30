@@ -356,24 +356,149 @@ def update_routine_cadence_state(
     )
 
 
-def mark_obligation_missed_if_open(
+def increment_routine_cycles_completed(
     cur: psycopg.Cursor[Any],
     *,
     company_id: UUID,
     obligation_id: str,
+    completed_at: datetime,
+    commit_seq: int | None = None,
 ) -> bool:
+    """Atomically increment ``cadence_json.cycles_completed`` on a recurring Routine."""
     cur.execute(
         """
         UPDATE obligations
-           SET state = 'missed',
+           SET cadence_json = COALESCE(cadence_json, '{}'::jsonb) || jsonb_build_object(
+                   'cycles_completed',
+                   COALESCE((cadence_json->>'cycles_completed')::int, 0) + 1,
+                   'last_completed_at', %s::text,
+                   'last_completed_commit_seq', %s::bigint
+               ),
                updated_at = now()
          WHERE company_id = %s
            AND obligation_id = %s
-           AND state IN ('open', 'waiting')
+           AND obligation_kind = 'routine'
+        """,
+        (completed_at.isoformat(), commit_seq, company_id, obligation_id),
+    )
+    return int(cur.rowcount) > 0
+
+
+def fetch_obligation_by_id(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    obligation_id: str,
+) -> ObligationLedgerEntry | None:
+    """Fetch a single obligation row by ``(company_id, obligation_id)``."""
+    cur.execute(
+        """
+        SELECT obligation_id, owner_id, requester_id, source_entity_id,
+               obligation_kind, state, due_at, required_artifact,
+               witness_commit_seq, cadence_json
+          FROM obligations
+         WHERE company_id = %s
+           AND obligation_id = %s
         """,
         (company_id, obligation_id),
     )
-    return int(cur.rowcount) > 0
+    r = cur.fetchone()
+    if r is None:
+        return None
+    return ObligationLedgerEntry(
+        obligation_id=str(r[0]),
+        owner_id=str(r[1]),
+        requester_id=str(r[2]),
+        source_entity_id=str(r[3]),
+        obligation_kind=cast(ObligationKind, str(r[4])),
+        state=str(r[5]),
+        due_at=r[6],
+        required_artifact=str(r[7]) if r[7] is not None else None,
+        witness_commit_seq=int(r[8]) if r[8] is not None else None,
+        cadence=dict(r[9]) if isinstance(r[9], dict) else {},
+    )
+
+
+def fetch_charter_entity_id(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+) -> str:
+    """Return the company's charter ``entity_id`` (falling back to ``'doc:org_charter'``)."""
+    cur.execute(
+        """
+        SELECT entity_id
+          FROM entity_versions
+         WHERE company_id = %s
+           AND entity_type = 'charter'
+           AND superseded_seq IS NULL
+           AND is_deleted = FALSE
+         ORDER BY commit_seq ASC
+         LIMIT 1
+        """,
+        (company_id,),
+    )
+    row = cur.fetchone()
+    return str(row[0]) if row is not None else "doc:org_charter"
+
+
+def fetch_active_reporting_map(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+) -> dict[str, str]:
+    """Return live active ``reports_to`` map ``src_actor_id -> dst_manager_id``."""
+    cur.execute(
+        """
+        SELECT src_entity_id, dst_entity_id
+          FROM entity_edges
+         WHERE company_id = %s
+           AND edge_kind = 'reports_to'
+           AND superseded_seq IS NULL
+           AND is_active = TRUE
+         ORDER BY src_entity_id ASC
+        """,
+        (company_id,),
+    )
+    return {str(r[0]): str(r[1]) for r in cur.fetchall()}
+
+
+def fetch_snapshot_as_of_clock(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    snapshot_seq: int,
+    fallback_clock: datetime,
+) -> datetime:
+    """Resolve the authoritative simulation clock corresponding to ``snapshot_seq``."""
+    cur.execute(
+        """
+        SELECT sim_clock
+          FROM company_snapshots
+         WHERE company_id = %s
+           AND snapshot_seq = %s
+         ORDER BY created_at DESC
+         LIMIT 1
+        """,
+        (company_id, snapshot_seq),
+    )
+    srow = cur.fetchone()
+    if srow is not None and srow[0] is not None:
+        return cast(datetime, srow[0])
+
+    cur.execute(
+        """
+        SELECT MAX(occurred_at)
+          FROM events
+         WHERE company_id = %s
+           AND commit_seq <= %s
+        """,
+        (company_id, snapshot_seq),
+    )
+    erow = cur.fetchone()
+    if erow is not None and erow[0] is not None:
+        return cast(datetime, erow[0])
+    return fallback_clock
 
 
 def query_delivery_metrics(
@@ -462,7 +587,12 @@ def clear_stale_continuation_queue_and_reservations(
     new_start_time: datetime,
 ) -> tuple[int, int]:
     """Purge obsolete pre-start & old-period work-supply queue rows while keeping valid future
-    long-action completion events (e.g. pre-booked next-quarter meetings)."""
+    long-action completion events AND preserving historical Q1 ``resource_reservations`` intact.
+
+    Historical Q1 reservations with ``upper(occupied_range) <= new_start_time`` NEVER overlap
+    Q2 ``[start, end)`` bookings under PostgreSQL ``tstzrange`` GiST exclusion, so we preserve
+    them unmodified for full historical audit fidelity.
+    """
     cur.execute(
         """
         DELETE FROM sim_event_queue
@@ -488,18 +618,7 @@ def clear_stale_continuation_queue_and_reservations(
         ),
     )
     cleared_events = int(cur.rowcount)
-    cur.execute(
-        """
-        UPDATE resource_reservations
-           SET is_active = FALSE
-         WHERE company_id = %s
-           AND is_active = TRUE
-           AND upper(occupied_range) <= %s
-        """,
-        (company_id, new_start_time),
-    )
-    expired_res = int(cur.rowcount)
-    return cleared_events, expired_res
+    return cleared_events, 0
 
 
 def count_actors_by_kind(

@@ -29,7 +29,10 @@ from pgcompany.simulation._bootstrap_validate import (
     render_actor_role_brief,
     validate_bootstrap_spec,
 )
-from pgcompany.simulation.arrivals import render_external_arrival_prompt
+from pgcompany.simulation.arrivals import (
+    render_external_arrival_prompt,
+    render_notice_template,
+)
 from pgcompany.simulation.local_clock import ActorLocalClock
 from pgcompany.simulation.work_supply import compute_company_capacity_report
 
@@ -417,3 +420,61 @@ def test_six_axis_lhs_enterprise_sampler_and_externalized_tc15_prompts() -> None
     assert "Claire Bennett" in ext_text
     assert "120 simulated minutes" in ext_text
     assert "send_message" in ext_text
+
+
+def test_lhs_sampler_true_orthogonality_across_30_samples() -> None:
+    """P1-1 regression: every sampled axis must occupy its own LHS coordinate (zero reuse)."""
+    samples = sample_enterprise_structures(
+        root_seed="orthogonality-probe-30",
+        count=30,
+        bounds=SamplingBounds(
+            internal_size_range=(6, 18),
+            hierarchy_depth_range=(2, 4),
+            external_count_range=(1, 4),
+            horizon_days=3,
+        ),
+    )
+    depth_vis_pairs = {(s.hierarchy_depth, s.visibility_posture) for s in samples}
+    ext_tz_pairs = {(s.external_count, s.timezone_spread) for s in samples}
+
+    # Previously u[1] coupled depth<->visibility (3/9 pairs) and u[2] coupled ext<->tz (6/12 pairs)
+    assert len(depth_vis_pairs) >= 7, f"Axis collision on depth/visibility: {depth_vis_pairs}"
+    assert len(ext_tz_pairs) >= 9, f"Axis collision on external/timezone: {ext_tz_pairs}"
+
+
+def test_biweekly_routine_series_origin_no_drift_and_safe_notice_template_braces() -> None:
+    """P2-1 & P1-5b regressions: pinned biweekly week parity + literal JSON braces in notices."""
+    clk = ActorLocalClock.from_schedule(
+        WorkScheduleSpec(timezone="UTC", shift_start="09:00", shift_end="17:00")
+    )
+    cadence = RoutineCadenceSpec(frequency="biweekly", local_time="10:00", weekday=0)
+    origin = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)  # Monday
+    day8_recovery = datetime(2026, 11, 9, 8, 0, tzinfo=UTC)  # Odd Monday
+    horizon = datetime(2026, 12, 1, 17, 0, tzinfo=UTC)
+
+    full_dates = [
+        dt.date().isoformat()
+        for dt in clk.iter_routine_occurrences(cadence, origin, horizon, series_origin=origin)
+    ]
+    assert full_dates == ["2026-11-02", "2026-11-16", "2026-11-30"]
+
+    recovered_dates = [
+        dt.date().isoformat()
+        for dt in clk.iter_routine_occurrences(
+            cadence, day8_recovery, horizon, series_origin=origin
+        )
+    ]
+    assert recovered_dates == ["2026-11-16", "2026-11-30"]
+
+    # Safe single-pass substitution: literal JSON braces & nested placeholders never raise KeyError
+    rendered = render_notice_template(
+        '{"svc":"billing","raw":{unmapped}} {title} (#{occurrence}): {brief}',
+        {
+            "title": "Outage",
+            "occurrence": "3",
+            "brief": '{"detail": "{title}", "code": 500}',
+        },
+    )
+    assert rendered == (
+        '{"svc":"billing","raw":{unmapped}} Outage (#3): {"detail": "{title}", "code": 500}'
+    )

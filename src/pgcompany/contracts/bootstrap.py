@@ -344,6 +344,7 @@ class ContinuationSpec(_StrictBootstrapModel):
     horizon_end: datetime
     root_seed: str | None = None
     org_holidays: tuple[date, ...] = Field(default=())
+    inherit_parent_arrival_flows: bool = False
     delta: ContinuationDelta = Field(default_factory=ContinuationDelta)
 
     @field_validator("start_time", "horizon_end")

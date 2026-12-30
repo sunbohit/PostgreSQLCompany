@@ -20,7 +20,8 @@ Core invariants:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -48,9 +49,18 @@ from pgcompany.prompts import render_prompt
 from pgcompany.simulation.barrier import ConnFactory
 from pgcompany.simulation.rng import NamedRNGRegistry
 from pgcompany.simulation.scheduler import PhaseEventHandler
-from pgcompany.store import bootstrap_repo, sim_queue_repo
+from pgcompany.store import bootstrap_repo, kernel_repo, sim_queue_repo
 
 _MAX_PLANNED_OCCURRENCES_SAFETY: int = 10_000
+_NOTICE_VAR_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+def render_notice_template(template: str, variables: Mapping[str, str]) -> str:
+    """Single-pass safe substitution for arrival templates (preserves literal JSON ``{braces}``)."""
+    return _NOTICE_VAR_RE.sub(
+        lambda m: variables[m.group(1)] if m.group(1) in variables else m.group(0),
+        template,
+    )
 
 
 @dataclass(frozen=True)
@@ -268,6 +278,56 @@ def build_arrival_phase2_handler(
         ob_id = f"ob:arrival:{flow_id}:{occ_idx:05d}"
 
         if channel == "external_written":
+            due_dt = datetime.fromisoformat(str(deadline_iso)) if deadline_iso else None
+            if due_dt is not None and recipients:
+                with conn_factory() as conn:
+                    with conn.transaction(), conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT current_commit_seq FROM companies WHERE company_id = %s",
+                            (ev.company_id,),
+                        )
+                        srow = cur.fetchone()
+                        obs_seq = int(srow[0]) if srow else 0
+                        charter_eid = bootstrap_repo.fetch_charter_entity_id(
+                            cur, company_id=ev.company_id
+                        )
+                    ob_cmd = KernelCommand(
+                        company_id=ev.company_id,
+                        command_id=f"ext_arrival_ob:{flow_id}:{occ_idx:05d}",
+                        worker_epoch=worker_epoch,
+                        actor_id=sender_id,
+                        actor_kind="external",
+                        origin_kind="external_arrival",
+                        observed_seq=obs_seq,
+                        occurred_at=ev.scheduled_time,
+                        tool_name="external_written_arrival",
+                        expected_versions={},
+                        obligation_writes=(
+                            ObligationWrite(
+                                obligation_id=ob_id,
+                                owner_id=recipients[0],
+                                requester_id=sender_id,
+                                source_entity_id=charter_eid,
+                                obligation_kind="task",
+                                state="open",
+                                due_at=due_dt,
+                                required_artifact=f"Respond to {title} (#{occ_idx})",
+                            ),
+                        ),
+                        events=(
+                            EventSpec(
+                                event_type="external_arrival_scheduled",
+                                payload={
+                                    "flow_id": flow_id,
+                                    "occurrence_index": occ_idx,
+                                    "obligation_id": ob_id,
+                                },
+                            ),
+                        ),
+                        is_measurable_act=False,
+                    )
+                    commit_command(conn, ob_cmd)
+
             with conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
                 cur.execute(
                     "SELECT display_name, role_title FROM actors "
@@ -333,6 +393,9 @@ def build_arrival_phase2_handler(
                         )
                         srow = cur.fetchone()
                         obs_seq = int(srow[0]) if srow else 0
+                        charter_eid = bootstrap_repo.fetch_charter_entity_id(
+                            cur, company_id=ev.company_id
+                        )
                     cmd = KernelCommand(
                         company_id=ev.company_id,
                         command_id=f"venue_arrival:{flow_id}:{occ_idx:05d}",
@@ -349,7 +412,7 @@ def build_arrival_phase2_handler(
                                 obligation_id=ob_id,
                                 owner_id=recipients[0],
                                 requester_id=sender_id,
-                                source_entity_id="doc:org_charter",
+                                source_entity_id=charter_eid,
                                 obligation_kind="task",
                                 state="open",
                                 due_at=due_dt,
@@ -402,8 +465,9 @@ def build_arrival_phase2_handler(
         # channel == "system_notice": explicit system channel (origin_kind='system')
         subj_tpl = str(p.get("subject_template") or "[System Notice] {title} (#{occurrence})")
         body_tpl = str(p.get("body_template") or "{brief}")
-        subject = subj_tpl.format(title=title, occurrence=occ_idx, brief=brief)
-        body_text = body_tpl.format(title=title, occurrence=occ_idx, brief=brief)
+        tpl_vars = {"title": title, "occurrence": str(occ_idx), "brief": brief}
+        subject = render_notice_template(subj_tpl, tpl_vars)
+        body_text = render_notice_template(body_tpl, tpl_vars)
         notice_eid = f"notice:{flow_id}:{occ_idx:05d}"
 
         with conn_factory() as conn:
@@ -510,19 +574,91 @@ def build_arrival_phase2_handler(
     return _handle
 
 
+def expire_arrival_obligation_if_open(
+    conn: psycopg.Connection[Any],
+    *,
+    company_id: UUID,
+    worker_epoch: int,
+    obligation_id: str,
+    occurred_at: datetime,
+) -> int | None:
+    """Transition an ``open``/``waiting`` arrival obligation to ``missed`` via ``commit_command``.
+
+    Enforces ``worker_epoch`` storage-level fencing and writes ``witness_commit_seq`` +
+    ``events`` so historical bitemporal ``observe_actor_obligations()`` slices prior to
+    ``occurred_at`` roll back accurately to ``open``.
+    """
+    with conn.transaction(), conn.cursor() as cur:
+        kernel_repo.lock_company_and_verify_epoch(
+            cur,
+            company_id=company_id,
+            worker_epoch=worker_epoch,
+            allowed_states=("running", "initializing"),
+        )
+        cur.execute(
+            "SELECT current_commit_seq FROM companies WHERE company_id = %s",
+            (company_id,),
+        )
+        crow = cur.fetchone()
+        obs_seq = int(crow[0]) if crow is not None else 0
+        ob = bootstrap_repo.fetch_obligation_by_id(
+            cur, company_id=company_id, obligation_id=obligation_id
+        )
+        if ob is None or ob.state not in ("open", "waiting"):
+            return None
+
+    cmd = KernelCommand(
+        company_id=company_id,
+        command_id=f"arrival_expire:{obligation_id}",
+        worker_epoch=worker_epoch,
+        actor_id="system",
+        actor_kind="system",
+        origin_kind="system",
+        observed_seq=obs_seq,
+        occurred_at=occurred_at,
+        tool_name="expire_arrival_obligation",
+        expected_versions={},
+        obligation_writes=(
+            ObligationWrite(
+                obligation_id=ob.obligation_id,
+                owner_id=ob.owner_id,
+                requester_id=ob.requester_id,
+                source_entity_id=ob.source_entity_id,
+                obligation_kind=ob.obligation_kind,
+                state="missed",
+                due_at=ob.due_at,
+                required_artifact=ob.required_artifact,
+                close_with_witness=True,
+                cadence=ob.cadence or None,
+            ),
+        ),
+        events=(
+            EventSpec(
+                event_type="arrival_obligation_missed",
+                payload={"obligation_id": ob.obligation_id, "owner_id": ob.owner_id},
+            ),
+        ),
+        is_measurable_act=False,
+    )
+    receipt = commit_command(conn, cmd)
+    return receipt.commit_seq
+
+
 def build_arrival_deadline_phase0_handler() -> PhaseEventHandler:
-    """Create the ``phase=0`` handler expiring unanswered arrivals to ``missed``."""
+    """Create the ``phase=0`` handler expiring unanswered arrivals to ``missed`` atomically."""
 
     def _handle(conn_factory: ConnFactory, ev: SimEvent, worker_epoch: int) -> int | None:
-        _ = worker_epoch
         ob_id = str(ev.payload.get("obligation_id") or "")
         if not ob_id:
             return None
-        with conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
-            bootstrap_repo.mark_obligation_missed_if_open(
-                cur, company_id=ev.company_id, obligation_id=ob_id
+        with conn_factory() as conn:
+            return expire_arrival_obligation_if_open(
+                conn,
+                company_id=ev.company_id,
+                worker_epoch=worker_epoch,
+                obligation_id=ob_id,
+                occurred_at=ev.scheduled_time,
             )
-        return None
 
     return _handle
 
@@ -531,7 +667,9 @@ __all__ = [
     "PlannedArrival",
     "build_arrival_deadline_phase0_handler",
     "build_arrival_phase2_handler",
+    "expire_arrival_obligation_if_open",
     "plan_arrival_occurrences",
     "render_external_arrival_prompt",
+    "render_notice_template",
     "schedule_arrival_flows",
 ]

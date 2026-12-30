@@ -17,6 +17,7 @@ import psycopg
 
 from pgcompany.contracts.bootstrap import (
     ActorBootstrapSpec,
+    ArrivalFlowSpec,
     BootstrapValidationError,
     BootstrapValidationErrorItem,
     ContinuationResult,
@@ -44,6 +45,7 @@ from pgcompany.kernel.acl import (
 )
 from pgcompany.kernel.commit import commit_command
 from pgcompany.simulation._bootstrap_validate import render_actor_role_brief
+from pgcompany.simulation._continuation_validate import validate_continuation_delta
 from pgcompany.simulation.arrivals import schedule_arrival_flows
 from pgcompany.simulation.local_clock import ActorLocalClock, validate_timezone_name
 from pgcompany.simulation.work_supply import schedule_routine_triggers
@@ -208,6 +210,13 @@ def continue_company(
                 if srow is not None:
                     target_seq = int(srow[0])
                     parent_as_of = srow[1]
+            elif from_snapshot_seq is not None and from_snapshot_seq < parent_seq:
+                parent_as_of = bootstrap_repo.fetch_snapshot_as_of_clock(
+                    cur,
+                    company_id=parent_company_id,
+                    snapshot_seq=from_snapshot_seq,
+                    fallback_clock=parent_clock,
+                )
 
             if new_start < parent_as_of.astimezone(UTC):
                 raise ClockRegressionError(
@@ -245,6 +254,17 @@ def continue_company(
         if not merged_holidays and isinstance(parent_ws.get("org_holidays"), list):
             merged_holidays = [date.fromisoformat(str(d)) for d in parent_ws["org_holidays"]]
 
+        merged_flows_by_id: dict[str, ArrivalFlowSpec] = {}
+        if continuation_spec.inherit_parent_arrival_flows and isinstance(
+            parent_ws.get("arrival_flows"), list
+        ):
+            for raw_flow in parent_ws["arrival_flows"]:
+                parsed = ArrivalFlowSpec.model_validate(raw_flow)
+                merged_flows_by_id[parsed.flow_id] = parsed
+        for nf in delta.new_arrival_flows:
+            merged_flows_by_id[nf.flow_id] = nf
+        effective_arrival_flows = tuple(merged_flows_by_id.values())
+
         child_cfg = dict(parent_cfg)
         child_cfg["continuation_generation"] = child_gen
         child_cfg["continued_from_snapshot_seq"] = fork_res.fork_snapshot_seq
@@ -252,7 +272,7 @@ def continue_company(
             "root_seed": eff_seed,
             "series_origin": new_start.isoformat(),
             "org_holidays": [d.isoformat() for d in merged_holidays],
-            "arrival_flows": [f.model_dump(mode="json") for f in delta.new_arrival_flows],
+            "arrival_flows": [f.model_dump(mode="json") for f in effective_arrival_flows],
         }
 
         with conn.cursor() as cur:
@@ -271,6 +291,38 @@ def continue_company(
             )
             carried_ids = tuple(ob.obligation_id for ob in carried_obs)
 
+            # Fail-closed validation of EVERY ContinuationDelta field BEFORE mutating actors/groups
+            cur.execute(
+                "SELECT actor_id, actor_kind, is_active FROM actors WHERE company_id = %s",
+                (cid,),
+            )
+            existing_actors: dict[str, tuple[str, bool]] = {
+                str(r[0]): (str(r[1]), bool(r[2])) for r in cur.fetchall()
+            }
+            cur.execute("SELECT group_id FROM org_groups WHERE company_id = %s", (cid,))
+            existing_group_ids = {str(r[0]) for r in cur.fetchall()}
+            cur.execute(
+                "SELECT DISTINCT entity_id FROM entity_versions "
+                "WHERE company_id = %s AND superseded_seq IS NULL AND is_deleted = FALSE",
+                (cid,),
+            )
+            existing_entity_ids = {str(r[0]) for r in cur.fetchall()}
+            cur.execute("SELECT obligation_id FROM obligations WHERE company_id = %s", (cid,))
+            existing_obligation_ids = {str(r[0]) for r in cur.fetchall()}
+            active_reporting_map = bootstrap_repo.fetch_active_reporting_map(cur, company_id=cid)
+
+            delta_errors = validate_continuation_delta(
+                delta,
+                existing_actors=existing_actors,
+                existing_group_ids=existing_group_ids,
+                existing_entity_ids=existing_entity_ids,
+                existing_obligation_ids=existing_obligation_ids,
+                active_reporting_map=active_reporting_map,
+                effective_arrival_flows=effective_arrival_flows,
+            )
+            if delta_errors:
+                raise BootstrapValidationError(delta_errors)
+
             new_group_tokens = insert_actors_and_groups(
                 cur,
                 company_id=cid,
@@ -288,73 +340,13 @@ def continue_company(
             }
             all_group_tokens.update(new_group_tokens)
 
-            # Strict pre-commit reference validation on ContinuationDelta (rolls back fork on err!)
-            cur.execute("SELECT actor_id FROM actors WHERE company_id = %s", (cid,))
-            all_actor_ids = {str(r[0]) for r in cur.fetchall()}
-            departed_ids = {d.actor_id for d in delta.departures}
-            active_post_delta = all_actor_ids - departed_ids
-            delta_errors: list[BootstrapValidationErrorItem] = []
-
-            for t_idx, tr in enumerate(delta.transfers):
-                if tr.actor_id not in active_post_delta:
-                    delta_errors.append(
-                        BootstrapValidationErrorItem(
-                            field_path=f"delta.transfers[{t_idx}].actor_id",
-                            error_code="DANGLING_REFERENCE",
-                            message=f"Transfer targets unknown/departed actor {tr.actor_id!r}",
-                        )
-                    )
-                if tr.new_reports_to is not None and tr.new_reports_to not in active_post_delta:
-                    delta_errors.append(
-                        BootstrapValidationErrorItem(
-                            field_path=f"delta.transfers[{t_idx}].new_reports_to",
-                            error_code="DANGLING_REFERENCE",
-                            message=(
-                                f"Transfer reports_to unknown/departed actor {tr.new_reports_to!r}"
-                            ),
-                        )
-                    )
-            for d_idx, dep in enumerate(delta.departures):
-                if dep.actor_id not in all_actor_ids:
-                    delta_errors.append(
-                        BootstrapValidationErrorItem(
-                            field_path=f"delta.departures[{d_idx}].actor_id",
-                            error_code="DANGLING_REFERENCE",
-                            message=f"Departure targets unknown actor {dep.actor_id!r}",
-                        )
-                    )
-                if (
-                    dep.reassign_open_obligations_to is not None
-                    and dep.reassign_open_obligations_to not in active_post_delta
-                ):
-                    delta_errors.append(
-                        BootstrapValidationErrorItem(
-                            field_path=f"delta.departures[{d_idx}].reassign_open_obligations_to",
-                            error_code="DANGLING_REFERENCE",
-                            message=(
-                                f"Reassignment target {dep.reassign_open_obligations_to!r} "
-                                "is unknown or also departing"
-                            ),
-                        )
-                    )
-            for o_idx, oc in enumerate(delta.new_outcomes):
-                if oc.owner_id not in active_post_delta:
-                    delta_errors.append(
-                        BootstrapValidationErrorItem(
-                            field_path=f"delta.new_outcomes[{o_idx}].owner_id",
-                            error_code="DANGLING_REFERENCE",
-                            message=f"New outcome owner {oc.owner_id!r} is unknown or departed",
-                        )
-                    )
-            if delta_errors:
-                raise BootstrapValidationError(tuple(delta_errors))
-
             entity_writes: list[EntityWrite] = []
             expected_vers: dict[str, int] = {}
             edge_writes: list[EdgeWrite] = []
             gm_writes: list[GroupMembershipWrite] = []
             ob_writes: list[ObligationWrite] = []
             added_ob_ids: list[str] = []
+            revoked_actor_ids = tuple(dep.actor_id for dep in delta.departures)
 
             if delta.new_charter is not None:
                 c_eid = delta.new_charter.entity_id
@@ -414,6 +406,16 @@ def continue_company(
                             available_at=new_start,
                         )
                     )
+                for sub_gid in grp.member_group_ids:
+                    gm_writes.append(
+                        GroupMembershipWrite(
+                            group_id=grp.group_id,
+                            member_id=sub_gid,
+                            member_kind="group",
+                            is_active=True,
+                            available_at=new_start,
+                        )
+                    )
 
             for tr in delta.transfers:
                 if tr.new_role_title is not None:
@@ -453,7 +455,6 @@ def continue_company(
                     )
 
             for dep in delta.departures:
-                bootstrap_repo.deactivate_actor_row(cur, company_id=cid, actor_id=dep.actor_id)
                 for gid in bootstrap_repo.fetch_actor_active_group_ids(
                     cur, company_id=cid, actor_id=dep.actor_id
                 ):
@@ -464,6 +465,18 @@ def continue_company(
                             member_kind="actor",
                             is_active=False,
                             available_at=new_start,
+                        )
+                    )
+                old_mgr = active_reporting_map.get(dep.actor_id)
+                if old_mgr is not None:
+                    edge_writes.append(
+                        EdgeWrite(
+                            src_entity_id=dep.actor_id,
+                            edge_kind="reports_to",
+                            dst_entity_id=old_mgr,
+                            available_at=new_start,
+                            is_active=False,
+                            supersede_by_src_kind=True,
                         )
                     )
                 if dep.reassign_open_obligations_to is not None:
@@ -486,11 +499,13 @@ def continue_company(
             actor_scheds = bootstrap_repo.fetch_actor_work_schedules(
                 cur, company_id=cid, only_active=True
             )
+            departed_set = set(revoked_actor_ids)
             actor_clocks = {
                 aid: ActorLocalClock.from_work_schedule_json(
                     ws_json, default_timezone=tz_name, org_holidays=merged_holidays
                 )
                 for aid, (tz_name, ws_json) in actor_scheds.items()
+                if aid not in departed_set
             }
 
             for oc in delta.new_outcomes:
@@ -511,7 +526,9 @@ def continue_company(
                 added_ob_ids.append(rt.obligation_id)
                 clk = actor_clocks.get(rt.owner_id)
                 occs = (
-                    clk.iter_routine_occurrences(rt.cadence, new_start, new_horizon)
+                    clk.iter_routine_occurrences(
+                        rt.cadence, new_start, new_horizon, series_origin=new_start
+                    )
                     if clk is not None
                     else ()
                 )
@@ -537,7 +554,7 @@ def continue_company(
                 )
 
         tick0_seq = fork_res.fork_snapshot_seq
-        if entity_writes or edge_writes or gm_writes or ob_writes:
+        if entity_writes or edge_writes or gm_writes or ob_writes or revoked_actor_ids:
             delta_cmd = KernelCommand(
                 company_id=cid,
                 command_id=f"continue:delta:{cid}:gen{child_gen}",
@@ -553,6 +570,7 @@ def continue_company(
                 edge_writes=tuple(edge_writes),
                 obligation_writes=tuple(ob_writes),
                 group_membership_writes=tuple(gm_writes),
+                revoked_actor_ids=revoked_actor_ids,
                 events=(
                     EventSpec(
                         event_type="company_continued",
@@ -619,12 +637,13 @@ def continue_company(
                 actor_clocks=actor_clocks,
                 window_start=new_start,
                 window_end=new_horizon,
+                series_origin=new_start,
             )
             sched_arrivals = schedule_arrival_flows(
                 cur,
                 company_id=cid,
                 worker_epoch=1,
-                flows=delta.new_arrival_flows,
+                flows=effective_arrival_flows,
                 root_seed=eff_seed,
                 series_origin=new_start,
                 window_start=new_start,

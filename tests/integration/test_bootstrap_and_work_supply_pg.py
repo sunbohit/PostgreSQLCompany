@@ -40,16 +40,19 @@ from pgcompany.contracts.bootstrap import (
 )
 from pgcompany.contracts.bootstrap_sampler import SamplingBounds, sample_enterprise_structures
 from pgcompany.contracts.config import DatabaseConfig
+from pgcompany.contracts.kernel import StaleEpochError
 from pgcompany.contracts.simulation import BarrierDecisionContext
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.domains import build_default_registry
 from pgcompany.simulation.arrivals import (
     build_arrival_deadline_phase0_handler,
     build_arrival_phase2_handler,
+    expire_arrival_obligation_if_open,
     plan_arrival_occurrences,
 )
 from pgcompany.simulation.barrier import StubBarrierDecider
 from pgcompany.simulation.bootstrap import bootstrap_company
+from pgcompany.simulation.observe import observe_actor_obligations
 from pgcompany.simulation.scheduler import DiscreteEventScheduler
 from pgcompany.simulation.work_supply import (
     build_routine_phase2_handler,
@@ -556,5 +559,241 @@ def test_acceptance_3_day21_crash_recovery_arrivals_who_sends_who_writes_and_ttl
         asyncio.run(sched2.run_until())
         assert len(claire_sent_tokens) == 13
         assert len(set(claire_sent_tokens)) == 13  # ZERO duplicate deliveries!
+    finally:
+        company_purger(cid)
+
+
+@pytest.mark.pg_integration
+def test_harden_tc15_bitemporal_ttl_missed_fencing_external_ttl_json_notice_and_routine_cycles(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """P1-3, P1-5 & P2-3 regressions:
+    1. Both external_written (with ttl_minutes) and direct_venue create open arrival obligations;
+    2. system_notice templates containing literal JSON {braces} commit without KeyError;
+    3. expire_arrival_obligation_if_open enforces worker_epoch FencingEpochError;
+    4. phase=0 TTL expiration commits witness_commit_seq + events so historical slices prior to
+       deadline roll back accurately to ('open', None);
+    5. Routine turn with a committed tool call increments routine_cycles_completed!"""
+    dom_reg = build_default_registry()
+    t0 = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)  # Monday 08:00Z
+    t_mid = datetime(2026, 11, 2, 9, 30, tzinfo=UTC)  # After 09:00 arrivals, before 11:00 TTL
+
+    spec = _build_six_plus_two_spec(
+        start_time=t0,
+        horizon_days=1,
+        routines=(
+            RoutineBootstrapSpec(
+                obligation_id="ob:morning_audit",
+                owner_id="actor:maya",
+                requester_id="actor:daniel",
+                required_artifact="Audit note",
+                cadence=RoutineCadenceSpec(frequency="daily", local_time="17:00"),  # 09:00Z SH
+            ),
+        ),
+        arrival_flows=(
+            ArrivalFlowSpec(
+                flow_id="flow:ext_ttl",
+                title="Client Contract Addendum",
+                channel="external_written",
+                sender_actor_id="actor:ext_claire",
+                recipient_actor_ids=("actor:daniel",),
+                distribution="fixed_interval",
+                mean_interval_minutes=1_440.0,
+                first_offset_minutes=60.0,  # 09:00Z
+                max_occurrences=1,
+                ttl_minutes=120.0,  # expires 11:00Z!
+                scenario_brief="Please confirm addendum before 11:00Z.",
+            ),
+            ArrivalFlowSpec(
+                flow_id="flow:venue_ttl",
+                title="Supplier Call",
+                channel="direct_venue",
+                sender_actor_id="actor:ext_marco",
+                recipient_actor_ids=("actor:daniel",),
+                distribution="fixed_interval",
+                mean_interval_minutes=1_440.0,
+                first_offset_minutes=60.0,  # 09:00Z
+                max_occurrences=1,
+                ttl_minutes=120.0,  # expires 11:00Z!
+                scenario_brief="Confirm delivery dock slot.",
+            ),
+            ArrivalFlowSpec(
+                flow_id="flow:json_webhook",
+                title="Deploy Alert",
+                channel="system_notice",
+                sender_actor_id="system",
+                recipient_actor_ids=("actor:priya",),
+                distribution="fixed_interval",
+                mean_interval_minutes=1_440.0,
+                first_offset_minutes=60.0,  # 09:00Z
+                max_occurrences=1,
+                scenario_brief='{"status":"degraded","ref":"{title}"}',
+                subject_template='{"webhook":true} {title} (#{occurrence})',
+                body_template='{"payload": {brief}, "extra": {literal_brace}}',
+            ),
+        ),
+    )
+
+    with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+        bres = bootstrap_company(conn, spec, registry=dom_reg)
+    cid = bres.company_id
+
+    try:
+
+        def _decider(ctx: BarrierDecisionContext) -> ActionProposal:
+            if ctx.event.event_kind == "external_arrival_author":
+                return ActionProposal.tool_call(
+                    "send_message",
+                    {
+                        "recipients": list(ctx.event.payload["recipients"]),
+                        "subject": "Addendum confirmation needed",
+                        "body": "Please respond within 2 hours.",
+                    },
+                )
+            if ctx.event.event_kind == "routine_check":
+                return ActionProposal.tool_call(
+                    "publish_document",
+                    {
+                        "entity_id": "doc:audit_log_day1",
+                        "title": "Daily Audit Log",
+                        "body": "Routine checks completed cleanly.",
+                        "visibility": "internal",
+                    },
+                )
+            return ActionProposal.wait("no_actionable_work")
+
+        sched = DiscreteEventScheduler(
+            conn_factory=_conn_factory(db_cfg.pooled_dsn),
+            company_id=cid,
+            worker_epoch=1,
+            registry=dom_reg,
+            decider=StubBarrierDecider(_decider),
+            phase0_handlers={"arrival_deadline_check": build_arrival_deadline_phase0_handler()},
+            phase2_handlers={
+                "arrival_trigger": build_arrival_phase2_handler(org_name=spec.org_name),
+                "routine_due": build_routine_phase2_handler(),
+            },
+        )
+
+        # Phase A: Run through 09:30Z (arrivals created, JSON webhook committed, routine executed)
+        asyncio.run(sched.run_until(until=t_mid))
+
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid,)
+                )
+                row_seq = cur.fetchone()
+                assert row_seq is not None
+                seq_0930 = int(row_seq[0])
+
+                # Both external_written & direct_venue TTL obligations exist and are open!
+                cur.execute(
+                    "SELECT obligation_id, state, witness_commit_seq FROM obligations "
+                    "WHERE company_id = %s AND obligation_id LIKE 'ob:arrival:%%' "
+                    "ORDER BY obligation_id ASC",
+                    (cid,),
+                )
+                assert cur.fetchall() == [
+                    ("ob:arrival:flow:ext_ttl:00001", "open", None),
+                    ("ob:arrival:flow:venue_ttl:00001", "open", None),
+                ]
+
+                # JSON webhook notice committed cleanly with literal braces intact!
+                cur.execute(
+                    "SELECT title, body_text FROM entity_versions "
+                    "WHERE company_id = %s AND entity_id = 'notice:flow:json_webhook:00001'",
+                    (cid,),
+                )
+                nrow = cur.fetchone()
+                assert nrow == (
+                    '{"webhook":true} Deploy Alert (#1)',
+                    '{"payload": {"status":"degraded","ref":"{title}"}, "extra": {literal_brace}}',
+                )
+
+            # Routine completed cycle recorded cleanly & isolated from one-shot metrics!
+            m_mid = compute_delivery_metrics(conn, company_id=cid, as_of=t_mid)
+            assert m_mid.routine_cycles_triggered == 1
+            assert m_mid.routine_cycles_completed == 1
+
+            # Fencing check: stale worker_epoch MUST raise StaleEpochError!
+            with pytest.raises(StaleEpochError):
+                expire_arrival_obligation_if_open(
+                    conn,
+                    company_id=cid,
+                    worker_epoch=999,
+                    obligation_id="ob:arrival:flow:ext_ttl:00001",
+                    occurred_at=t_mid + timedelta(hours=2),
+                )
+
+        # Phase B: Advance through 11:00Z TTL deadlines -> both obligations expire via commit!
+        asyncio.run(sched.run_until())
+
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid,)
+                )
+                row_latest = cur.fetchone()
+                assert row_latest is not None
+                seq_latest = int(row_latest[0])
+
+                cur.execute(
+                    "SELECT obligation_id, state, witness_commit_seq FROM obligations "
+                    "WHERE company_id = %s AND obligation_id LIKE 'ob:arrival:%%' "
+                    "ORDER BY obligation_id ASC",
+                    (cid,),
+                )
+                expired_rows = cur.fetchall()
+                assert len(expired_rows) == 2
+                for _ob_id, st, wseq in expired_rows:
+                    assert st == "missed"
+                    assert wseq is not None and wseq > seq_0930
+
+                cur.execute(
+                    "SELECT count(*) FROM events "
+                    "WHERE company_id = %s AND event_type = 'arrival_obligation_missed'",
+                    (cid,),
+                )
+                assert cur.fetchone() == (2,)
+
+            # Bitemporal historical rollback proof: at (seq_0930, 09:30Z) BOTH roll back to 'open'!
+            hist_obs = observe_actor_obligations(
+                conn,
+                company_id=cid,
+                principal_id="actor:daniel",
+                snapshot_seq=seq_0930,
+                as_of=t_mid,
+                active_only=False,
+            )
+            hist_map = {
+                ob.obligation_id: (ob.state, ob.witness_commit_seq)
+                for ob in hist_obs
+                if ob.obligation_id.startswith("ob:arrival:")
+            }
+            assert hist_map == {
+                "ob:arrival:flow:ext_ttl:00001": ("open", None),
+                "ob:arrival:flow:venue_ttl:00001": ("open", None),
+            }
+
+            # At latest (seq_latest, 11:30Z), BOTH accurately report ('missed', witness_seq)!
+            live_obs = observe_actor_obligations(
+                conn,
+                company_id=cid,
+                principal_id="actor:daniel",
+                snapshot_seq=seq_latest,
+                as_of=t_mid + timedelta(hours=2),
+                active_only=False,
+            )
+            live_map = {
+                ob.obligation_id: (ob.state, ob.witness_commit_seq)
+                for ob in live_obs
+                if ob.obligation_id.startswith("ob:arrival:")
+            }
+            assert live_map["ob:arrival:flow:ext_ttl:00001"][0] == "missed"
+            assert live_map["ob:arrival:flow:ext_ttl:00001"][1] is not None
+            assert live_map["ob:arrival:flow:venue_ttl:00001"][0] == "missed"
+            assert live_map["ob:arrival:flow:venue_ttl:00001"][1] is not None
     finally:
         company_purger(cid)

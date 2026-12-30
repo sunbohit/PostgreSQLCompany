@@ -39,7 +39,11 @@ from pgcompany.contracts.simulation import (
     PHASE_EXTERNAL,
     SimEvent,
 )
-from pgcompany.simulation.arrivals import plan_arrival_occurrences, schedule_arrival_flows
+from pgcompany.simulation.arrivals import (
+    expire_arrival_obligation_if_open,
+    plan_arrival_occurrences,
+    schedule_arrival_flows,
+)
 from pgcompany.simulation.barrier import ConnFactory
 from pgcompany.simulation.local_clock import ActorLocalClock
 from pgcompany.simulation.scheduler import PhaseEventHandler
@@ -163,6 +167,7 @@ def schedule_routine_triggers(
     actor_clocks: Mapping[str, ActorLocalClock],
     window_start: datetime,
     window_end: datetime,
+    series_origin: datetime | None = None,
 ) -> tuple[SimEvent, ...]:
     """Idempotently enqueue ``phase=2`` ``routine_due`` events in ``[window_start, window_end]``."""
     enqueued: list[SimEvent] = []
@@ -170,7 +175,9 @@ def schedule_routine_triggers(
         clock = actor_clocks.get(rt.owner_id)
         if clock is None:
             continue
-        occs = clock.iter_routine_occurrences(rt.cadence, window_start, window_end)
+        occs = clock.iter_routine_occurrences(
+            rt.cadence, window_start, window_end, series_origin=series_origin
+        )
         for idx, occ_utc in enumerate(occs):
             next_due = occs[idx + 1] if idx + 1 < len(occs) else None
             dedup_tok = f"routine:{rt.obligation_id}:{occ_utc.astimezone(UTC).isoformat()}"
@@ -255,6 +262,27 @@ def build_routine_phase2_handler() -> PhaseEventHandler:
         return None
 
     return _handle
+
+
+def record_routine_cycle_completed(
+    conn: psycopg.Connection[Any],
+    *,
+    company_id: UUID,
+    obligation_id: str,
+    completed_at: datetime,
+    commit_seq: int | None = None,
+) -> bool:
+    """Record a completed maintenance cycle on a recurring Routine (consumed by TC-24)."""
+    if completed_at.tzinfo is None:
+        raise ValueError("record_routine_cycle_completed() requires timezone-aware completed_at")
+    with conn.transaction(), conn.cursor() as cur:
+        return bootstrap_repo.increment_routine_cycles_completed(
+            cur,
+            company_id=company_id,
+            obligation_id=obligation_id,
+            completed_at=completed_at.astimezone(UTC),
+            commit_seq=commit_seq,
+        )
 
 
 def compute_delivery_metrics(
@@ -365,6 +393,7 @@ def recover_work_supply(
             actor_clocks=actor_clocks,
             window_start=sim_clock,
             window_end=horizon_end,
+            series_origin=eff_origin,
         )
         new_arrivals = schedule_arrival_flows(
             cur,
@@ -377,7 +406,7 @@ def recover_work_supply(
             window_end=horizon_end,
         )
 
-        # Expire any already-past-deadline arrival task obligations cleanly
+        # Expire any already-past-deadline arrival task obligations cleanly via commit_command()
         expired = 0
         open_obs = bootstrap_repo.list_obligations_by_kind(
             cur, company_id=company_id, states=("open", "waiting")
@@ -387,11 +416,16 @@ def recover_work_supply(
                 ob.obligation_id.startswith("ob:arrival:")
                 and ob.due_at is not None
                 and ob.due_at <= sim_clock
-                and bootstrap_repo.mark_obligation_missed_if_open(
-                    cur, company_id=company_id, obligation_id=ob.obligation_id
-                )
             ):
-                expired += 1
+                exp_seq = expire_arrival_obligation_if_open(
+                    conn,
+                    company_id=company_id,
+                    worker_epoch=worker_epoch,
+                    obligation_id=ob.obligation_id,
+                    occurred_at=sim_clock,
+                )
+                if exp_seq is not None:
+                    expired += 1
 
         remaining_open = bootstrap_repo.list_obligations_by_kind(
             cur, company_id=company_id, states=("open", "waiting")
@@ -412,6 +446,7 @@ __all__ = [
     "build_routine_phase2_handler",
     "compute_company_capacity_report",
     "compute_delivery_metrics",
+    "record_routine_cycle_completed",
     "recover_work_supply",
     "schedule_routine_triggers",
 ]
