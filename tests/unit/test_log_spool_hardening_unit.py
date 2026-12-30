@@ -427,7 +427,7 @@ def test_spool_extreme_boundaries_seal_peak_eager_usage_and_drop_coalescing(
         payload = {
             "profile_id": "actor_main",
             "provider_id": "azure-eastus",
-            "served_model": "gpt-6-luna",
+            "served_model": "example-reasoning-model",
             "input_tokens": 1200 + i,
             "cached_tokens": 900,
             "output_tokens": 180,

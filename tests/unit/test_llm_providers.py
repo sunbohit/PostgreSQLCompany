@@ -131,7 +131,7 @@ def _base_llm_dict() -> dict[str, Any]:
         "profiles": {
             "primary_resp": {
                 "provider": "azure_resp",
-                "model": "gpt-6-luna",
+                "model": "example-reasoning-model",
                 "max_output_tokens": 512,
                 "capabilities": {
                     "supports_tools": True,
@@ -148,7 +148,7 @@ def _base_llm_dict() -> dict[str, Any]:
             },
             "fallback_chat": {
                 "provider": "azure_chat",
-                "model": "gpt-6-luna",
+                "model": "example-reasoning-model",
                 "max_output_tokens": 512,
                 "capabilities": {
                     "supports_tools": True,
@@ -298,7 +298,7 @@ def test_secret_str_redaction_dotenv_loader_and_zero_body_debug_logs(
             json={
                 "id": "r1",
                 "status": "completed",
-                "model": "gpt-6-luna",
+                "model": "example-reasoning-model",
                 "output": [
                     {
                         "type": "message",
@@ -385,7 +385,7 @@ def test_offline_wire_fixtures_responses_chat_anthropic_embeddings_and_rerank() 
                     messages=(LLMMessage(role="user", content="Read plan"),),
                 )
             )
-            assert r_resp.served_model == "gpt-6-luna-2026-09"
+            assert r_resp.served_model == "example-reasoning-model-2026-09"
             assert r_resp.usage.input_tokens == 1200
             assert r_resp.usage.cached_tokens == 800
             assert r_resp.usage.reasoning_tokens == 120
@@ -416,7 +416,7 @@ def test_offline_wire_fixtures_responses_chat_anthropic_embeddings_and_rerank() 
             assert r_chat.token_ids == (1001, 1002)
             assert r_chat.logprobs == (-0.05, -0.01)
             chat_url, _, chat_payload = captured[1]
-            assert "/openai/deployments/gpt-6-luna/chat/completions" in chat_url
+            assert "/openai/deployments/example-reasoning-model/chat/completions" in chat_url
             assert "max_completion_tokens" in chat_payload
             assert chat_payload["reasoning_effort"] == "none"
 
@@ -500,7 +500,7 @@ def test_middleware_429_cooldown_pinned_fallback_400_failfast_budget_and_probe()
                 json={
                     "id": "r_ok",
                     "status": "completed",
-                    "model": "gpt-6-luna",
+                    "model": "example-reasoning-model",
                     "output": [
                         {
                             "type": "function_call",
@@ -521,7 +521,7 @@ def test_middleware_429_cooldown_pinned_fallback_400_failfast_budget_and_probe()
             200,
             json={
                 "id": "c_fb",
-                "model": "gpt-6-luna-fallback",
+                "model": "example-reasoning-model-fallback",
                 "choices": [
                     {
                         "index": 0,
@@ -571,7 +571,10 @@ def test_middleware_429_cooldown_pinned_fallback_400_failfast_budget_and_probe()
                 )
             assert exc_429.value.retry_after_seconds == 30.0
             assert reg.retry_middleware.cooldown_remaining("primary_resp") == pytest.approx(30.0)
-            assert calls_by_path.get("/openai/deployments/gpt-6-luna/chat/completions", 0) == 0
+            assert (
+                calls_by_path.get("/openai/deployments/example-reasoning-model/chat/completions", 0)
+                == 0
+            )
 
             # 3. While primary_resp is cooling down, unpinned call skips hammering primary and
             #    falls back cleanly to fallback_chat recording real served_model!
@@ -584,7 +587,7 @@ def test_middleware_429_cooldown_pinned_fallback_400_failfast_budget_and_probe()
                 )
             )
             assert fb_resp.profile_id == "fallback_chat"
-            assert fb_resp.served_model == "gpt-6-luna-fallback"
+            assert fb_resp.served_model == "example-reasoning-model-fallback"
             assert calls_by_path.get("/openai/responses", 0) == 0
 
             # Advance clock past cooldown; test transient 503 retry succeeds on attempt 2!

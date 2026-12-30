@@ -2,7 +2,7 @@
   "id": "resp_wire_001",
   "object": "response",
   "status": "completed",
-  "model": "gpt-6-luna-2026-09",
+  "model": "example-reasoning-model-2026-09",
   "output": [
     {
       "type": "reasoning",
