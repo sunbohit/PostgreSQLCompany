@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 108" width="960" height="108" role="img" aria-label="PostgreSQLCompany — Bitemporal ACID State, Retrieval &amp; Verification Kernel on PostgreSQL 17">
+  <!-- Subtle editorial dark surface -->
+  <rect x="0.5" y="0.5" width="959" height="107" rx="4" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <!-- Left vertical PG Blue accent bar -->
+  <rect x="0.5" y="0.5" width="4" height="107" rx="2" fill="#58A6FF"/>
+
+  <!-- Geometric Emblem: Bitemporal PG Cylinder Slices + Counterfactual Fork -->
+  <g transform="translate(26, 20)">
+    <ellipse cx="26" cy="14" rx="20" ry="7" fill="#161B22" stroke="#58A6FF" stroke-width="1.8"/>
+    <path d="M 6 14 L 6 33 C 6 37 46 37 46 33 L 46 14" fill="none" stroke="#58A6FF" stroke-width="1.8"/>
+    <path d="M 6 24 C 6 28 46 28 46 24" fill="none" stroke="#3B82F6" stroke-width="1.4" stroke-dasharray="3 2"/>
+    <path d="M 6 33 L 6 51 C 6 55 46 55 46 51 L 46 33" fill="none" stroke="#3B82F6" stroke-width="1.8"/>
+    <path d="M 46 33 L 58 33 L 66 22" fill="none" stroke="#34D399" stroke-width="1.7" stroke-linecap="round"/>
+    <path d="M 58 33 L 66 44" fill="none" stroke="#F87171" stroke-width="1.5" stroke-dasharray="2.5 2" stroke-linecap="round"/>
+    <circle cx="67" cy="21" r="3.6" fill="#34D399"/>
+    <circle cx="67" cy="45" r="3.4" fill="#0D1117" stroke="#F87171" stroke-width="1.7"/>
+    <line x1="65" y1="43" x2="69" y2="47" stroke="#F87171" stroke-width="1.3"/>
+  </g>
+
+  <!-- Wordmark & Restrained Subtitle -->
+  <text x="114" y="51" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="31" font-weight="750" letter-spacing="-0.6">
+    <tspan fill="#58A6FF">PostgreSQL</tspan><tspan fill="#E6EDF3">Company</tspan>
+  </text>
+  <text x="115" y="76" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400">
+    Bitemporal ACID State, Retrieval &amp; Verification Kernel on PostgreSQL 17
+  </text>
+
+  <!-- Right subtle technical stamp -->
+  <g font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" text-anchor="end">
+    <text x="936" y="42" fill="#58A6FF" font-weight="600">PG 17 · ParadeDB · pgvector · GiST</text>
+    <text x="936" y="62" fill="#34D399">Simulation · Black-Box Eval · RLVR</text>
+    <text x="936" y="81" fill="#8B949E">Apache-2.0 · Python 3.12+</text>
+  </g>
+</svg>

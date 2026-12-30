@@ -1,7 +1,8 @@
-# Local plans, project docs, and task card reports (not committed)
+# Local plans, project docs, task card reports, and paper drafts (not committed)
 plans/
 docs/
 reports/
+papers/
 
 # Local environment secrets (never commit real API keys)
 .env*
