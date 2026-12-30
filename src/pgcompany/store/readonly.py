@@ -101,22 +101,25 @@ def fetch_company_frontier_state(
     company_id: UUID,
     as_of: datetime,
 ) -> tuple[int, bool] | None:
-    """Return ``(current_commit_seq, has_future_transition)`` in O(log N) via frontier indexes."""
-    cur.execute(
-        "SELECT current_commit_seq FROM companies WHERE company_id = %s",
-        (company_id,),
-    )
-    row = cur.fetchone()
+    """Return ``(current_commit_seq, has_future_transition)`` in ONE pipelined O(log N) RTT."""
+    # Literal %s preserves compile-time hash-partition pruning (0 Seq Scans across 8 partitions),
+    # while conn.pipeline() sends both statements in a single network round-trip.
+    conn = cur.connection
+    with conn.pipeline():
+        c_seq = conn.execute(
+            "SELECT current_commit_seq FROM companies WHERE company_id = %s",
+            (company_id,),
+        )
+        c_exists = conn.execute(
+            FRONTIER_CHECK_SQL,
+            (company_id, as_of, company_id, as_of, company_id, as_of),
+        )
+    row = c_seq.fetchone()
     if row is None:
         return None
-    current_commit_seq = int(row[0])
-
-    # Split into three single-column index probes (idx_ev_superseded_avail, idx_gm_avail,
-    # idx_gm_superseded_avail) so PostgreSQL performs Index Only Scans without BitmapOr/SeqScan.
-    cur.execute(FRONTIER_CHECK_SQL, (company_id, as_of, company_id, as_of, company_id, as_of))
-    exists_row = cur.fetchone()
+    exists_row = c_exists.fetchone()
     has_future_transition = bool(exists_row[0]) if exists_row is not None else False
-    return current_commit_seq, has_future_transition
+    return int(row[0]), has_future_transition
 
 
 def fetch_live_principal_tokens(

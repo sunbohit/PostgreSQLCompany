@@ -508,12 +508,12 @@ def test_stale_epoch_finished_company_and_crash_before_commit_rollback() -> None
         assert stale_exc.value.worker_epoch == 1
         assert stale_exc.value.current_epoch == 2
 
-        # 2. Unsupported non-None BranchScope rejected cleanly
+        # 2. Mismatched isolated BranchScope rejected fail-closed
         with pytest.raises(UnsupportedBranchError):
             commit_command(
                 conn,
                 base_cmd,
-                branch=BranchScope(company_id, 0, branch_id="rollout-1"),
+                branch=BranchScope(uuid.uuid4(), 0, branch_id="rollout-1"),
             )
 
         # 3. Crash right before COMMIT leaves zero rows in all tables

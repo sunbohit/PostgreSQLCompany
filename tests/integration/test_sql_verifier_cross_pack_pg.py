@@ -629,13 +629,13 @@ def test_live_pg_five_table_collateral_secret_erasure_unauthorized_peek_and_guar
             )
             assert ver_probe.overall_passed is False
 
-            # --- Scenario D: BranchScope fail-closed + active READ COMMITTED fail-closed ---
+            # --- Scenario D: Mismatched BranchScope fail-closed + READ COMMITTED fail-closed ---
             with pytest.raises(UnsupportedBranchError):
                 verifier.verify(
                     conn,
                     contract_probe,
                     erased_probe,
-                    branch=BranchScope(wid, 5, branch_id="iso-branch"),
+                    branch=BranchScope(uuid.uuid4(), 5, branch_id="iso-branch"),
                 )
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute("SELECT 1")

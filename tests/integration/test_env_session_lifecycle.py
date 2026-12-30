@@ -465,7 +465,7 @@ def test_lifecycle_guards_reactive_sim_isolated_branch_wait_and_shown_receipts(
                 step_mode="reactive_sim",
             )
         with pytest.raises(UnsupportedBranchError):
-            await sess.reset(anchor, branch=BranchScope(wid, 1, branch_id="b-1"))
+            await sess.reset(anchor, branch=BranchScope(uuid.uuid4(), 1, branch_id="b-1"))
 
         await sess.reset(anchor)
         await sess.step(ActionProposal.tool_call("read_record", {"entity_id": "doc:meridian_plan"}))

@@ -572,10 +572,14 @@ class SQLTaskVerifier:
         branch: BranchScope | None = None,
     ) -> ObservedTerminalState:
         """Read all ground-truth DB facts in ONE ``REPEATABLE READ READ ONLY`` snapshot."""
-        if branch is not None and branch.is_isolated:
+        if (
+            branch is not None
+            and branch.is_isolated
+            and (branch.base_company_id != contract.anchor.company_id)
+        ):
             raise UnsupportedBranchError(
-                f"Isolated BranchScope ({branch.branch_id!r}) SQLTaskVerifier is reserved "
-                "for TC-P1."
+                f"BranchScope.base_company_id={branch.base_company_id} does not match "
+                f"contract.anchor.company_id={contract.anchor.company_id}"
             )
         validate_outcome_spec_keys(contract)
         eids, oids, ekeys, rids = _extract_spec_targets(contract.expected_outcome_spec)
@@ -593,6 +597,7 @@ class SQLTaskVerifier:
                 target_obligation_ids=oids,
                 target_edge_keys=ekeys,
                 target_resource_ids=rids,
+                branch=branch,
             )
 
         in_outer_tx = conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS

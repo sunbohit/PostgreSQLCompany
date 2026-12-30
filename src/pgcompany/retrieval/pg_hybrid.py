@@ -17,14 +17,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 import psycopg
 
-from pgcompany.contracts.kernel import UnsupportedBranchError
+from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.observation import AuthorizationUnavailableError
 from pgcompany.contracts.retrieval import (
     CharSpan,
@@ -57,7 +57,7 @@ from pgcompany.retrieval.rerank_client import (
     QueryEmbeddingCache,
     RerankClient,
 )
-from pgcompany.store import readonly
+from pgcompany.store import _overlay_reads, _overlay_tool_reads, readonly
 
 
 @dataclass(frozen=True)
@@ -140,11 +140,12 @@ def _resolve_authorized_parent_titles(
     snapshot_seq: int,
     as_of: datetime,
     is_live_frontier: bool,
+    branch: BranchScope | None = None,
 ) -> dict[str, str]:
     """Resolve ``parent_entity_id -> title`` strictly through the same ACL gate as ``observe()``."""
     if not parent_ids or not principal_tokens:
         return {}
-    visible_entities = readonly.fetch_authorized_entity_heads(
+    visible_entities = _overlay_reads.fetch_authorized_entity_heads_merged(
         cur,
         company_id=company_id,
         entity_ids=parent_ids,
@@ -152,6 +153,7 @@ def _resolve_authorized_parent_titles(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
         use_live_fast_path=is_live_frontier,
+        branch=branch,
     )
     visible_groups = readonly.fetch_authorized_group_titles(
         cur,
@@ -459,11 +461,7 @@ class PgHybridRetriever:
         query: RetrievalQuery,
     ) -> RetrievalResult:
         """Execute the 4-stage hybrid search pipeline under exact bitemporal & ACL boundaries."""
-        if query.branch is not None and query.branch.is_isolated:
-            raise UnsupportedBranchError(
-                f"Isolated BranchScope ({query.branch.branch_id!r}) overlay retrieval "
-                "is reserved for TC-P1 and not yet enabled."
-            )
+        iso_branch = _overlay_reads.validate_branch_for_company(query.branch, query.company_id)
 
         t_total_start = time.perf_counter()
         parsed = parse_search_query(query.query_text)
@@ -503,22 +501,45 @@ class PgHybridRetriever:
             if frontier is None:
                 return
             current_commit_seq, has_future_transition = frontier
-            is_live_frontier = (
-                query.snapshot_seq == current_commit_seq and not has_future_transition
+            base_slice_seq = (
+                min(query.snapshot_seq, iso_branch.base_snapshot_seq)
+                if iso_branch is not None
+                else query.snapshot_seq
             )
+            base_is_live = base_slice_seq == current_commit_seq and not has_future_transition
+            is_live_frontier = iso_branch is None and base_is_live
             bm25_seq, embed_seq = _fetch_clamped_watermarks(
                 cur,
                 company_id=query.company_id,
-                snapshot_seq=query.snapshot_seq,
+                snapshot_seq=base_slice_seq,
             )
-            tokens = _resolve_tokens_fail_closed(
-                cur,
-                company_id=query.company_id,
-                principal_id=query.principal_id,
-                snapshot_seq=query.snapshot_seq,
-                as_of=query.as_of,
-                is_live_frontier=is_live_frontier,
-            )
+            if iso_branch is not None:
+                bm25_seq = max(bm25_seq, query.snapshot_seq)
+                try:
+                    tokens = _overlay_reads.resolve_branch_principal_tokens(
+                        cur,
+                        company_id=query.company_id,
+                        principal_id=query.principal_id,
+                        snapshot_seq=query.snapshot_seq,
+                        as_of=query.as_of,
+                        branch=iso_branch,
+                        base_is_live_frontier=base_is_live,
+                    )
+                except Exception as exc:
+                    raise AuthorizationUnavailableError(
+                        audit_reason=(
+                            f"Branch retrieval ACL lookup failed for {query.principal_id!r}: {exc}"
+                        )
+                    ) from exc
+            else:
+                tokens = _resolve_tokens_fail_closed(
+                    cur,
+                    company_id=query.company_id,
+                    principal_id=query.principal_id,
+                    snapshot_seq=query.snapshot_seq,
+                    as_of=query.as_of,
+                    is_live_frontier=is_live_frontier,
+                )
             if not tokens:
                 return
             # Close parent-container existence oracle on SearchFilters.parent_entity_id
@@ -531,14 +552,20 @@ class PgHybridRetriever:
                     snapshot_seq=query.snapshot_seq,
                     as_of=query.as_of,
                     is_live_frontier=is_live_frontier,
+                    branch=iso_branch,
                 )
                 if query.filters.parent_entity_id not in allowed_filter_parents:
                     return
 
-            if is_live_frontier:
+            base_query = (
+                replace(query, snapshot_seq=base_slice_seq)
+                if iso_branch is not None and base_slice_seq != query.snapshot_seq
+                else query
+            )
+            if base_is_live:
                 candidates, vec_scores, recall_truncated = self._run_live_frontier_recall(
                     cur,
-                    query=query,
+                    query=base_query,
                     parsed=parsed,
                     tokens=tokens,
                     query_vec_lit=vec_lit,
@@ -546,11 +573,50 @@ class PgHybridRetriever:
             else:
                 candidates, vec_scores, recall_truncated = self._run_historical_slice_recall(
                     cur,
-                    query=query,
+                    query=base_query,
                     parsed=parsed,
                     tokens=tokens,
                     query_vec_lit=vec_lit,
                 )
+
+            # Merge UNLOGGED branch_search_chunks & suppress overridden/deleted/revoked base hits
+            if iso_branch is not None:
+                overridden_eids, branch_rows = _overlay_tool_reads.fetch_branch_retrieval_delta(
+                    cur,
+                    company_id=query.company_id,
+                    principal_tokens=tokens,
+                    snapshot_seq=query.snapshot_seq,
+                    as_of=query.as_of,
+                    entity_types=query.filters.entity_types,
+                    parent_entity_id=query.filters.parent_entity_id,
+                    owner_actor_id=query.filters.owner_actor_id,
+                    after=query.filters.available_after,
+                    before=query.filters.available_before,
+                    query_vec_lit=vec_lit,
+                    branch=iso_branch,
+                )
+                if overridden_eids:
+                    drop_ids = [
+                        cid for cid, c in candidates.items() if c.entity_id in overridden_eids
+                    ]
+                    for cid in drop_ids:
+                        candidates.pop(cid, None)
+                        vec_scores.pop(cid, None)
+
+                query_terms = [t.lower() for t in parsed.all_highlight_tokens]
+                for brow in branch_rows:
+                    cand = _row_to_candidate(brow[:13])
+                    if parsed.exact_phrase_token_seqs and not matches_exact_phrases(
+                        cand.title_text, cand.chunk_text, parsed
+                    ):
+                        continue
+                    low_text = f"{cand.title_text}\n{cand.chunk_text}".lower()
+                    lex_hit = (not query_terms) or any(term in low_text for term in query_terms)
+                    sim = float(brow[13]) if brow[13] is not None else None
+                    if lex_hit or (sim is not None and sim > 0.0):
+                        candidates[cand.chunk_id] = cand
+                        if sim is not None and sim > 0.0:
+                            vec_scores[cand.chunk_id] = sim
 
             # Whole-envelope parent pruning (same ACL rule as observe.py): never leak
             # unauthorized parent_entity_id or parent_title from denormalized search_chunks.
@@ -566,6 +632,7 @@ class PgHybridRetriever:
                     snapshot_seq=query.snapshot_seq,
                     as_of=query.as_of,
                     is_live_frontier=is_live_frontier,
+                    branch=iso_branch,
                 )
 
         needs_compute = False
@@ -573,6 +640,7 @@ class PgHybridRetriever:
         with conn.transaction(), conn.cursor() as cur:
             if not in_outer_tx:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                cur.execute("SET LOCAL max_parallel_workers_per_gather = 0")
             if query.enable_vector and query_vec_lit is None:
                 t_pg_cache = time.perf_counter()
                 pg_lit = self._query_cache.lookup_pg_cache_on_cursor(cur, parsed.normalized_query)

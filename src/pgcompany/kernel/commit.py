@@ -23,7 +23,6 @@ from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.kernel import (
     CommandReceipt,
     KernelCommand,
-    UnsupportedBranchError,
 )
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.kernel.acl import (
@@ -32,7 +31,7 @@ from pgcompany.kernel.acl import (
     revoke_actor_acl,
 )
 from pgcompany.kernel.reservations import cancel_reservations, reserve_resources
-from pgcompany.store import _control_repo, kernel_repo
+from pgcompany.store import _control_repo, kernel_repo, overlay_adapter
 
 DEFAULT_WRITABLE_STATES: tuple[str, ...] = ("running", "initializing")
 
@@ -48,9 +47,14 @@ def commit_command(
     _before_commit_hook: Callable[[], None] | None = None,
 ) -> CommandReceipt:
     """Atomically validate and commit a ``KernelCommand`` in a single PostgreSQL transaction."""
-    if branch is not None and branch.branch_id is not None:
-        raise UnsupportedBranchError(
-            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
+    if branch is not None and branch.is_isolated:
+        return overlay_adapter.commit_branch_command(
+            conn,
+            command,
+            branch=branch,
+            memory_revocation_mode=memory_revocation_mode,
+            extra_result=extra_result,
+            _before_commit_hook=_before_commit_hook,
         )
 
     payload_digest = command.payload_sha256()

@@ -14,7 +14,8 @@ from uuid import UUID
 
 import psycopg
 
-from pgcompany.store import readonly
+from pgcompany.contracts.branch import BranchScope
+from pgcompany.store import _overlay_verify, readonly
 from pgcompany.store._verify_models import (
     CommittedEntityWriteRow,
     MutatedEdgeRef,
@@ -83,8 +84,24 @@ def fetch_observed_terminal_state(
     target_obligation_ids: Sequence[str],
     target_edge_keys: Sequence[tuple[str, str, str]],
     target_resource_ids: Sequence[str],
+    branch: BranchScope | None = None,
 ) -> ObservedTerminalState:
     """Capture all Leg 1/2/3 verification facts inside the caller's read-only snapshot."""
+    if branch is not None and branch.is_isolated:
+        return _overlay_verify.fetch_branch_observed_terminal_state(
+            cur,
+            company_id=company_id,
+            principal_id=principal_id,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            session_id=session_id,
+            command_ids=command_ids,
+            target_entity_ids=target_entity_ids,
+            target_obligation_ids=target_obligation_ids,
+            target_edge_keys=target_edge_keys,
+            target_resource_ids=target_resource_ids,
+            branch=branch,
+        )
     cmd_list = sorted(set(command_ids))
     sess_prefix = f"{session_id}:" if session_id.strip() else ""
 

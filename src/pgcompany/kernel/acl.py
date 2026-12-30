@@ -21,11 +21,12 @@ from uuid import UUID
 
 import psycopg
 
+from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.observation import (
     MemoryRevocationMode,
     VisibilityReceiptKind,
 )
-from pgcompany.store import readonly
+from pgcompany.store import _overlay_reads, overlay_adapter, readonly
 
 INTERNAL_TOKEN_KEY = "@internal"  # noqa: S105
 INTERNAL_TOKEN_ID = 1
@@ -471,14 +472,16 @@ def freeze_mail_group_recipient_tokens(
     extra_actor_ids: Sequence[str],
     snapshot_seq: int,
     as_of: datetime,
+    branch: BranchScope | None = None,
 ) -> tuple[int, ...]:
     """Expand ``mail_group`` membership at send time and freeze concrete principal ``INT4[]``."""
-    expanded = readonly.fetch_group_actor_members_at_slice(
+    expanded = _overlay_reads.fetch_group_actor_members_merged(
         cur,
         company_id=company_id,
         group_ids=group_ids,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
+        branch=branch,
     )
     all_actors = sorted(set(expanded) | set(extra_actor_ids))
     if not all_actors:
@@ -507,8 +510,22 @@ def record_shown_visibility_receipt(
     version: int,
     at_sim_time: datetime,
     commit_seq: int,
+    branch: BranchScope | None = None,
 ) -> None:
     """Record a ``shown`` visibility receipt in an independent short write transaction."""
+    if branch is not None and branch.is_isolated:
+        overlay_adapter.record_branch_visibility_receipt(
+            conn,
+            company_id=company_id,
+            principal_id=principal_id,
+            entity_id=entity_id,
+            version=version,
+            receipt_kind="shown",
+            at_sim_time=at_sim_time,
+            commit_seq=commit_seq,
+            branch=branch,
+        )
+        return
     with conn.transaction(), conn.cursor() as cur:
         record_visibility_receipt(
             cur,

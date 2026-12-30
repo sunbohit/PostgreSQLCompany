@@ -180,6 +180,7 @@ class LocalEnvSession:
         verifier: SessionVerifier | None = None,
         max_steps: int = 32,
         record_shown_receipts: bool = False,
+        refresh_observation_on_write: bool = True,
         session_id: str | None = None,
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
@@ -192,6 +193,7 @@ class LocalEnvSession:
         self._verifier: SessionVerifier = verifier or DefaultSessionVerifier()
         self._max_steps = max_steps
         self._record_shown_receipts = record_shown_receipts
+        self._refresh_observation_on_write = refresh_observation_on_write
         self._base_session_id: str | None = session_id
         self._episode_index: int = 0
         self._session_id = session_id or f"sess-{uuid.uuid4().hex[:12]}"
@@ -390,9 +392,14 @@ class LocalEnvSession:
                 f"step_mode={effective_mode!r} requires the M3 discrete-event scheduler (TC-14); "
                 "Phase 1 LocalEnvSession supports step_mode='frozen_company'."
             )
-        if branch is not None and branch.is_isolated:
+        if (
+            branch is not None
+            and branch.is_isolated
+            and (branch.base_company_id != anchor.company_id)
+        ):
             raise UnsupportedBranchError(
-                f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
+                f"BranchScope.base_company_id={branch.base_company_id} does not match "
+                f"anchor.company_id={anchor.company_id}"
             )
 
         # Short-lived connection: single READ ONLY transaction for bootstrap + observe()
@@ -424,6 +431,7 @@ class LocalEnvSession:
                         version=rec.version,
                         at_sim_time=anchor.as_of,
                         commit_seq=rec.commit_seq,
+                        branch=branch,
                     )
 
         prefix_text, prefix_digest = _format_static_prefix(
@@ -578,10 +586,15 @@ class LocalEnvSession:
                         version=receipt.result["version"],
                         at_sim_time=anchor.as_of,
                         commit_seq=receipt.result["commit_seq"],
+                        branch=self._branch,
                     )
 
                 obs: ObservationEnvelope | None
-                if receipt.commit_seq is not None and receipt.status in ("committed", "scheduled"):
+                if (
+                    self._refresh_observation_on_write
+                    and receipt.commit_seq is not None
+                    and receipt.status in ("committed", "scheduled")
+                ):
                     with conn.transaction():
                         conn.execute("SET LOCAL TRANSACTION READ ONLY")
                         obs = observe(
@@ -595,7 +608,7 @@ class LocalEnvSession:
                         )
                 else:
                     # Strictly valid in frozen_company (pure read/rejected write leaves slice
-                    # unchanged); must be bypassed once TC-14 enables reactive_sim clock advance.
+                    # unchanged, or RLVR caller consumes receipt directly without full re-observe).
                     obs = self._last_observation
         except _INFRA_EXCEPTIONS as exc:
             infra = InfraErrorInfo(

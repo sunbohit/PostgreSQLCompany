@@ -44,7 +44,6 @@ from pgcompany.contracts.kernel import (
     ReceiptStatus,
     ReservationConflictError,
     StaleEpochError,
-    UnsupportedBranchError,
     VersionConflictError,
 )
 from pgcompany.contracts.observation import (
@@ -77,7 +76,14 @@ from pgcompany.kernel.acl import INTERNAL_TOKEN_KEY, freeze_mail_group_recipient
 from pgcompany.kernel.commit import DEFAULT_WRITABLE_STATES, commit_command
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.simulation.observe import read_entity_as
-from pgcompany.store import kernel_repo, tool_queries
+from pgcompany.store import (
+    _overlay_reads,
+    _overlay_tool_reads,
+    _overlay_writes,
+    kernel_repo,
+    overlay_adapter,
+    tool_queries,
+)
 
 
 class KernelCompileContext:
@@ -164,11 +170,12 @@ class KernelCompileContext:
         rec = self.read_authorized_entity(entity_id)
         if rec is None:
             return None
-        row = tool_queries.fetch_entity_version_row(
+        row = _overlay_tool_reads.fetch_entity_version_row_merged(
             self._cur,
             company_id=self.company_id,
             entity_id=entity_id,
             version=rec.version,
+            branch=self._branch,
         )
         if row is None:
             return None
@@ -189,8 +196,8 @@ class KernelCompileContext:
         )
 
     def entity_exists_any_version(self, entity_id: str) -> bool:
-        return tool_queries.entity_exists_any_version(
-            self._cur, company_id=self.company_id, entity_id=entity_id
+        return _overlay_tool_reads.entity_exists_any_version_merged(
+            self._cur, company_id=self.company_id, entity_id=entity_id, branch=self._branch
         )
 
     def has_case_insensitive_path_conflict(
@@ -200,12 +207,13 @@ class KernelCompileContext:
         exclude_entity_id: str | None = None,
         parent_entity_id: str | None = None,
     ) -> bool:
-        return tool_queries.has_case_insensitive_path_conflict(
+        return _overlay_tool_reads.has_case_insensitive_path_conflict_merged(
             self._cur,
             company_id=self.company_id,
             normalized_path=path,
             exclude_entity_id=exclude_entity_id,
             parent_entity_id=parent_entity_id,
+            branch=self._branch,
         )
 
     def get_group_info(self, group_id: str) -> GroupInfo | None:
@@ -224,13 +232,14 @@ class KernelCompileContext:
         )
 
     def is_actor_in_group(self, actor_id: str, group_id: str) -> bool:
-        return tool_queries.is_actor_in_group_bitemporal(
+        return _overlay_reads.is_actor_in_group_merged(
             self._cur,
             company_id=self.company_id,
             actor_id=actor_id,
             group_id=group_id,
             snapshot_seq=self.observed_seq,
             as_of=self.as_of,
+            branch=self._branch,
         )
 
     def get_actor_token(self, actor_id: str) -> int | None:
@@ -251,11 +260,15 @@ class KernelCompileContext:
             extra_actor_ids=(),
             snapshot_seq=self.observed_seq,
             as_of=self.as_of,
+            branch=self._branch,
         )
 
     def fetch_obligation(self, obligation_id: str) -> ObligationSnapshot | None:
-        row = tool_queries.fetch_obligation_row(
-            self._cur, company_id=self.company_id, obligation_id=obligation_id
+        row = _overlay_tool_reads.fetch_obligation_row_merged(
+            self._cur,
+            company_id=self.company_id,
+            obligation_id=obligation_id,
+            branch=self._branch,
         )
         if row is None:
             return None
@@ -301,13 +314,14 @@ class KernelCompileContext:
         parent_rec = self.read_authorized_entity(parent_entity_id)
         if parent_rec is None:
             return ()
-        rows = tool_queries.fetch_child_entity_rows_at_slice(
+        rows = _overlay_tool_reads.fetch_child_entity_rows_merged(
             self._cur,
             company_id=self.company_id,
             parent_entity_id=parent_entity_id,
             snapshot_seq=self.observed_seq,
             as_of=self.as_of,
             entity_types=entity_types,
+            branch=self._branch,
         )
         return tuple(
             AuthorizedEntityHead(
@@ -360,6 +374,8 @@ def _record_rejected_audit(
     actor_kind: ActorKind,
     canonical_tool_name: str,
     is_measurable_act: bool,
+    error_code: str = "REJECTED",
+    branch: BranchScope | None = None,
 ) -> None:
     """Persist rejected action in an independent short write transaction (zero seq bump)."""
     args_digest = canonical_sha256(
@@ -369,6 +385,22 @@ def _record_rejected_audit(
             "arguments": request.arguments,
         }
     )
+    if branch is not None and branch.is_isolated:
+        overlay_adapter.record_branch_rejected_action(
+            conn,
+            company_id=request.company_id,
+            command_id=request.command_id,
+            actor_id=request.actor_id,
+            actor_kind=actor_kind,
+            origin_kind=request.origin_kind,
+            tool_name=canonical_tool_name,
+            occurred_at=request.as_of,
+            error_code=error_code,
+            payload_sha256=args_digest,
+            is_measurable_act=is_measurable_act,
+            branch=branch,
+        )
+        return
     with conn.transaction(), conn.cursor() as cur:
         kernel_repo.insert_rejected_action_ledger_row(
             cur,
@@ -444,10 +476,12 @@ def execute_tool(
     record_audit_on_reject: bool = True,
 ) -> ToolExecutionReceipt:
     """Compile and execute one Agent tool call through the active ``DomainPack`` + Kernel."""
-    if branch is not None and branch.branch_id is not None:
-        raise UnsupportedBranchError(
-            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
-        )
+    iso_branch = _overlay_reads.validate_branch_for_company(branch, request.company_id)
+    writable_states = (
+        _overlay_writes.OVERLAY_BASE_ALLOWED_STATES
+        if iso_branch is not None
+        else DEFAULT_WRITABLE_STATES
+    )
 
     profile = shell_profile or ToolShellProfile()
     canonical_tool_name = request.tool_name
@@ -460,17 +494,30 @@ def execute_tool(
 
     # Phase 1: Pure read-only pre-check & deterministic compilation (< 1 ms target)
     with conn.transaction(), conn.cursor() as cur:
-        cur.execute("SET LOCAL TRANSACTION READ ONLY")
-
-        company_meta = tool_queries.fetch_company_tool_meta(cur, company_id=request.company_id)
-        if company_meta is None:
+        with conn.pipeline():
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            c_meta = conn.execute(
+                "SELECT domain_pack, lifecycle_state, current_epoch, current_commit_seq "
+                "FROM companies WHERE company_id = %s",
+                (request.company_id,),
+            )
+            c_actor = conn.execute(
+                "SELECT actor_id, actor_kind, display_name, role_title, timezone, "
+                "profile_json, is_active FROM actors WHERE company_id = %s AND actor_id = %s",
+                (request.company_id, request.actor_id),
+            )
+        meta_row = c_meta.fetchone()
+        if meta_row is None:
             raise CompanyNotWritableError(f"Company {request.company_id} does not exist")
-        domain_pack_id, lifecycle_state, current_epoch, _current_seq = company_meta
+        domain_pack_id, lifecycle_state, current_epoch, _current_seq = (
+            str(meta_row[0]),
+            str(meta_row[1]),
+            int(meta_row[2]),
+            int(meta_row[3]),
+        )
 
         pack = registry.get(domain_pack_id)
-        actor_row = tool_queries.fetch_actor_identity_row(
-            cur, company_id=request.company_id, actor_id=request.actor_id
-        )
+        actor_row = c_actor.fetchone()
         if actor_row is not None:
             actor = _build_actor_identity(request.company_id, actor_row)
             actor_kind_for_audit = actor.actor_kind
@@ -498,7 +545,7 @@ def execute_tool(
                 exposed_tool_name = active_shell.exposed_name
 
                 if canonical_spec.kind in ("write", "long_action"):
-                    if lifecycle_state not in DEFAULT_WRITABLE_STATES:
+                    if lifecycle_state not in writable_states:
                         raise CompanyNotWritableError(
                             f"Company {request.company_id} is in non-writable state "
                             f"{lifecycle_state!r}"
@@ -529,8 +576,11 @@ def execute_tool(
                                 "clean_args": clean_args,
                             }
                         )
-                        existing_row = tool_queries.fetch_command_receipt_row(
-                            cur, company_id=request.company_id, command_id=request.command_id
+                        existing_row = _overlay_tool_reads.fetch_command_receipt_row_merged(
+                            cur,
+                            company_id=request.company_id,
+                            command_id=request.command_id,
+                            branch=iso_branch,
                         )
                         if existing_row is not None:
                             stored_status = cast(ReceiptStatus, str(existing_row[0]))
@@ -600,6 +650,8 @@ def execute_tool(
                 actor_kind=actor_kind_for_audit,
                 canonical_tool_name=canonical_tool_name,
                 is_measurable_act=compiled.is_measurable_act,
+                error_code=compiled.error_code or "REJECTED",
+                branch=iso_branch,
             )
         return ToolExecutionReceipt(
             company_id=request.company_id,
@@ -627,7 +679,7 @@ def execute_tool(
         cmd_receipt = commit_command(
             conn,
             compiled.command,
-            branch=branch,
+            branch=iso_branch,
             memory_revocation_mode=memory_revocation_mode,
             extra_result=persisted_extra,
         )
@@ -639,6 +691,8 @@ def execute_tool(
                 actor_kind=actor.actor_kind,
                 canonical_tool_name=canonical_tool_name,
                 is_measurable_act=compiled.is_measurable_act,
+                error_code=ERR_VERSION_CONFLICT,
+                branch=iso_branch,
             )
         return ToolExecutionReceipt(
             company_id=request.company_id,
@@ -660,6 +714,8 @@ def execute_tool(
                 actor_kind=actor.actor_kind,
                 canonical_tool_name=canonical_tool_name,
                 is_measurable_act=compiled.is_measurable_act,
+                error_code=ERR_RESERVATION_CONFLICT,
+                branch=iso_branch,
             )
         return ToolExecutionReceipt(
             company_id=request.company_id,
@@ -681,6 +737,8 @@ def execute_tool(
                 actor_kind=actor.actor_kind,
                 canonical_tool_name=canonical_tool_name,
                 is_measurable_act=compiled.is_measurable_act,
+                error_code=ERR_PATH_CASE_CONFLICT,
+                branch=iso_branch,
             )
         return ToolExecutionReceipt(
             company_id=request.company_id,

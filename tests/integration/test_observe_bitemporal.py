@@ -569,8 +569,8 @@ def test_observe_and_read_entity_as_error_and_fail_closed_branches(
             )
         assert str(e_read.value) == NEUTRAL_UNAVAILABLE_MESSAGE
 
-        # Non-None branch_id raises UnsupportedBranchError on both
-        scope = BranchScope(wid, 0, branch_id="rollout-9")
+        # Mismatched isolated BranchScope raises UnsupportedBranchError fail-closed on both
+        scope = BranchScope(uuid.uuid4(), 0, branch_id="rollout-9")
         with pytest.raises(UnsupportedBranchError):
             observe(
                 conn,

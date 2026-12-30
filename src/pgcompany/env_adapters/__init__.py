@@ -38,10 +38,18 @@ from pgcompany.env_adapters.procedural_synth import (
     synthesize_one_light_company,
     verify_company_structural_closure,
 )
+from pgcompany.store.overlay_adapter import (
+    OVERLAY_SLOT_COUNT,
+    OVERLAY_TABLES,
+    OverlaySlotStats,
+    OverlayStoreAdapter,
+)
 
 __all__ = [
     "DEFAULT_TCP0_BOUNDS",
     "FIVE_FAILURE_CATEGORIES",
+    "OVERLAY_SLOT_COUNT",
+    "OVERLAY_TABLES",
     "CalibratedTaskCase",
     "CrossDomainDiagnosticReport",
     "DiagnosticAgentRunner",
@@ -50,6 +58,8 @@ __all__ = [
     "FailureFocus",
     "FaultInjectingStubRunner",
     "GoldenStubRunner",
+    "OverlaySlotStats",
+    "OverlayStoreAdapter",
     "ProceduralSynthesisConfig",
     "StructuralClosureReport",
     "SynthesizedCompany",

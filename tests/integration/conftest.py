@@ -51,10 +51,25 @@ _ALL_28_CORE_TABLES: tuple[str, ...] = (
     "parsed_artifact_cache",
 )
 
+_ALL_12_OVERLAY_TABLES: tuple[str, ...] = (
+    "branch_overlay_registry",
+    "branch_entity_versions",
+    "branch_search_chunks",
+    "branch_group_memberships",
+    "branch_entity_edges",
+    "branch_obligations",
+    "branch_resource_reservations",
+    "branch_actor_memories",
+    "branch_command_receipts",
+    "branch_action_ledger",
+    "branch_events",
+    "branch_visibility_receipts",
+)
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _enforce_zero_zombie_rows_and_zero_idle_in_txn() -> Iterator[None]:
-    """Session-end hard gate: all 28 core tables must have 0 rows & 0 idle-in-transaction."""
+    """Session-end hard gate: all 28 core + 12 overlay tables have 0 rows & 0 idle-in-txn."""
     yield
     cfg = get_test_db_config()
     with (
@@ -62,13 +77,15 @@ def _enforce_zero_zombie_rows_and_zero_idle_in_txn() -> Iterator[None]:
         conn.cursor() as cur,
     ):
         leftovers: dict[str, int] = {}
-        for tbl in _ALL_28_CORE_TABLES:
+        for tbl in (*_ALL_28_CORE_TABLES, *_ALL_12_OVERLAY_TABLES):
             cur.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(tbl)))
             row = cur.fetchone()
             cnt = int(row[0]) if row is not None else 0
             if cnt > 0:
                 leftovers[tbl] = cnt
-        assert not leftovers, f"Zombie rows leaked across core tables after tests: {leftovers}"
+        assert not leftovers, (
+            f"Zombie rows leaked across core/overlay tables after tests: {leftovers}"
+        )
 
         cur.execute(
             """

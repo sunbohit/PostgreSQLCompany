@@ -2,6 +2,7 @@ services:
   postgres:
     image: paradedb/paradedb:0.28.4-pg17@sha256:eb163aa2c6e738f9b0b4a2f96dff2d21133bfe857684222bc4e54a3df7f05255
     container_name: pgcompany-postgres
+    shm_size: 256m
     environment:
       POSTGRES_DB: ${PGCOMPANY_DB:-pgcompany}
       POSTGRES_USER: ${PGCOMPANY_ADMIN_USER:-pgcompany_admin}

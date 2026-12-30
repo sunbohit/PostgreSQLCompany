@@ -746,7 +746,7 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
             )
             assert [h.entity_id for h in res_b.hits] == ["doc:tie_2"]
 
-            # Reserved BranchScope with isolated branch_id fails closed until TC-P1
+            # Mismatched isolated BranchScope fails closed
             with pytest.raises(UnsupportedBranchError):
                 retriever.search(
                     conn,
@@ -756,7 +756,7 @@ def test_structured_filters_tie_breaking_branch_guard_and_outer_readonly_txn(
                         2,
                         T1430,
                         "cobalt",
-                        branch=BranchScope(wid, 2, branch_id="rollout-1"),
+                        branch=BranchScope(uuid.uuid4(), 2, branch_id="rollout-1"),
                     ),
                 )
 

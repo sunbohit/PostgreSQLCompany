@@ -23,7 +23,6 @@ from uuid import UUID
 import psycopg
 
 from pgcompany.contracts.branch import BranchScope
-from pgcompany.contracts.kernel import UnsupportedBranchError
 from pgcompany.contracts.observation import (
     AccessDeniedError,
     AuthorizationUnavailableError,
@@ -33,7 +32,7 @@ from pgcompany.contracts.observation import (
     ObservedObligation,
     ObservedRecord,
 )
-from pgcompany.store import readonly
+from pgcompany.store import _overlay_reads, _overlay_tool_reads, readonly
 
 DEFAULT_OBSERVE_LIMIT = 500
 SNIPPET_MAX_CHARS = 240
@@ -101,6 +100,7 @@ def _build_observed_records(
     snapshot_seq: int,
     as_of: datetime,
     use_live_fast_path: bool,
+    branch: BranchScope | None = None,
 ) -> tuple[ObservedRecord, ...]:
     if not raw_rows:
         return ()
@@ -109,7 +109,7 @@ def _build_observed_records(
     parent_ids = [str(r[3]) for r in raw_rows if r[3] is not None]
 
     # Collect authorized parent titles from both entity_versions and org_groups
-    visible_parent_entities = readonly.fetch_authorized_entity_heads(
+    visible_parent_entities = _overlay_reads.fetch_authorized_entity_heads_merged(
         cur,
         company_id=company_id,
         entity_ids=parent_ids,
@@ -117,6 +117,7 @@ def _build_observed_records(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
         use_live_fast_path=use_live_fast_path,
+        branch=branch,
     )
     visible_parent_groups = readonly.fetch_authorized_group_titles(
         cur,
@@ -128,15 +129,16 @@ def _build_observed_records(
     # Collect attachment edges and prune attachment metadata through the exact same ACL check.
     # Slice-then-Authorize FIRST on current (S, T) head so revoked attachments NEVER fall back
     # to exposing an older public pinned_version!
-    att_edges = readonly.fetch_attachment_edges_at_slice(
+    att_edges = _overlay_tool_reads.fetch_attachment_edges_merged(
         cur,
         company_id=company_id,
         src_entity_ids=entity_ids,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
+        branch=branch,
     )
     all_att_targets = [dst for pairs in att_edges.values() for dst, _pv in pairs]
-    visible_attachments = readonly.fetch_authorized_entity_heads(
+    visible_attachments = _overlay_reads.fetch_authorized_entity_heads_merged(
         cur,
         company_id=company_id,
         entity_ids=all_att_targets,
@@ -144,6 +146,7 @@ def _build_observed_records(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
         use_live_fast_path=use_live_fast_path,
+        branch=branch,
     )
     pinned_pairs: list[tuple[str, int]] = []
     for pairs in att_edges.values():
@@ -151,12 +154,13 @@ def _build_observed_records(
             head = visible_attachments.get(dst)
             if head is not None and pv is not None and pv < head[1]:
                 pinned_pairs.append((dst, pv))
-    pinned_versions = readonly.fetch_pinned_entity_versions(
+    pinned_versions = _overlay_tool_reads.fetch_pinned_entity_versions_merged(
         cur,
         company_id=company_id,
         version_pairs=pinned_pairs,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
+        branch=branch,
     )
 
     records: list[ObservedRecord] = []
@@ -234,6 +238,7 @@ def _observe_on_cursor(
     include_memories: bool,
     limit: int,
     token_resolver: TokenResolver,
+    branch: BranchScope | None = None,
 ) -> ObservationEnvelope:
     try:
         frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
@@ -245,30 +250,62 @@ def _observe_on_cursor(
     if frontier is None:
         raise AccessDeniedError(audit_reason=f"Company {company_id} not found")
 
+    iso = _overlay_reads.validate_branch_for_company(branch, company_id)
     current_commit_seq, has_future_superseded = frontier
-    is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
+    base_is_live = (
+        min(snapshot_seq, iso.base_snapshot_seq) if iso is not None else snapshot_seq
+    ) >= current_commit_seq and not has_future_superseded
+    is_live_frontier = iso is None and base_is_live
 
-    tokens = _resolve_authorized_tokens_fail_closed(
-        cur,
-        company_id=company_id,
-        principal_id=principal_id,
-        snapshot_seq=snapshot_seq,
-        as_of=as_of,
-        is_live_frontier=is_live_frontier,
-        token_resolver=token_resolver,
-    )
+    if iso is not None and token_resolver is _default_token_resolver:
+        try:
+            tokens = _overlay_reads.resolve_branch_principal_tokens(
+                cur,
+                company_id=company_id,
+                principal_id=principal_id,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+                branch=iso,
+                base_is_live_frontier=base_is_live,
+            )
+        except Exception as exc:
+            raise AuthorizationUnavailableError(
+                audit_reason=f"Branch ACL lookup failed for {principal_id!r}: {exc}"
+            ) from exc
+    else:
+        tokens = _resolve_authorized_tokens_fail_closed(
+            cur,
+            company_id=company_id,
+            principal_id=principal_id,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            is_live_frontier=is_live_frontier,
+            token_resolver=token_resolver,
+        )
 
     # Fetch limit + 1 to report exact truncation honestly
-    raw_rows = readonly.query_visible_entity_rows(
-        cur,
-        company_id=company_id,
-        principal_tokens=tokens,
-        snapshot_seq=snapshot_seq,
-        as_of=as_of,
-        use_live_fast_path=is_live_frontier,
-        limit=limit + 1,
-        entity_types=entity_types,
-    )
+    if iso is not None:
+        raw_rows = _overlay_reads.query_visible_entity_rows_branch(
+            cur,
+            company_id=company_id,
+            principal_tokens=tokens,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            limit=limit + 1,
+            entity_types=entity_types,
+            branch=iso,
+        )
+    else:
+        raw_rows = readonly.query_visible_entity_rows(
+            cur,
+            company_id=company_id,
+            principal_tokens=tokens,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            use_live_fast_path=is_live_frontier,
+            limit=limit + 1,
+            entity_types=entity_types,
+        )
     truncated = len(raw_rows) > limit
     page_rows = raw_rows[:limit]
 
@@ -280,16 +317,18 @@ def _observe_on_cursor(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
         use_live_fast_path=is_live_frontier,
+        branch=iso,
     )
 
     memories: tuple[ObservedMemory, ...] = ()
     if include_memories:
-        mem_rows = readonly.fetch_visible_actor_memories(
+        mem_rows = _overlay_tool_reads.fetch_visible_actor_memories_merged(
             cur,
             company_id=company_id,
             actor_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
+            branch=iso,
         )
         memories = tuple(
             ObservedMemory(
@@ -337,10 +376,7 @@ def observe(
     when called on an idle connection (preventing ``idle in transaction`` leaks), while
     cooperating cleanly with an already-active outer transaction.
     """
-    if branch is not None and branch.branch_id is not None:
-        raise UnsupportedBranchError(
-            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
-        )
+    iso = _overlay_reads.validate_branch_for_company(branch, company_id)
     if as_of.tzinfo is None:
         raise ValueError("observe() requires timezone-aware as_of datetime")
     if snapshot_seq < 0:
@@ -360,6 +396,7 @@ def observe(
                 include_memories=include_memories,
                 limit=limit,
                 token_resolver=_token_resolver,
+                branch=iso,
             )
 
     with conn.transaction(), conn.cursor() as cur:
@@ -375,6 +412,7 @@ def observe(
             include_memories=include_memories,
             limit=limit,
             token_resolver=_token_resolver,
+            branch=iso,
         )
 
 
@@ -387,6 +425,7 @@ def _read_entity_on_cursor(
     snapshot_seq: int,
     as_of: datetime,
     token_resolver: TokenResolver,
+    branch: BranchScope | None = None,
 ) -> ObservedRecord:
     try:
         frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
@@ -398,28 +437,59 @@ def _read_entity_on_cursor(
     if frontier is None:
         raise AccessDeniedError(audit_reason=f"Company {company_id} not found")
 
+    iso = _overlay_reads.validate_branch_for_company(branch, company_id)
     current_commit_seq, has_future_superseded = frontier
-    is_live_frontier = snapshot_seq >= current_commit_seq and not has_future_superseded
+    base_is_live = (
+        min(snapshot_seq, iso.base_snapshot_seq) if iso is not None else snapshot_seq
+    ) >= current_commit_seq and not has_future_superseded
+    is_live_frontier = iso is None and base_is_live
 
-    tokens = _resolve_authorized_tokens_fail_closed(
-        cur,
-        company_id=company_id,
-        principal_id=principal_id,
-        snapshot_seq=snapshot_seq,
-        as_of=as_of,
-        is_live_frontier=is_live_frontier,
-        token_resolver=token_resolver,
-    )
+    if iso is not None and token_resolver is _default_token_resolver:
+        try:
+            tokens = _overlay_reads.resolve_branch_principal_tokens(
+                cur,
+                company_id=company_id,
+                principal_id=principal_id,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+                branch=iso,
+                base_is_live_frontier=base_is_live,
+            )
+        except Exception as exc:
+            raise AuthorizationUnavailableError(
+                audit_reason=f"Branch ACL lookup failed for {principal_id!r}: {exc}"
+            ) from exc
+    else:
+        tokens = _resolve_authorized_tokens_fail_closed(
+            cur,
+            company_id=company_id,
+            principal_id=principal_id,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            is_live_frontier=is_live_frontier,
+            token_resolver=token_resolver,
+        )
 
-    row = readonly.query_single_visible_entity_row(
-        cur,
-        company_id=company_id,
-        entity_id=entity_id,
-        principal_tokens=tokens,
-        snapshot_seq=snapshot_seq,
-        as_of=as_of,
-        use_live_fast_path=is_live_frontier,
-    )
+    if iso is not None:
+        row = _overlay_reads.query_single_visible_entity_row_branch(
+            cur,
+            company_id=company_id,
+            entity_id=entity_id,
+            principal_tokens=tokens,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            branch=iso,
+        )
+    else:
+        row = readonly.query_single_visible_entity_row(
+            cur,
+            company_id=company_id,
+            entity_id=entity_id,
+            principal_tokens=tokens,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            use_live_fast_path=is_live_frontier,
+        )
     if row is None:
         raise AccessDeniedError(
             audit_reason=(
@@ -436,6 +506,7 @@ def _read_entity_on_cursor(
         snapshot_seq=snapshot_seq,
         as_of=as_of,
         use_live_fast_path=is_live_frontier,
+        branch=iso,
     )
     return records[0]
 
@@ -458,10 +529,7 @@ def read_entity_as(
     record is missing, deleted, in the future, or unauthorized. Closes its own short read-only
     transaction automatically when called on an idle connection.
     """
-    if branch is not None and branch.branch_id is not None:
-        raise UnsupportedBranchError(
-            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
-        )
+    iso = _overlay_reads.validate_branch_for_company(branch, company_id)
     if as_of.tzinfo is None:
         raise ValueError("read_entity_as() requires timezone-aware as_of datetime")
     _ = policy_version
@@ -477,6 +545,7 @@ def read_entity_as(
                 snapshot_seq=snapshot_seq,
                 as_of=as_of,
                 token_resolver=_token_resolver,
+                branch=iso,
             )
 
     with conn.transaction(), conn.cursor() as cur:
@@ -489,6 +558,7 @@ def read_entity_as(
             snapshot_seq=snapshot_seq,
             as_of=as_of,
             token_resolver=_token_resolver,
+            branch=iso,
         )
 
 
@@ -507,23 +577,21 @@ def observe_actor_obligations(
     Strictly read-only with automatic short transaction closure on idle connections and exact
     bitemporal rollback for future witness closures.
     """
-    if branch is not None and branch.branch_id is not None:
-        raise UnsupportedBranchError(
-            f"Isolated branch_id={branch.branch_id!r} requires OverlayStoreAdapter (TC-P1)"
-        )
+    iso = _overlay_reads.validate_branch_for_company(branch, company_id)
     if as_of.tzinfo is None:
         raise ValueError("observe_actor_obligations() requires timezone-aware as_of datetime")
     if snapshot_seq < 0:
         raise ValueError("snapshot_seq must be >= 0")
 
     def _run(cur: psycopg.Cursor[Any]) -> tuple[ObservedObligation, ...]:
-        rows = readonly.fetch_actor_obligations_at_slice(
+        rows = _overlay_tool_reads.fetch_actor_obligations_merged(
             cur,
             company_id=company_id,
             actor_id=principal_id,
             snapshot_seq=snapshot_seq,
             as_of=as_of,
             active_only=active_only,
+            branch=iso,
         )
         return tuple(
             ObservedObligation(

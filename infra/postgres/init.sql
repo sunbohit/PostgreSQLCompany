@@ -21,6 +21,8 @@ ALTER ROLE pgcompany_app SET idle_in_transaction_session_timeout = '5s';
 ALTER ROLE pgcompany_app SET statement_timeout = '15s';
 ALTER ROLE pgcompany_app SET lock_timeout = '5s';
 ALTER ROLE pgcompany_app SET timezone = 'UTC';
+-- OLTP short transactions should not spawn heavy DSM parallel workers on small slices
+ALTER ROLE pgcompany_app SET max_parallel_workers_per_gather = 0;
 
 -- Least privilege: runtime app role gets DML on public tables/sequences, NOT DDL CREATE on public.
 DO $$
