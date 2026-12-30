@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import psycopg
 import pytest
+from psycopg import sql
 from tests.acceptance.golden_fixture import (
     DEFAULT_PRIVATE_CAP,
     PRIMARY_AS_OF,
@@ -206,25 +207,32 @@ def test_live_pg17_episode_raw_llm_answer_archived_in_log_segments_never_in_pg_o
         assert len(body_rows) == 2
         assert body_rows[1].payload["raw_response_text"] == canary_raw_answer
 
-        # 2. STOP CONDITION: verify ZERO raw LLM answer text exists in ANY PostgreSQL table!
+        # 2. STOP CONDITION: dynamically scan EVERY public business table in PostgreSQL (all 28+)
+        # to guarantee ZERO raw LLM answer text or API credentials ever land in ANY PG table!
         with (
             psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=True) as dconn,
             dconn.cursor() as cur,
         ):
-            for tbl in (
-                "events",
-                "action_ledger",
-                "command_receipts",
-                "entity_versions",
-                "actor_memories",
-                "outbox",
-            ):
+            cur.execute(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname = 'public' AND tablename <> 'alembic_version' "
+                "ORDER BY tablename"
+            )
+            all_public_tables = [str(row[0]) for row in cur.fetchall()]
+            assert len(all_public_tables) >= 28, (
+                f"Expected >= 28 public business tables, found {len(all_public_tables)}"
+            )
+            for tbl in all_public_tables:
                 cur.execute(
-                    f"SELECT count(*) FROM {tbl} AS t "  # noqa: S608
-                    "WHERE t.company_id = %s AND row_to_json(t)::text LIKE %s",
-                    (info.company_id, "%RAW_CANARY_8821%"),
+                    sql.SQL(
+                        "SELECT count(*) FROM public.{} AS t "
+                        "WHERE row_to_json(t)::text LIKE %s OR row_to_json(t)::text LIKE %s"
+                    ).format(sql.Identifier(tbl)),
+                    ("%RAW_CANARY_8821%", f"%{canary_token}%"),
                 )
-                assert cur.fetchone() == (0,), f"Raw LLM answer leaked into PG table {tbl!r}"
+                assert cur.fetchone() == (0,), (
+                    f"Raw LLM answer or secret leaked into PG table {tbl!r}"
+                )
 
         # 3. Verify DEBUG diagnostic logs contain ZERO secrets, prompts, or response bodies!
         assert_zero_body_diagnostic_logs(

@@ -374,24 +374,33 @@ def emit_error_telemetry(
         error.retryable,
     )
     if audit_hook is not None:
-        audit_hook(
-            LLMAuditRecord(
-                company_id=company_id,
-                caller_family=caller_family,
-                provider_id=provider_id,
-                profile_id=profile_id,
-                dialect=dialect,
-                requested_model=deployment,
-                served_model=deployment,
-                latency_ms=latency_ms,
-                usage=LLMUsage(),
-                stop_reason="error",
-                request_id=None,
-                raw_response_text="",
-                tool_calls=(),
-                error_type=type(error).__name__,
+        try:
+            audit_hook(
+                LLMAuditRecord(
+                    company_id=company_id,
+                    caller_family=caller_family,
+                    provider_id=provider_id,
+                    profile_id=profile_id,
+                    dialect=dialect,
+                    requested_model=deployment,
+                    served_model=deployment,
+                    latency_ms=latency_ms,
+                    usage=LLMUsage(),
+                    stop_reason="error",
+                    request_id=None,
+                    raw_response_text="",
+                    tool_calls=(),
+                    error_type=type(error).__name__,
+                )
             )
-        )
+        except Exception as hook_exc:
+            # Never allow audit/spool I/O faults to mask or crash core LLM telemetry.
+            logger.warning(
+                "llm_audit_hook_failed profile=%s provider=%s err=%s",
+                profile_id,
+                provider_id,
+                type(hook_exc).__name__,
+            )
 
 
 def emit_success_telemetry(
@@ -435,21 +444,30 @@ def emit_success_telemetry(
         stop_reason,
     )
     if audit_hook is not None:
-        audit_hook(
-            LLMAuditRecord(
-                company_id=company_id,
-                caller_family=caller_family,
-                provider_id=provider_id,
-                profile_id=profile_id,
-                dialect=dialect,
-                requested_model=requested_model,
-                served_model=served_model,
-                latency_ms=latency_ms,
-                usage=usage,
-                stop_reason=stop_reason,
-                request_id=request_id,
-                raw_response_text=raw_response_text,
-                tool_calls=tool_calls,
-                error_type=None,
+        try:
+            audit_hook(
+                LLMAuditRecord(
+                    company_id=company_id,
+                    caller_family=caller_family,
+                    provider_id=provider_id,
+                    profile_id=profile_id,
+                    dialect=dialect,
+                    requested_model=requested_model,
+                    served_model=served_model,
+                    latency_ms=latency_ms,
+                    usage=usage,
+                    stop_reason=stop_reason,
+                    request_id=request_id,
+                    raw_response_text=raw_response_text,
+                    tool_calls=tool_calls,
+                    error_type=None,
+                )
             )
-        )
+        except Exception as hook_exc:
+            # Never discard an already-paid LLMResponse because of local audit-disk failure!
+            logger.warning(
+                "llm_audit_hook_failed profile=%s provider=%s err=%s",
+                profile_id,
+                provider_id,
+                type(hook_exc).__name__,
+            )

@@ -339,14 +339,32 @@ def parse_jsonl_line(
     stripped = line.strip()
     if not stripped:
         return None
-    raw = json.loads(stripped)
+    try:
+        raw = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise SegmentIntegrityError(
+            f"Malformed JSON in segment seq={segment_seq} line={line_index}: {exc.msg}"
+        ) from exc
     if not isinstance(raw, dict):
-        return None
+        raise SegmentIntegrityError(
+            f"Expected JSON object in segment seq={segment_seq} line={line_index}, "
+            f"got {type(raw).__name__}"
+        )
     ts_raw = raw.get("ts_utc")
-    ts = datetime.fromisoformat(str(ts_raw))
+    try:
+        ts = datetime.fromisoformat(str(ts_raw))
+    except ValueError as exc:
+        raise SegmentIntegrityError(
+            f"Invalid ts_utc in segment seq={segment_seq} line={line_index}"
+        ) from exc
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=UTC)
-    cid = UUID(str(raw["company_id"])) if raw.get("company_id") else fallback_company_id
+    try:
+        cid = UUID(str(raw["company_id"])) if raw.get("company_id") else fallback_company_id
+    except ValueError as exc:
+        raise SegmentIntegrityError(
+            f"Invalid company_id in segment seq={segment_seq} line={line_index}"
+        ) from exc
     kind_s = str(raw.get("stream_kind") or fallback_stream_kind)
     if kind_s == "llm_usage":
         sk: LogStreamKind = "llm_usage"

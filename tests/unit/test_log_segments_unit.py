@@ -191,12 +191,22 @@ def test_acceptance_2_concurrent_multi_writer_multi_boot_contention_and_streamin
     cid = uuid.uuid4()
     other_cid = uuid.uuid4()
 
+    # Virtual wall clock for shared w1_boot1 so its 2 concurrent threads exercise real
+    # lock-scoped monotonic timestamping (ts_utc=None) while densely interleaving with
+    # w1_boot2 and w2_boot1 in [T0, T0 + 1s].
+    shared_tick = [0]
+
+    def _shared_wall_now() -> datetime:
+        shared_tick[0] += 1
+        return T0 + timedelta(milliseconds=shared_tick[0] * 5)
+
     w1_boot1 = LogSegmentWriter(
         spool_dir=tmp_path / "spool_w1_b1",
         object_store=obj_store,
         writer_id="sim-worker-1",
         boot_stamp="boot-001",
         config=SpoolConfig(max_segment_bytes=1_024, spool_max_bytes=4 * 1024 * 1024),
+        wall_now=_shared_wall_now,
     )
     w1_boot2 = LogSegmentWriter(
         spool_dir=tmp_path / "spool_w1_b2",
@@ -218,13 +228,13 @@ def test_acceptance_2_concurrent_multi_writer_multi_boot_contention_and_streamin
     expected_ids: set[str] = set()
     id_lock = threading.Lock()
 
-    def _produce(writer: LogSegmentWriter, tag: str, offset_ms: int) -> None:
+    def _produce(writer: LogSegmentWriter, tag: str, offset_ms: int | None) -> None:
         barrier.wait()
         for i in range(100):
             rec_id = f"{tag}-{i:03d}"
             with id_lock:
                 expected_ids.add(rec_id)
-            ts = T0 + timedelta(milliseconds=(i * 10) + offset_ms)
+            ts = None if offset_ms is None else T0 + timedelta(milliseconds=(i * 10) + offset_ms)
             writer.append(
                 company_id=cid,
                 stream_kind="llm_usage" if i % 2 == 0 else "audit_body",
@@ -238,8 +248,8 @@ def test_acceptance_2_concurrent_multi_writer_multi_boot_contention_and_streamin
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [
-            pool.submit(_produce, w1_boot1, "w1b1-tA", 0),
-            pool.submit(_produce, w1_boot1, "w1b1-tB", 3),
+            pool.submit(_produce, w1_boot1, "w1b1-tA", None),
+            pool.submit(_produce, w1_boot1, "w1b1-tB", None),
             pool.submit(_produce, w1_boot2, "w1b2", 1),
             pool.submit(_produce, w2_boot1, "w2b1", 2),
         ]
@@ -518,7 +528,7 @@ def test_idempotent_if_none_match_conflict_age_seal_crash_recovery_and_zero_psyc
             )
 
     # 6. STOP CONDITION static check: log_segments modules NEVER import psycopg (zero PG writes!)
-    for fname in ("log_segments.py", "_log_object_store.py", "_log_reader.py"):
+    for fname in ("log_segments.py", "_log_object_store.py", "_log_reader.py", "_log_spool.py"):
         tree = ast.parse((REPO_ROOT / "src" / "pgcompany" / "store" / fname).read_text("utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

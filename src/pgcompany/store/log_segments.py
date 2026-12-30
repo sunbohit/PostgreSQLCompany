@@ -20,23 +20,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import os
-import tempfile
 import threading
 import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from pgcompany.contracts.config import StorageConfig
 from pgcompany.store._log_object_store import (
-    OPEN_SPOOL_FILE_RE,
-    SEALED_SPOOL_FILE_RE,
     VALID_STREAM_KINDS,
     LocalLogObjectStore,
     LogObjectStore,
@@ -47,92 +41,41 @@ from pgcompany.store._log_object_store import (
     SegmentKey,
     compress_zstd,
     encode_jsonl_line,
-    iter_segment_lines,
     validate_safe_segment_token,
 )
 from pgcompany.store._log_reader import (
     LogSegmentReader,
+    SegmentLLMAuditHook,
     ZeroBodyDiagnosticAuditError,
     assert_zero_body_diagnostic_logs,
     build_llm_audit_hook,
 )
+from pgcompany.store._log_spool import (
+    DEFAULT_MAX_SEGMENT_AGE_SECONDS,
+    DEFAULT_MAX_SEGMENT_BYTES,
+    DEFAULT_SPOOL_MAX_BYTES,
+    EVICTION_STREAM_ORDER,
+    SEAL_OVERHEAD_BYTES,
+    OpenSpoolHandle,
+    PendingDropAccumulator,
+    SealedSpoolMeta,
+    SpoolConfig,
+    UploadSummary,
+    allowed_evict_streams_for,
+    atomic_write_sealed_zst,
+    count_zst_lines,
+    default_boot_stamp,
+    default_wall_now,
+    list_prioritized_sealed_segments,
+    measure_physical_spool_bytes,
+    recover_single_open_spool_file,
+    scan_initial_spool_state,
+)
 
 logger = logging.getLogger("pgcompany.store.log_segments")
 
-DEFAULT_MAX_SEGMENT_BYTES: int = 4 * 1024 * 1024  # 4 MiB
-DEFAULT_MAX_SEGMENT_AGE_SECONDS: float = 60.0
-DEFAULT_SPOOL_MAX_BYTES: int = 256 * 1024 * 1024  # 256 MiB
-_DROP_COALESCE_FLUSH_COUNT: int = 32
-_EVICTION_STREAM_ORDER: tuple[LogStreamKind, ...] = ("audit_body", "system_event")
-
 ClockFn = Callable[[], float]
 WallNowFn = Callable[[], datetime]
-
-
-@dataclass(frozen=True)
-class SpoolConfig:
-    """Configuration controlling segment sealing thresholds and Spool disk quota."""
-
-    max_segment_bytes: int = DEFAULT_MAX_SEGMENT_BYTES
-    max_segment_age_seconds: float = DEFAULT_MAX_SEGMENT_AGE_SECONDS
-    spool_max_bytes: int = DEFAULT_SPOOL_MAX_BYTES
-    usage_reserve_bytes: int | None = None
-    zstd_level: int = 3
-
-    def __post_init__(self) -> None:
-        if type(self.max_segment_bytes) is not int or self.max_segment_bytes < 256:
-            raise ValueError("SpoolConfig.max_segment_bytes must be >= 256")
-        if self.max_segment_age_seconds <= 0.0:
-            raise ValueError("SpoolConfig.max_segment_age_seconds must be > 0.0")
-        if type(self.spool_max_bytes) is not int or self.spool_max_bytes < 4_096:
-            raise ValueError("SpoolConfig.spool_max_bytes must be >= 4096")
-        if not (1 <= self.zstd_level <= 22):
-            raise ValueError("SpoolConfig.zstd_level must be in [1, 22]")
-
-    @property
-    def effective_usage_reserve_bytes(self) -> int:
-        if self.usage_reserve_bytes is not None:
-            return max(2_048, min(self.usage_reserve_bytes, self.spool_max_bytes // 2))
-        return max(4_096, min(64 * 1024, self.spool_max_bytes // 4))
-
-    @property
-    def audit_body_budget_bytes(self) -> int:
-        return max(0, self.spool_max_bytes - self.effective_usage_reserve_bytes)
-
-
-@dataclass(frozen=True)
-class UploadSummary:
-    uploaded_new: int
-    uploaded_idempotent: int
-    failed_count: int
-    remaining_sealed: int
-
-
-@dataclass
-class _OpenSpoolHandle:
-    company_id: UUID
-    stream_kind: LogStreamKind
-    seq: int
-    path: Path
-    opened_mono: float
-    record_count: int = 0
-    byte_size: int = 0
-
-
-@dataclass
-class _PendingDropAccumulator:
-    dropped_records: int = 0
-    dropped_bytes: int = 0
-    first_emitted: bool = False
-
-
-def _default_boot_stamp() -> str:
-    now = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    return f"{now}-{uuid.uuid4().hex[:8]}"
-
-
-def _default_wall_now() -> datetime:
-    return datetime.now(UTC)
 
 
 class LogSegmentWriter:
@@ -147,29 +90,72 @@ class LogSegmentWriter:
         boot_stamp: str | None = None,
         config: SpoolConfig | None = None,
         clock: ClockFn = time.monotonic,
-        wall_now: WallNowFn = _default_wall_now,
+        wall_now: WallNowFn = default_wall_now,
+        _on_seal_tmp_written: Callable[[Path], None] | None = None,
     ) -> None:
         self._spool_dir = Path(spool_dir).resolve()
         self._spool_dir.mkdir(parents=True, exist_ok=True)
         self._object_store = object_store
         self._writer_id = validate_safe_segment_token(writer_id, "writer_id")
         self._boot_stamp = validate_safe_segment_token(
-            boot_stamp or _default_boot_stamp(), "boot_stamp"
+            boot_stamp or default_boot_stamp(), "boot_stamp"
         )
         self._cfg = config or SpoolConfig()
         self._clock = clock
         self._wall_now = wall_now
+        self._on_seal_tmp_written = _on_seal_tmp_written
 
         self._lock = threading.Lock()
         self._upload_lock = threading.Lock()
-        self._next_seq_by_company: dict[UUID, int] = {}
-        self._open_handles: dict[tuple[UUID, LogStreamKind], _OpenSpoolHandle] = {}
-        self._pending_drops: dict[tuple[UUID, LogStreamKind], _PendingDropAccumulator] = {}
+        self._open_handles: dict[tuple[UUID, LogStreamKind], OpenSpoolHandle] = {}
+        self._in_flight_uploads: set[Path] = set()
+        self._pending_drops: dict[tuple[UUID, LogStreamKind], PendingDropAccumulator] = {}
+        self._last_auto_ts: dict[tuple[UUID, LogStreamKind], datetime] = {}
 
-        # Cumulative metrics for verification & observability
+        # Cumulative metrics for verification & observability (updated immediately on drop)
         self.total_dropped_records: int = 0
         self.total_dropped_bytes: int = 0
         self.total_disclosure_events: int = 0
+
+        (
+            self._tracked_spool_bytes,
+            self._sealed_index,
+            self._next_seq_by_company,
+            self._sealed_order_counter,
+        ) = scan_initial_spool_state(
+            spool_dir=self._spool_dir,
+            object_store=self._object_store,
+            writer_id=self._writer_id,
+            boot_stamp=self._boot_stamp,
+        )
+
+    @classmethod
+    def from_storage_config(
+        cls,
+        storage_cfg: StorageConfig,
+        *,
+        object_store: LogObjectStore,
+        writer_id: str,
+        boot_stamp: str | None = None,
+        max_segment_bytes: int = DEFAULT_MAX_SEGMENT_BYTES,
+        max_segment_age_seconds: float = DEFAULT_MAX_SEGMENT_AGE_SECONDS,
+        clock: ClockFn = time.monotonic,
+        wall_now: WallNowFn = default_wall_now,
+    ) -> LogSegmentWriter:
+        """Construct a ``LogSegmentWriter`` directly from ``AppConfig.storage``."""
+        return cls(
+            spool_dir=storage_cfg.log_spool_dir,
+            object_store=object_store,
+            writer_id=writer_id,
+            boot_stamp=boot_stamp,
+            config=SpoolConfig(
+                max_segment_bytes=max_segment_bytes,
+                max_segment_age_seconds=max_segment_age_seconds,
+                spool_max_bytes=storage_cfg.log_spool_max_bytes,
+            ),
+            clock=clock,
+            wall_now=wall_now,
+        )
 
     @property
     def spool_dir(self) -> Path:
@@ -185,16 +171,7 @@ class LogSegmentWriter:
 
     def current_spool_bytes(self) -> int:
         """Measure actual physical bytes currently occupied on disk under ``spool_dir``."""
-        total = 0
-        if not self._spool_dir.is_dir():
-            return 0
-        for p in self._spool_dir.rglob("*"):
-            if p.is_file():
-                try:
-                    total += p.stat().st_size
-                except FileNotFoundError:
-                    continue
-        return total
+        return measure_physical_spool_bytes(self._spool_dir)
 
     def _allocate_seq_locked(self, company_id: UUID) -> int:
         seq = self._next_seq_by_company.get(company_id, 0) + 1
@@ -208,7 +185,7 @@ class LogSegmentWriter:
 
     def _get_or_open_handle_locked(
         self, company_id: UUID, stream_kind: LogStreamKind
-    ) -> _OpenSpoolHandle:
+    ) -> OpenSpoolHandle:
         key = (company_id, stream_kind)
         handle = self._open_handles.get(key)
         if handle is not None and handle.path.is_file():
@@ -217,7 +194,7 @@ class LogSegmentWriter:
         boot_dir = self._company_boot_dir(company_id)
         path = boot_dir / f"open-{stream_kind}-{seq:08d}.jsonl"
         path.touch(exist_ok=True)
-        handle = _OpenSpoolHandle(
+        handle = OpenSpoolHandle(
             company_id=company_id,
             stream_kind=stream_kind,
             seq=seq,
@@ -251,39 +228,90 @@ class LogSegmentWriter:
             fh.flush()
         handle.record_count += 1
         handle.byte_size += len(line)
+        self._tracked_spool_bytes += len(line)
 
         age = self._clock() - handle.opened_mono
         if (
-            handle.byte_size >= self._cfg.max_segment_bytes
+            handle.byte_size >= self._cfg.effective_max_segment_bytes
             or age >= self._cfg.max_segment_age_seconds
+            or (
+                stream_kind == "llm_usage"
+                and self._tracked_spool_bytes >= (self._cfg.spool_max_bytes * 3) // 4
+                and handle.byte_size >= 1_024
+            )
         ):
             self._seal_handle_locked(handle)
         return len(line)
 
-    def _seal_handle_locked(self, handle: _OpenSpoolHandle) -> Path | None:
+    def _seal_handle_locked(self, handle: OpenSpoolHandle) -> Path | None:
         key = (handle.company_id, handle.stream_kind)
         if self._open_handles.get(key) is handle:
             del self._open_handles[key]
         if not handle.path.is_file():
             return None
         raw_bytes = handle.path.read_bytes()
+        raw_len = len(raw_bytes)
         if not raw_bytes:
             handle.path.unlink(missing_ok=True)
             return None
 
         compressed = compress_zstd(raw_bytes, level=self._cfg.zstd_level)
-        sealed_path = handle.path.parent / f"sealed-{handle.stream_kind}-{handle.seq:08d}.jsonl.zst"
-        fd, tmp_name = tempfile.mkstemp(prefix=".seal-tmp-", dir=str(handle.path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(compressed)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, sealed_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        comp_len = len(compressed)
+
+        # Ensure transient peak (existing_spool + .seal-tmp-*) stays within spool_max_bytes!
+        if self._tracked_spool_bytes + comp_len > self._cfg.spool_max_bytes:
+            self._evict_low_priority_for_quota_locked(
+                needed_bytes=comp_len,
+                target_cap_bytes=self._cfg.spool_max_bytes,
+                ts_utc=self._wall_now(),
+                allowed_evict_streams=allowed_evict_streams_for(handle.stream_kind),
+            )
+
+        # If a non-usage segment still breaches quota after evicting all lower-priority data,
+        # drop & disclose this open handle cleanly rather than overflowing spool_max_bytes.
+        if (
+            handle.stream_kind != "llm_usage"
+            and self._tracked_spool_bytes + comp_len > self._cfg.spool_max_bytes
+        ):
+            before = self._tracked_spool_bytes
+            handle.path.unlink(missing_ok=True)
+            self._tracked_spool_bytes = max(0, self._tracked_spool_bytes - raw_len)
+            self._emit_drop_disclosure_locked(
+                company_id=handle.company_id,
+                dropped_stream_kind=handle.stream_kind,
+                dropped_records=handle.record_count,
+                dropped_bytes=raw_len,
+                dropped_segments=(handle.path.name,),
+                spool_bytes_before=before,
+                spool_bytes_after=self._tracked_spool_bytes,
+                ts_utc=self._wall_now(),
+            )
+            return None
+
+        sealed_path = (
+            handle.path.parent / f"sealed-{handle.stream_kind}-{handle.seq:08d}.jsonl.zst"
+        ).resolve()
+        atomic_write_sealed_zst(
+            parent_dir=handle.path.parent,
+            sealed_path=sealed_path,
+            compressed=compressed,
+            on_tmp_written=self._on_seal_tmp_written,
+        )
         handle.path.unlink(missing_ok=True)
+
+        self._tracked_spool_bytes = max(0, self._tracked_spool_bytes - raw_len + comp_len)
+        self._sealed_order_counter += 1
+        self._sealed_index[sealed_path] = SealedSpoolMeta(
+            path=sealed_path,
+            company_id=handle.company_id,
+            writer_id=self._writer_id,
+            boot_stamp=self._boot_stamp,
+            stream_kind=handle.stream_kind,
+            seq=handle.seq,
+            byte_size=comp_len,
+            record_count=handle.record_count,
+            sealed_order=self._sealed_order_counter,
+        )
 
         # Strictly metadata-only diagnostic log (ZERO body/credentials even at DEBUG!)
         logger.debug(
@@ -295,8 +323,8 @@ class LogSegmentWriter:
             handle.stream_kind,
             handle.seq,
             handle.record_count,
-            len(raw_bytes),
-            len(compressed),
+            raw_len,
+            comp_len,
         )
         return sealed_path
 
@@ -311,11 +339,13 @@ class LogSegmentWriter:
         spool_bytes_before: int,
         spool_bytes_after: int,
         ts_utc: datetime,
+        already_counted: bool = False,
     ) -> None:
         if dropped_records <= 0 and dropped_bytes <= 0:
             return
-        self.total_dropped_records += dropped_records
-        self.total_dropped_bytes += dropped_bytes
+        if not already_counted:
+            self.total_dropped_records += dropped_records
+            self.total_dropped_bytes += dropped_bytes
         self.total_disclosure_events += 1
         disclosure_payload: dict[str, Any] = {
             "dropped_stream_kind": dropped_stream_kind,
@@ -361,10 +391,11 @@ class LogSegmentWriter:
             acc = self._pending_drops.get((cid, sk))
             if acc is None or (acc.dropped_records == 0 and acc.dropped_bytes == 0):
                 continue
-            cur_bytes = self.current_spool_bytes()
+            cur_bytes = self._tracked_spool_bytes
             recs, nbytes = acc.dropped_records, acc.dropped_bytes
             acc.dropped_records = 0
             acc.dropped_bytes = 0
+            acc.first_dropped_mono = 0.0
             self._emit_drop_disclosure_locked(
                 company_id=cid,
                 dropped_stream_kind=sk,
@@ -374,32 +405,18 @@ class LogSegmentWriter:
                 spool_bytes_before=cur_bytes,
                 spool_bytes_after=cur_bytes,
                 ts_utc=now_ts,
+                already_counted=True,
             )
 
-    def _list_evictable_spool_files_locked(
-        self, stream_kind: LogStreamKind
-    ) -> list[tuple[float, Path, UUID, int]]:
-        """List oldest sealed spool files of ``stream_kind`` across all companies."""
-        items: list[tuple[float, Path, UUID, int]] = []
-        for p in self._spool_dir.rglob(f"sealed-{stream_kind}-*.jsonl.zst"):
-            if not p.is_file():
-                continue
-            try:
-                st = p.stat()
-                rel_parts = p.relative_to(self._spool_dir).parts
-                cid = UUID(rel_parts[0])
-            except (FileNotFoundError, ValueError, IndexError):
-                continue
-            items.append((st.st_mtime, p, cid, st.st_size))
-        items.sort(key=lambda item: (item[0], str(item[1])))
+    def _list_evictable_sealed_locked(self, stream_kind: LogStreamKind) -> list[SealedSpoolMeta]:
+        """Return O(K) oldest sealed spool entries of ``stream_kind`` skipping in-flight uploads."""
+        items = [
+            meta
+            for path, meta in self._sealed_index.items()
+            if meta.stream_kind == stream_kind and path not in self._in_flight_uploads
+        ]
+        items.sort(key=lambda m: (m.sealed_order, m.seq, str(m.path)))
         return items
-
-    def _count_zst_lines(self, path: Path) -> int:
-        try:
-            raw = path.read_bytes()
-            return sum(1 for ln in iter_segment_lines(path.name, raw) if ln.strip())
-        except Exception:
-            return 1
 
     def _evict_low_priority_for_quota_locked(
         self,
@@ -407,50 +424,56 @@ class LogSegmentWriter:
         needed_bytes: int,
         target_cap_bytes: int,
         ts_utc: datetime,
+        allowed_evict_streams: Sequence[LogStreamKind] = EVICTION_STREAM_ORDER,
     ) -> int:
-        """Evict ``audit_body`` then ``system_event`` spool files (NEVER evict ``llm_usage``)."""
-        cur_bytes = self.current_spool_bytes()
-        if cur_bytes + needed_bytes <= target_cap_bytes:
-            return cur_bytes
+        """Evict lower-priority spool files (NEVER evicting ``llm_usage`` or in-flight uploads)."""
+        if self._tracked_spool_bytes + needed_bytes <= target_cap_bytes:
+            return self._tracked_spool_bytes
 
-        for evict_kind in _EVICTION_STREAM_ORDER:
-            # 1. Evict oldest sealed segments of evict_kind first
-            for _mtime, path, cid, sz in self._list_evictable_spool_files_locked(evict_kind):
-                if cur_bytes + needed_bytes <= target_cap_bytes:
-                    return cur_bytes
-                before = cur_bytes
-                rec_cnt = self._count_zst_lines(path)
-                seg_name = path.name
-                path.unlink(missing_ok=True)
-                cur_bytes = self.current_spool_bytes()
+        for evict_kind in allowed_evict_streams:
+            for meta in self._list_evictable_sealed_locked(evict_kind):
+                if self._tracked_spool_bytes + needed_bytes <= target_cap_bytes:
+                    return self._tracked_spool_bytes
+                if meta.path in self._in_flight_uploads or meta.path not in self._sealed_index:
+                    continue
+                before = self._tracked_spool_bytes
+                rec_cnt = (
+                    meta.record_count
+                    if meta.record_count is not None
+                    else count_zst_lines(meta.path)
+                )
+                seg_name = meta.path.name
+                sz = meta.byte_size
+                self._sealed_index.pop(meta.path, None)
+                meta.path.unlink(missing_ok=True)
+                self._tracked_spool_bytes = max(0, self._tracked_spool_bytes - sz)
                 self._emit_drop_disclosure_locked(
-                    company_id=cid,
+                    company_id=meta.company_id,
                     dropped_stream_kind=evict_kind,
                     dropped_records=rec_cnt,
                     dropped_bytes=sz,
                     dropped_segments=(seg_name,),
                     spool_bytes_before=before,
-                    spool_bytes_after=cur_bytes,
+                    spool_bytes_after=self._tracked_spool_bytes,
                     ts_utc=ts_utc,
                 )
 
-            if cur_bytes + needed_bytes <= target_cap_bytes:
-                return cur_bytes
+            if self._tracked_spool_bytes + needed_bytes <= target_cap_bytes:
+                return self._tracked_spool_bytes
 
-            # 2. If still over quota, evict open spool files of evict_kind
             open_handles = [h for h in self._open_handles.values() if h.stream_kind == evict_kind]
             open_handles.sort(key=lambda h: (h.opened_mono, h.seq))
             for handle in open_handles:
-                if cur_bytes + needed_bytes <= target_cap_bytes:
-                    return cur_bytes
-                before = cur_bytes
+                if self._tracked_spool_bytes + needed_bytes <= target_cap_bytes:
+                    return self._tracked_spool_bytes
+                before = self._tracked_spool_bytes
                 key = (handle.company_id, handle.stream_kind)
                 self._open_handles.pop(key, None)
-                sz = handle.path.stat().st_size if handle.path.is_file() else handle.byte_size
+                sz = handle.byte_size
                 rec_cnt = handle.record_count
                 seg_name = handle.path.name
                 handle.path.unlink(missing_ok=True)
-                cur_bytes = self.current_spool_bytes()
+                self._tracked_spool_bytes = max(0, self._tracked_spool_bytes - sz)
                 self._emit_drop_disclosure_locked(
                     company_id=handle.company_id,
                     dropped_stream_kind=evict_kind,
@@ -458,10 +481,20 @@ class LogSegmentWriter:
                     dropped_bytes=sz,
                     dropped_segments=(seg_name,),
                     spool_bytes_before=before,
-                    spool_bytes_after=cur_bytes,
+                    spool_bytes_after=self._tracked_spool_bytes,
                     ts_utc=ts_utc,
                 )
-        return cur_bytes
+        return self._tracked_spool_bytes
+
+    def _monotonic_wall_ts_locked(self, company_id: UUID, stream_kind: LogStreamKind) -> datetime:
+        """Assign a non-decreasing wall timestamp under ``_lock`` for per-channel seq order."""
+        key = (company_id, stream_kind)
+        now = self._wall_now()
+        prev = self._last_auto_ts.get(key)
+        if prev is not None and now < prev:
+            now = prev
+        self._last_auto_ts[key] = now
+        return now
 
     def append(
         self,
@@ -472,7 +505,7 @@ class LogSegmentWriter:
         payload: Mapping[str, Any],
         ts_utc: datetime | None = None,
     ) -> bool:
-        """Append one record to local spool (zero network I/O).
+        """Append one record to local spool (O(1) hot path, zero network I/O).
 
         Returns ``True`` if persisted to spool, or ``False`` if dropped by the Spool disk
         circuit breaker (with a mandatory ``log_spool_drop`` disclosure recorded in
@@ -482,25 +515,32 @@ class LogSegmentWriter:
             raise ValueError(f"Unsupported stream_kind={stream_kind!r}")
         if not record_type.strip():
             raise ValueError("record_type must be non-empty")
-        eff_ts = ts_utc or self._wall_now()
-
-        line = encode_jsonl_line(
-            ts_utc=eff_ts,
-            company_id=company_id,
-            writer_id=self._writer_id,
-            boot_stamp=self._boot_stamp,
-            stream_kind=stream_kind,
-            record_type=record_type,
-            payload=payload,
-        )
-        line_len = len(line)
+        eff_max_seg = self._cfg.effective_max_segment_bytes
+        allowed_evict = allowed_evict_streams_for(stream_kind)
 
         with self._lock:
+            eff_ts = (
+                ts_utc
+                if ts_utc is not None
+                else self._monotonic_wall_ts_locked(company_id, stream_kind)
+            )
+            line = encode_jsonl_line(
+                ts_utc=eff_ts,
+                company_id=company_id,
+                writer_id=self._writer_id,
+                boot_stamp=self._boot_stamp,
+                stream_kind=stream_kind,
+                record_type=record_type,
+                payload=payload,
+            )
+            line_len = len(line)
+            now_mono = self._clock()
             if stream_kind == "llm_usage":
                 self._evict_low_priority_for_quota_locked(
                     needed_bytes=line_len,
                     target_cap_bytes=self._cfg.spool_max_bytes,
                     ts_utc=eff_ts,
+                    allowed_evict_streams=EVICTION_STREAM_ORDER,
                 )
                 handle = self._get_or_open_handle_locked(company_id, "llm_usage")
                 with handle.path.open("ab") as fh:
@@ -508,26 +548,68 @@ class LogSegmentWriter:
                     fh.flush()
                 handle.record_count += 1
                 handle.byte_size += line_len
+                self._tracked_spool_bytes += line_len
+                under_pressure = self._tracked_spool_bytes >= (self._cfg.spool_max_bytes * 3) // 4
                 if (
-                    handle.byte_size >= self._cfg.max_segment_bytes
-                    or (self._clock() - handle.opened_mono) >= self._cfg.max_segment_age_seconds
+                    handle.byte_size >= eff_max_seg
+                    or (now_mono - handle.opened_mono) >= self._cfg.max_segment_age_seconds
+                    or (under_pressure and handle.byte_size >= 1_024)
                 ):
                     self._seal_handle_locked(handle)
                 return True
 
             body_cap = self._cfg.audit_body_budget_bytes
-            cur_bytes = self._evict_low_priority_for_quota_locked(
+            existing = self._open_handles.get((company_id, stream_kind))
+            existing_bytes = existing.byte_size if existing is not None else 0
+            will_seal = (existing_bytes + line_len) >= eff_max_seg or (
+                existing is not None
+                and (now_mono - existing.opened_mono) >= self._cfg.max_segment_age_seconds
+            )
+            seal_headroom = (existing_bytes + line_len + SEAL_OVERHEAD_BYTES) if will_seal else 0
+
+            self._evict_low_priority_for_quota_locked(
                 needed_bytes=line_len,
                 target_cap_bytes=body_cap,
                 ts_utc=eff_ts,
+                allowed_evict_streams=allowed_evict,
             )
-            if cur_bytes + line_len > body_cap:
-                acc = self._pending_drops.setdefault(
-                    (company_id, stream_kind), _PendingDropAccumulator()
+            if seal_headroom > 0:
+                self._evict_low_priority_for_quota_locked(
+                    needed_bytes=line_len + seal_headroom,
+                    target_cap_bytes=self._cfg.spool_max_bytes,
+                    ts_utc=eff_ts,
+                    allowed_evict_streams=allowed_evict,
                 )
+
+            existing_after = self._open_handles.get((company_id, stream_kind))
+            existing_after_bytes = existing_after.byte_size if existing_after is not None else 0
+            will_seal_after = (existing_after_bytes + line_len) >= eff_max_seg
+            seal_headroom_after = (
+                (existing_after_bytes + line_len + SEAL_OVERHEAD_BYTES) if will_seal_after else 0
+            )
+
+            if (
+                self._tracked_spool_bytes + line_len > body_cap
+                or self._tracked_spool_bytes + line_len + seal_headroom_after
+                > self._cfg.spool_max_bytes
+            ):
+                acc = self._pending_drops.setdefault(
+                    (company_id, stream_kind), PendingDropAccumulator()
+                )
+                if acc.dropped_records == 0:
+                    acc.first_dropped_mono = now_mono
                 acc.dropped_records += 1
                 acc.dropped_bytes += line_len
-                if not acc.first_emitted or acc.dropped_records >= _DROP_COALESCE_FLUSH_COUNT:
+                self.total_dropped_records += 1
+                self.total_dropped_bytes += line_len
+                age_exceeded = (
+                    now_mono - acc.first_dropped_mono
+                ) >= self._cfg.drop_coalesce_seconds
+                if (
+                    not acc.first_emitted
+                    or acc.dropped_records >= self._cfg.drop_coalesce_count
+                    or age_exceeded
+                ):
                     acc.first_emitted = True
                     self._flush_pending_drops_locked(company_id, stream_kind)
                 return False
@@ -538,9 +620,10 @@ class LogSegmentWriter:
                 fh.flush()
             handle.record_count += 1
             handle.byte_size += line_len
+            self._tracked_spool_bytes += line_len
             if (
-                handle.byte_size >= self._cfg.max_segment_bytes
-                or (self._clock() - handle.opened_mono) >= self._cfg.max_segment_age_seconds
+                handle.byte_size >= eff_max_seg
+                or (now_mono - handle.opened_mono) >= self._cfg.max_segment_age_seconds
             ):
                 self._seal_handle_locked(handle)
             return True
@@ -548,6 +631,7 @@ class LogSegmentWriter:
     def seal_open_segments(self, *, only_expired: bool = False) -> tuple[Path, ...]:
         """Seal open spool segments into atomic ``.jsonl.zst`` files ready for upload."""
         sealed: list[Path] = []
+        eff_max_seg = self._cfg.effective_max_segment_bytes
         with self._lock:
             if not only_expired:
                 self._flush_pending_drops_locked()
@@ -555,7 +639,7 @@ class LogSegmentWriter:
             handles = list(self._open_handles.values())
             for handle in handles:
                 expired = (now_mono - handle.opened_mono) >= self._cfg.max_segment_age_seconds
-                oversize = handle.byte_size >= self._cfg.max_segment_bytes
+                oversize = handle.byte_size >= eff_max_seg
                 if only_expired and not (expired or oversize):
                     continue
                 out = self._seal_handle_locked(handle)
@@ -564,93 +648,41 @@ class LogSegmentWriter:
         return tuple(sealed)
 
     def recover_unsealed_spool(self) -> tuple[Path, ...]:
-        """Recover leftover ``open-*.jsonl`` files from crashed prior boots (skipping torn EOF)."""
+        """Recover leftover ``open-*.jsonl`` files from crashed prior boots."""
         recovered: list[Path] = []
         with self._lock:
             active_paths = {h.path.resolve() for h in self._open_handles.values()}
             for path in sorted(self._spool_dir.rglob("open-*.jsonl")):
                 if not path.is_file() or path.resolve() in active_paths:
                     continue
-                m = OPEN_SPOOL_FILE_RE.match(path.name)
-                if m is None:
+                self._sealed_order_counter += 1
+                meta = recover_single_open_spool_file(
+                    path=path,
+                    spool_dir=self._spool_dir,
+                    zstd_level=self._cfg.zstd_level,
+                    sealed_order=self._sealed_order_counter,
+                )
+                if meta is None:
                     continue
-                stream_kind_s, seq_s = m.group(1), m.group(2)
-                valid_lines: list[bytes] = []
-                for raw_line in path.read_bytes().splitlines():
-                    if not raw_line.strip():
-                        continue
-                    try:
-                        parsed = json.loads(raw_line.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        # Torn trailing partial line from abrupt process crash — skip cleanly
-                        continue
-                    if isinstance(parsed, dict):
-                        valid_lines.append(raw_line + b"\n")
-                if not valid_lines:
-                    path.unlink(missing_ok=True)
-                    continue
-                compressed = compress_zstd(b"".join(valid_lines), level=self._cfg.zstd_level)
-                sealed_path = path.parent / f"sealed-{stream_kind_s}-{seq_s}.jsonl.zst"
-                fd, tmp_name = tempfile.mkstemp(prefix=".rec-tmp-", dir=str(path.parent))
-                tmp_path = Path(tmp_name)
-                try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(compressed)
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                    os.replace(tmp_path, sealed_path)
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-                path.unlink(missing_ok=True)
-                recovered.append(sealed_path)
+                self._sealed_index[meta.path] = meta
+                if meta.writer_id == self._writer_id and meta.boot_stamp == self._boot_stamp:
+                    self._next_seq_by_company[meta.company_id] = max(
+                        self._next_seq_by_company.get(meta.company_id, 0), meta.seq
+                    )
+                recovered.append(meta.path)
+            self._tracked_spool_bytes = measure_physical_spool_bytes(self._spool_dir)
         return tuple(recovered)
-
-    def _discover_sealed_spool_files_locked(self) -> list[tuple[int, Path, SegmentKey]]:
-        """Discover all sealed local spool segments prioritizing ``llm_usage`` BEFORE bodies."""
-        priority = {"llm_usage": 0, "system_event": 1, "audit_body": 2}
-        items: list[tuple[int, Path, SegmentKey]] = []
-        for path in sorted(self._spool_dir.rglob("sealed-*.jsonl.zst")):
-            if not path.is_file():
-                continue
-            try:
-                rel_parts = path.relative_to(self._spool_dir).parts
-                if len(rel_parts) != 4:
-                    continue
-                cid = UUID(rel_parts[0])
-                w_id, b_stamp, fname = rel_parts[1], rel_parts[2], rel_parts[3]
-                m = SEALED_SPOOL_FILE_RE.match(fname)
-                if m is None:
-                    continue
-                kind_s = m.group(1)
-                sk: LogStreamKind = (
-                    "llm_usage"
-                    if kind_s == "llm_usage"
-                    else ("audit_body" if kind_s == "audit_body" else "system_event")
-                )
-                seg_key = SegmentKey.build(
-                    company_id=cid,
-                    writer_id=w_id,
-                    boot_stamp=b_stamp,
-                    stream_kind=sk,
-                    seq=int(m.group(2)),
-                )
-            except (ValueError, IndexError):
-                continue
-            items.append((priority[sk], path, seg_key))
-        items.sort(key=lambda t: (t[0], t[2].rel_path))
-        return items
 
     def upload_sealed_segments(self) -> UploadSummary:
         """Upload all sealed local spool segments idempotently and unlink on confirmation.
 
-        Serialized by ``_upload_lock`` (separate from ``_lock``) so concurrent threads never
-        double-upload or hit Windows ``STATUS_DELETE_PENDING`` while ``append()`` stays
-        100% non-blocking on network I/O.
+        Serialized by ``_upload_lock`` (separate from ``_lock``) and pins each segment in
+        ``_in_flight_uploads`` while uploading so concurrent Spool circuit-breaker eviction
+        NEVER deletes and discloses a segment that succeeds on remote object storage.
         """
         with self._upload_lock:
             with self._lock:
                 self._flush_pending_drops_locked()
-                # Seal any llm_usage handle holding newly flushed drop disclosures
                 for key, handle in list(self._open_handles.items()):
                     if (
                         key[1] == "llm_usage"
@@ -659,19 +691,27 @@ class LogSegmentWriter:
                         >= self._cfg.max_segment_age_seconds
                     ):
                         self._seal_handle_locked(handle)
-                pending = self._discover_sealed_spool_files_locked()
+                pending = list_prioritized_sealed_segments(self._sealed_index)
 
             uploaded_new = 0
             uploaded_idem = 0
             failed = 0
-            for _prio, local_path, seg_key in pending:
+            for _prio, meta, seg_key in pending:
+                local_path = meta.path
+                # Atomically pin local_path in _in_flight_uploads under _lock before reading!
+                with self._lock:
+                    if local_path not in self._sealed_index or not local_path.is_file():
+                        continue
+                    self._in_flight_uploads.add(local_path)
+
+                succeeded = False
+                created = False
+                data_len = 0
                 try:
                     data = local_path.read_bytes()
-                except (FileNotFoundError, PermissionError):
-                    # Concurrently evicted by Spool disk circuit breaker; skip safely.
-                    continue
-                try:
+                    data_len = len(data)
                     created = self._object_store.put_if_absent(seg_key.rel_path, data)
+                    succeeded = True
                 except SegmentConflictError:
                     raise
                 except Exception as exc:
@@ -681,22 +721,30 @@ class LogSegmentWriter:
                         seg_key.rel_path,
                         type(exc).__name__,
                     )
-                    continue
-                with contextlib.suppress(PermissionError):
-                    local_path.unlink(missing_ok=True)
-                if created:
-                    uploaded_new += 1
-                else:
-                    uploaded_idem += 1
-                logger.debug(
-                    "log_segment_uploaded path=%s bytes=%d created=%s",
-                    seg_key.rel_path,
-                    len(data),
-                    created,
-                )
+                finally:
+                    with self._lock:
+                        self._in_flight_uploads.discard(local_path)
+                        if succeeded:
+                            removed = self._sealed_index.pop(local_path, None)
+                            with contextlib.suppress(PermissionError):
+                                local_path.unlink(missing_ok=True)
+                            sz = removed.byte_size if removed is not None else data_len
+                            self._tracked_spool_bytes = max(0, self._tracked_spool_bytes - sz)
+
+                if succeeded:
+                    if created:
+                        uploaded_new += 1
+                    else:
+                        uploaded_idem += 1
+                    logger.debug(
+                        "log_segment_uploaded path=%s bytes=%d created=%s",
+                        seg_key.rel_path,
+                        data_len,
+                        created,
+                    )
 
             with self._lock:
-                remaining = len(self._discover_sealed_spool_files_locked())
+                remaining = len(self._sealed_index)
             return UploadSummary(
                 uploaded_new=uploaded_new,
                 uploaded_idempotent=uploaded_idem,
@@ -735,6 +783,7 @@ __all__ = [
     "SegmentConflictError",
     "SegmentIntegrityError",
     "SegmentKey",
+    "SegmentLLMAuditHook",
     "SpoolConfig",
     "UploadSummary",
     "ZeroBodyDiagnosticAuditError",
