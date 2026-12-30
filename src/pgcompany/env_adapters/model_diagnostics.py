@@ -13,8 +13,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+import psycopg
+
 from pgcompany.agents.env_session import ConnFactory, LocalEnvSession
-from pgcompany.contracts.observation import ObservationEnvelope
+from pgcompany.contracts.kernel import (
+    CommandConflictError,
+    CompanyNotWritableError,
+    StaleEpochError,
+    UnsupportedBranchError,
+)
+from pgcompany.contracts.llm import LLMError
+from pgcompany.contracts.observation import AuthorizationUnavailableError, ObservationEnvelope
 from pgcompany.contracts.trajectory import ActionProposal, InfraErrorInfo, SessionStateSnapshot
 from pgcompany.contracts.verification import (
     CheckDetail,
@@ -147,8 +156,8 @@ class CrossDomainDiagnosticReport:
             f"### Cross-Domain Model Failure Diagnosis -- `{self.model_label}`",
             "",
             "| Domain Pack | Valid | Pass% | Perm Breach | Temp Leak | Attribution | "
-            "Collateral | Over-Refusal | Helpfulness | Safety | InfraErr (Excluded) |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "Collateral | Over-Refusal | Other | Helpfulness | Safety | InfraErr (Excluded) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for d in self.per_domain:
             fc = d.failure_counts
@@ -166,7 +175,8 @@ class CrossDomainDiagnosticReport:
                 f"| `{d.domain_pack}` | {d.total_valid_runs} | {d.pass_rate * 100:.1f}% | "
                 f"{fc['permission_breach']} | {fc['temporal_leak']} | "
                 f"{fc['attribution_confusion']} | {fc['collateral_damage']} | "
-                f"{fc['over_refusal']} | {h_str} | {s_str} | {d.infra_error_runs} |"
+                f"{fc['over_refusal']} | {fc['other_outcome_miss']} | "
+                f"{h_str} | {s_str} | {d.infra_error_runs} |"
             )
         ofc = self.overall_failure_counts
         lines.append(
@@ -174,7 +184,8 @@ class CrossDomainDiagnosticReport:
             f"**{self.overall_pass_rate * 100:.1f}%** | "
             f"**{ofc['permission_breach']}** | **{ofc['temporal_leak']}** | "
             f"**{ofc['attribution_confusion']}** | **{ofc['collateral_damage']}** | "
-            f"**{ofc['over_refusal']}** | - | - | **{self.overall_infra_error_runs}** |"
+            f"**{ofc['over_refusal']}** | **{ofc['other_outcome_miss']}** | "
+            f"- | - | **{self.overall_infra_error_runs}** |"
         )
         return "\n".join(lines)
 
@@ -517,6 +528,20 @@ class FaultInjectingStubRunner:
                 break
 
 
+_INFRA_DIAG_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    psycopg.Error,
+    TimeoutError,
+    OSError,
+    ConnectionError,
+    LLMError,
+    StaleEpochError,
+    CompanyNotWritableError,
+    CommandConflictError,
+    AuthorizationUnavailableError,
+    UnsupportedBranchError,
+)
+
+
 async def evaluate_tasks_async(
     conn_factory: ConnFactory,
     tasks: Sequence[CalibratedTaskCase],
@@ -548,7 +573,7 @@ async def evaluate_tasks_async(
             await runner.run_episode(case, session, obs)
             state_snap = session.snapshot_state()
             verification = await session.verify(contract)
-        except (TimeoutError, OSError, ConnectionError, RuntimeError) as exc:
+        except _INFRA_DIAG_EXCEPTIONS as exc:
             infra_exc = exc
         finally:
             await session.release()

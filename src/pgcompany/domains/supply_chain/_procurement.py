@@ -96,6 +96,19 @@ def compile_issue_rfq(ctx: ToolCompileContext, args: dict[str, Any]) -> Compiled
     head = ctx.fetch_authorized_entity_head(rfq_id)
     if head is None and ctx.entity_exists_any_version(rfq_id):
         return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+    if head is not None and head.entity_type != "rfq":
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS, f"Entity {rfq_id!r} is a {head.entity_type!r}, not an 'rfq'"
+        )
+    if avail_at < ctx.as_of:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS, "available_at cannot be earlier than current as_of time"
+        )
+    if head is not None and avail_at < head.available_at:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            "available_at cannot precede the prior version's available_at timestamp",
+        )
 
     cur_ver = head.version if head is not None else 0
     raw_exp = args.get("expected_version")
@@ -193,6 +206,17 @@ def compile_submit_vendor_quote(
     head = ctx.fetch_authorized_entity_head(quote_id)
     if head is None and ctx.entity_exists_any_version(quote_id):
         return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+    if head is not None and head.entity_type != "vendor_quote":
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            f"Entity {quote_id!r} is a {head.entity_type!r}, not a 'vendor_quote'",
+        )
+    if head is not None and head.metadata.get("rfq_id") not in (None, rfq_id):
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            f"Vendor quote {quote_id!r} is bound to RFQ {head.metadata.get('rfq_id')!r}, "
+            f"cannot reassign to {rfq_id!r}",
+        )
 
     cur_ver = head.version if head is not None else 0
     raw_exp = args.get("expected_version")
@@ -319,6 +343,21 @@ def compile_approve_purchase_order(
     ):
         return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
 
+    quote_rfq_id = quote_head.metadata.get("rfq_id")
+    if quote_rfq_id != rfq_id:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            f"Vendor quote {quote_id!r} belongs to RFQ {quote_rfq_id!r}, not {rfq_id!r}",
+        )
+
+    vendor_actor = quote_head.metadata.get("vendor_actor_id")
+    if ctx.actor.actor_id == quote_head.actor_id or (
+        vendor_actor is not None and str(vendor_actor) == ctx.actor.actor_id
+    ):
+        return CompiledToolAction.reject(
+            ERR_UNAUTHORIZED_ACTION, "Self-approval of own vendor quote is forbidden"
+        )
+
     raw_cap = rfq_head.metadata.get("budget_cap_usd")
     if (
         isinstance(raw_cap, (int, float))
@@ -330,9 +369,25 @@ def compile_approve_purchase_order(
             f"approved_amount_usd={approved_usd} exceeds RFQ budget_cap_usd={raw_cap}",
         )
 
+    raw_quoted = quote_head.metadata.get("quoted_amount_usd")
+    if (
+        isinstance(raw_quoted, (int, float))
+        and not isinstance(raw_quoted, bool)
+        and approved_usd > float(raw_quoted)
+    ):
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            f"approved_amount_usd={approved_usd} exceeds quoted_amount_usd={raw_quoted}",
+        )
+
     po_head = ctx.fetch_authorized_entity_head(po_id)
     if po_head is None and ctx.entity_exists_any_version(po_id):
         return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+    if po_head is not None and po_head.entity_type != "purchase_order":
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            f"Entity {po_id!r} is a {po_head.entity_type!r}, not a 'purchase_order'",
+        )
     if po_head is not None and po_head.metadata.get("status") == "approved":
         return CompiledToolAction.reject(
             ERR_IMMUTABLE_ENTITY, f"Purchase order {po_id!r} is already approved"
@@ -359,6 +414,22 @@ def compile_approve_purchase_order(
         ob = ctx.fetch_obligation(obligation_id)
         if ob is None:
             return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+        if ob.state not in ("open", "in_progress"):
+            return CompiledToolAction.reject(
+                ERR_IMMUTABLE_ENTITY,
+                f"Obligation {obligation_id!r} is already in terminal state {ob.state!r}",
+            )
+        if ob.owner_id != ctx.actor.actor_id:
+            return CompiledToolAction.reject(
+                ERR_UNAUTHORIZED_ACTION,
+                f"Cannot close obligation {obligation_id!r} owned by {ob.owner_id!r}",
+            )
+        if ob.source_entity_id is not None and ob.source_entity_id not in (rfq_id, quote_id, po_id):
+            return CompiledToolAction.reject(
+                ERR_INVALID_ARGUMENTS,
+                f"Obligation {obligation_id!r} is linked to {ob.source_entity_id!r}, "
+                f"not to {rfq_id!r}/{quote_id!r}/{po_id!r}",
+            )
         ob_writes = (
             ObligationWrite(
                 obligation_id=obligation_id,

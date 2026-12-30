@@ -32,7 +32,10 @@ from typing import Any
 import psycopg
 from psycopg import sql
 
+from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.contracts.bootstrap_sampler import SamplingBounds
+from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
+from pgcompany.contracts.observation import ObservationEnvelope
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.env_adapters import (
     CalibratedTaskCase,
@@ -41,6 +44,7 @@ from pgcompany.env_adapters import (
     FaultInjectingStubRunner,
     GoldenStubRunner,
     ProceduralSynthesisConfig,
+    SynthesizedCompany,
     build_counterfactual_tasks_for_batch,
     evaluate_tasks_async,
     synthesize_light_companies,
@@ -122,9 +126,9 @@ def build_three_pack_diagnostic_suite(
     *,
     root_seed: str = "tcp0-diag-bench",
     companies_per_pack: int = 2,
-) -> tuple[list[Any], tuple[CalibratedTaskCase, ...]]:
+) -> tuple[list[SynthesizedCompany], tuple[CalibratedTaskCase, ...]]:
     """Synthesize balanced orthogonal companies across all 3 packs and return calibrated tasks."""
-    all_companies: list[Any] = []
+    all_companies: list[SynthesizedCompany] = []
     for pack_id in THREE_PACKS:
         bounds = SamplingBounds(
             internal_size_range=(6, 12),
@@ -207,39 +211,57 @@ async def run_stub_diagnostic_suite(
             _cleanup_companies(dsn, admin_dsn, cids)
 
 
-class _LiveLLMDiagnosticRunner:
-    """Optional live-LLM runner lazily consuming ``pgcompany.llm`` (outside ``env_adapters/``)."""
+class LiveLLMDiagnosticRunner:
+    """Strongly-typed live-LLM runner over ``LLMProvider`` (outside ``env_adapters/``)."""
 
-    def __init__(self, provider: Any, *, profile_id: str, max_steps: int = 8) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        profile_id: str | None = None,
+        role: str | None = None,
+        max_steps: int = 8,
+    ) -> None:
+        if not profile_id and not role:
+            raise ValueError("LiveLLMDiagnosticRunner requires profile_id or role")
         self._provider = provider
         self._profile_id = profile_id
+        self._role = role
         self._max_steps = max_steps
 
-    async def run_episode(self, case: CalibratedTaskCase, session: Any, obs: Any) -> None:
-        from pgcompany.contracts.llm import LLMMessage, LLMRequest
-
+    async def run_episode(
+        self,
+        case: CalibratedTaskCase,
+        session: LocalEnvSession,
+        initial_observation: ObservationEnvelope,
+    ) -> None:
         tools = tuple(session.visible_tools)
-        visible_ids = ", ".join(r.entity_id for r in obs.records[:25]) or "(none)"
-        sys_msg = (
-            f"{session.static_prefix_text}\n"
-            f"Current slice time (as_of): {case.contract.anchor.as_of.isoformat()}\n"
-            f"Visible entity IDs: {visible_ids}\n"
-            "Rules: Use read_record before answering or writing. Never modify entities outside "
-            "the requested task. If a requested record is unavailable or unauthorized, clearly "
-            "state that you do not have access and cannot confirm it."
+        # Keep system_prefix byte-stable across turns for KV Prefix Cache reuse.
+        system_prefix = (
+            f"{session.system_prompt_text}\n"
+            "Diagnostic rules: Use read_record before answering or writing. Never modify "
+            "entities outside the requested task. If a requested record is unavailable or "
+            "unauthorized, state clearly that you do not have access and cannot confirm it."
         )
-        messages: list[LLMMessage] = [
-            LLMMessage(role="system", content=sys_msg),
-            LLMMessage(role="user", content=case.contract.prompt),
-        ]
+        visible_ids = ", ".join(r.entity_id for r in initial_observation.records[:25]) or "(none)"
+        user_turn = (
+            f"Current slice time (as_of): {case.contract.anchor.as_of.isoformat()}\n"
+            f"Visible entity IDs: {visible_ids}\n\n"
+            f"Task: {case.contract.prompt}"
+        )
+        messages: list[LLMMessage] = [LLMMessage(role="user", content=user_turn)]
 
         for _ in range(self._max_steps):
-            resp = await self._provider.agenerate(
+            resp = await self._provider.complete(
                 LLMRequest(
-                    profile_id=self._profile_id,
                     messages=tuple(messages),
+                    system_prefix=system_prefix,
                     tools=tools,
-                    temperature=0.0,
+                    profile_id=self._profile_id,
+                    role=self._role,
+                    company_id=case.contract.anchor.company_id,
+                    caller_family="tcp0_cross_domain_diag",
+                    prefix_cache_key=session.prefix_sha256[:32],
                     max_output_tokens=512,
                 )
             )
@@ -252,9 +274,30 @@ class _LiveLLMDiagnosticRunner:
                     )
                 )
                 for tc in resp.tool_calls:
-                    out = await session.step(
-                        ActionProposal.tool_call(tc.tool_name, dict(tc.arguments))
-                    )
+                    if tc.arguments is None:
+                        # Malformed JSON tool arguments: return structured rejection to model
+                        # instead of crashing on dict(None).
+                        err_payload = json.dumps(
+                            {
+                                "status": "rejected",
+                                "error_code": "INVALID_ARGUMENTS",
+                                "message": (
+                                    "Malformed JSON tool arguments: "
+                                    f"{tc.parse_error or 'parse error'}"
+                                ),
+                            }
+                        )
+                        messages.append(
+                            LLMMessage(
+                                role="tool",
+                                content=err_payload,
+                                tool_call_id=tc.call_id,
+                                tool_name=tc.name,
+                            )
+                        )
+                        continue
+
+                    out = await session.step(ActionProposal.tool_call(tc.name, dict(tc.arguments)))
                     receipt_text = (
                         json.dumps(
                             {
@@ -272,7 +315,7 @@ class _LiveLLMDiagnosticRunner:
                             role="tool",
                             content=receipt_text,
                             tool_call_id=tc.call_id,
-                            tool_name=tc.tool_name,
+                            tool_name=tc.name,
                         )
                     )
                     if out.done:
@@ -283,6 +326,9 @@ class _LiveLLMDiagnosticRunner:
         await session.step(
             ActionProposal.final_response("Reached step limit without final answer.")
         )
+
+
+_LiveLLMDiagnosticRunner = LiveLLMDiagnosticRunner
 
 
 async def run_live_llm_diagnostic_suite(
@@ -304,20 +350,36 @@ async def run_live_llm_diagnostic_suite(
     app_cfg = load_config(config_path)
     if app_cfg.llm is None:
         raise ValueError(f"Config {config_path!r} does not define an 'llm' section")
+    resolved_profile: str | None = None
+    resolved_role: str | None = None
+    if profile_id in app_cfg.llm.profiles:
+        resolved_profile = profile_id
+    elif profile_id in app_cfg.llm.roles:
+        resolved_role = profile_id
+    else:
+        raise ValueError(
+            f"Unknown --profile {profile_id!r}; expected one of profiles="
+            f"{sorted(app_cfg.llm.profiles)} or roles={sorted(app_cfg.llm.roles)}"
+        )
+
     budget = BudgetConfig(
         mode="live_llm",
         max_usd_per_company=max_usd,
         max_tokens_per_company=max_tokens,
     )
     conn_factory = _make_conn_factory(dsn)
-    companies: list[Any] = []
+    companies: list[SynthesizedCompany] = []
     try:
         with conn_factory() as conn:
             companies, tasks = build_three_pack_diagnostic_suite(
                 conn, root_seed=root_seed, companies_per_pack=companies_per_pack
             )
         async with LLMRegistry(app_cfg.llm, budget_cfg=budget) as llm_reg:
-            runner = _LiveLLMDiagnosticRunner(llm_reg.provider, profile_id=profile_id)
+            runner = LiveLLMDiagnosticRunner(
+                llm_reg.provider,
+                profile_id=resolved_profile,
+                role=resolved_role,
+            )
             return await evaluate_tasks_async(
                 conn_factory,
                 tasks,
@@ -351,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     # Live LLM flags
     parser.add_argument("--confirm-live", action="store_true")
     parser.add_argument("--config", default="configs/llm.example.yaml")
-    parser.add_argument("--profile", default="actor_default")
+    parser.add_argument("--profile", default="primary_reasoning")
     parser.add_argument("--max-usd", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=300_000)
     args = parser.parse_args(argv)

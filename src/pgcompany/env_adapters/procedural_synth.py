@@ -407,10 +407,30 @@ def synthesize_one_light_company(
         specialist_tok=actor_tokens[specialist_id],
     )
 
-    # Separate pending requests authored by specialist_id so approver_id never triggers
-    # anti-self-approval rules when approving knowledge_collab approval_requests.
-    approver_c1_ents = [ew for ew in c1_ents if ew.entity_type != "approval_request"]
-    specialist_c1_ents = [ew for ew in c1_ents if ew.entity_type == "approval_request"]
+    # Separate pending approval_requests and vendor_quotes so approver_id never authored the
+    # entity it must later approve (preserves strict anti-self-approval invariants).
+    non_approver_types = frozenset({"approval_request", "vendor_quote"})
+    approver_c1_ents = [ew for ew in c1_ents if ew.entity_type not in non_approver_types]
+    specialist_c1_ents = [ew for ew in c1_ents if ew.entity_type in non_approver_types]
+    approver_c1_ids = {ew.entity_id for ew in approver_c1_ents}
+    c1_approver_edges = [
+        e
+        for e in [*rep_edges, *c1_extra_edges]
+        if e.src_entity_id in approver_c1_ids or e.edge_kind == "reports_to"
+    ]
+    c1_specialist_edges = [
+        e
+        for e in c1_extra_edges
+        if e.src_entity_id not in approver_c1_ids and e.edge_kind != "reports_to"
+    ]
+    c1_approver_obs = [
+        o for o in c1_obs if o.source_entity_id is None or o.source_entity_id in approver_c1_ids
+    ]
+    c1_specialist_obs = [
+        o
+        for o in c1_obs
+        if o.source_entity_id is not None and o.source_entity_id not in approver_c1_ids
+    ]
 
     # Commit 1: Initial company entities, reporting tree, groups & obligations
     r1 = commit_command(
@@ -428,8 +448,8 @@ def synthesize_one_light_company(
             is_measurable_act=False,
             expected_versions={ew.entity_id: 0 for ew in approver_c1_ents},
             entity_writes=tuple(approver_c1_ents),
-            edge_writes=tuple([*rep_edges, *c1_extra_edges]),
-            obligation_writes=tuple(c1_obs),
+            edge_writes=tuple(c1_approver_edges),
+            obligation_writes=tuple(c1_approver_obs),
             group_membership_writes=tuple(gm_init),
             events=(
                 EventSpec(
@@ -445,26 +465,40 @@ def synthesize_one_light_company(
     r1_seq = r1.commit_seq
 
     if specialist_c1_ents:
+        sub_actor = (
+            external_id
+            if (
+                spec.domain_pack == "supply_chain"
+                and external_id is not None
+                and all(ew.entity_type == "vendor_quote" for ew in specialist_c1_ents)
+            )
+            else specialist_id
+        )
+        sub_kind: Literal["internal", "external"] = (
+            "external" if sub_actor == external_id and external_id is not None else "internal"
+        )
         r1b = commit_command(
             conn,
             KernelCommand(
                 company_id=company_id,
                 command_id=f"synth:{sample.sample_index}:c1b",
                 worker_epoch=1,
-                actor_id=specialist_id,
-                actor_kind="internal",
+                actor_id=sub_actor,
+                actor_kind=sub_kind,
                 origin_kind="actor",
                 observed_seq=r1_seq,
                 occurred_at=t_base + timedelta(minutes=1),
-                tool_name="procedural_synth_request",
+                tool_name="procedural_synth_submission",
                 is_measurable_act=False,
                 expected_versions={ew.entity_id: 0 for ew in specialist_c1_ents},
                 entity_writes=tuple(specialist_c1_ents),
+                edge_writes=tuple(c1_specialist_edges),
+                obligation_writes=tuple(c1_specialist_obs),
                 events=(
                     EventSpec(
-                        event_type="approval_request_submitted",
+                        event_type="actor_submission_seeded",
                         entity_refs=tuple(ew.entity_id for ew in specialist_c1_ents),
-                        payload={"requester_id": specialist_id},
+                        payload={"submitter_id": sub_actor},
                     ),
                 ),
             ),

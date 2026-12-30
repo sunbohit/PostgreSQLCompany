@@ -50,6 +50,11 @@ def compile_allocate_inventory_lot(
     head = ctx.fetch_authorized_entity_head(lot_id)
     if head is None and ctx.entity_exists_any_version(lot_id):
         return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+    if head is not None and head.entity_type != "inventory_lot":
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            f"Entity {lot_id!r} is a {head.entity_type!r}, not an 'inventory_lot'",
+        )
 
     raw_max = args.get("max_units")
     existing_max = head.metadata.get("max_units") if head is not None else None
@@ -57,6 +62,18 @@ def compile_allocate_inventory_lot(
     if raw_max is not None:
         if type(raw_max) is not int or raw_max < 1:
             return CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, "max_units must be >= 1")
+        if (
+            head is not None
+            and type(existing_max) is int
+            and existing_max >= 1
+            and raw_max > existing_max
+            and "procurement_approver" not in ctx.actor.capabilities()
+        ):
+            return CompiledToolAction.reject(
+                ERR_UNAUTHORIZED_ACTION,
+                f"Cannot raise max_units from {existing_max} to {raw_max} without "
+                "'procurement_approver' capability",
+            )
         max_units = raw_max
     elif type(existing_max) is int and existing_max >= 1:
         max_units = existing_max
@@ -264,6 +281,14 @@ def compile_cancel_warehouse_dock(
         return CompiledToolAction.reject(
             ERR_UNAUTHORIZED_ACTION,
             "Only the booking creator or a procurement_approver can cancel a dock slot",
+        )
+
+    booked_start = parse_aware_iso(head.metadata.get("start_at"))
+    if booked_start is not None and booked_start <= ctx.as_of:
+        return CompiledToolAction.reject(
+            ERR_IMMUTABLE_ENTITY,
+            f"Cannot cancel dock slot {slot_id!r} that already started at "
+            f"{booked_start.isoformat()}",
         )
 
     raw_rid = head.metadata.get("reservation_id")

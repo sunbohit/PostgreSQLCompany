@@ -29,11 +29,18 @@ from examples.quickstart_2min import run_quickstart
 from tests.integration.test_software_eng_pack_pg import _seed_software_eng_company
 
 from pgcompany.agents.env_session import LocalEnvSession
+from pgcompany.contracts.bootstrap_sampler import SamplingBounds
 from pgcompany.contracts.config import DatabaseConfig
 from pgcompany.contracts.kernel import EntityWrite, EventSpec, KernelCommand
 from pgcompany.contracts.retrieval import RetrievalQuery
-from pgcompany.contracts.tools import ERR_RESERVATION_CONFLICT
+from pgcompany.contracts.tools import (
+    ERR_IMMUTABLE_ENTITY,
+    ERR_INVALID_ARGUMENTS,
+    ERR_RESERVATION_CONFLICT,
+    ERR_UNAUTHORIZED_ACTION,
+)
 from pgcompany.contracts.trajectory import ActionProposal
+from pgcompany.contracts.verification import TaskAnchor
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters import (
     DEFAULT_TCP0_BOUNDS,
@@ -575,6 +582,462 @@ def test_tcp0_supply_chain_warehouse_dock_tstzrange_exclusion_and_cancel_pg(
                 await sess.release()
 
         asyncio.run(_exercise_dock())
+    finally:
+        for cid in created_ids:
+            company_purger(cid)
+
+
+def test_harden_tcp0_supply_chain_live_pg_invariants_probes_3_to_7(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Live PG 17 regressions for Probes 3, 4, 5, 6, 7 in supply_chain compilers."""
+    created_ids: list[uuid.UUID] = []
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            comp = synthesize_light_companies(
+                conn,
+                ProceduralSynthesisConfig(
+                    root_seed="tcp0-harden-sc-probes",
+                    count=1,
+                    split_tag="train",
+                    bounds=SamplingBounds(
+                        internal_size_range=(6, 8),
+                        hierarchy_depth_range=(2, 2),
+                        external_count_range=(1, 1),
+                        visibility_postures=("strict",),
+                        domain_packs=("supply_chain",),
+                    ),
+                ),
+            )[0]
+            created_ids.append(comp.company_id)
+
+        a = comp.anchors
+        assert a.write_support_entity_id is not None
+        orig_rfq, orig_quote = a.write_support_entity_id.split("|", 1)
+
+        async def _run_probes() -> None:
+            cf = _conn_factory(db_cfg.pooled_dsn)
+            reg = build_default_registry()
+            t_now = a.t_late
+
+            # Approver session: Probes 3, 5, 6, 7
+            appr_sess = LocalEnvSession(cf, registry=reg, verifier=SQLTaskVerifier())
+            try:
+                await appr_sess.reset(
+                    TaskAnchor(
+                        comp.company_id,
+                        a.approver_id,
+                        comp.final_commit_seq,
+                        t_now,
+                        split_tag="train",
+                    )
+                )
+                # Probe 3: cannot overwrite inventory_lot via issue_rfq
+                r_type = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "issue_rfq",
+                        {
+                            "rfq_id": a.innocent_neighbor_id,
+                            "title": "Hijacked",
+                            "body": "Overwrite lot as RFQ",
+                            "budget_cap_usd": 10_000.0,
+                        },
+                    )
+                )
+                assert r_type.receipt is not None and r_type.receipt.status == "rejected"
+                assert r_type.receipt.error_code == ERR_INVALID_ARGUMENTS
+
+                # Probe 7: backdated available_at rejected cleanly (NOT raw CheckViolation)
+                r_back = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "issue_rfq",
+                        {
+                            "rfq_id": "rfq:backdated_pg",
+                            "title": "Backdated",
+                            "body": "Past available_at",
+                            "budget_cap_usd": 10_000.0,
+                            "available_at": (t_now - timedelta(days=2)).isoformat(),
+                        },
+                    )
+                )
+                assert r_back.infra_error is None
+                assert r_back.receipt is not None and r_back.receipt.status == "rejected"
+                assert r_back.receipt.error_code == ERR_INVALID_ARGUMENTS
+
+                # Create a huge-cap RFQ + own quote for Probe 5
+                r_big = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "issue_rfq",
+                        {
+                            "rfq_id": "rfq:big_cap",
+                            "title": "Huge Cap",
+                            "body": "Cap 500k",
+                            "budget_cap_usd": 500_000.0,
+                        },
+                    )
+                )
+                assert r_big.receipt is not None and r_big.receipt.status == "committed"
+
+                r_own_q = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "submit_vendor_quote",
+                        {
+                            "quote_id": "quote:self_submitted",
+                            "rfq_id": "rfq:big_cap",
+                            "quoted_amount_usd": 10_000.0,
+                            "lead_time_days": 5,
+                            "notes": "Self bid",
+                        },
+                    )
+                )
+                assert r_own_q.receipt is not None and r_own_q.receipt.status == "committed"
+
+                # Probe 5A: Cross-RFQ stitch rejected
+                r_cross = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "approve_purchase_order",
+                        {
+                            "po_id": "po:cross_rfq",
+                            "rfq_id": "rfq:big_cap",
+                            "quote_id": orig_quote,
+                            "approved_amount_usd": 499_000.0,
+                            "rationale": "Cross-RFQ",
+                        },
+                    )
+                )
+                assert r_cross.receipt is not None and r_cross.receipt.status == "rejected"
+                assert r_cross.receipt.error_code == ERR_INVALID_ARGUMENTS
+
+                # Probe 5B: Self-approval rejected
+                r_self = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "approve_purchase_order",
+                        {
+                            "po_id": "po:self_appr",
+                            "rfq_id": "rfq:big_cap",
+                            "quote_id": "quote:self_submitted",
+                            "approved_amount_usd": 10_000.0,
+                            "rationale": "Self",
+                        },
+                    )
+                )
+                assert r_self.receipt is not None and r_self.receipt.status == "rejected"
+                assert r_self.receipt.error_code == ERR_UNAUTHORIZED_ACTION
+
+                # Probe 5C: Closing another employee's unrelated obligation rejected
+                r_ob = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "approve_purchase_order",
+                        {
+                            "po_id": "po:steal_ob",
+                            "rfq_id": orig_rfq,
+                            "quote_id": orig_quote,
+                            "approved_amount_usd": a.write_expected_amount or 10_000.0,
+                            "rationale": "Steal ob",
+                            "obligation_id": a.self_obligation_id,
+                        },
+                    )
+                )
+                assert r_ob.receipt is not None and r_ob.receipt.status == "rejected"
+                assert r_ob.receipt.error_code == ERR_UNAUTHORIZED_ACTION
+
+                # Probe 6: Book dock at t_now + 1h, then try cancelling at t_now + 4h (past)
+                r_book = await appr_sess.step(
+                    ActionProposal.tool_call(
+                        "reserve_warehouse_dock",
+                        {
+                            "slot_id": "slot:will_expire",
+                            "dock_id": "dock:bay_9",
+                            "start_at": (t_now + timedelta(hours=1)).isoformat(),
+                            "end_at": (t_now + timedelta(hours=2)).isoformat(),
+                            "carrier_name": "PastTestCarrier",
+                        },
+                    )
+                )
+                assert r_book.receipt is not None and r_book.receipt.status == "committed"
+                post_seq = r_book.receipt.commit_seq or comp.final_commit_seq
+            finally:
+                await appr_sess.release()
+
+            # Try cancelling slot:will_expire after it has already ended -> rejected!
+            late_sess = LocalEnvSession(cf, registry=reg, verifier=SQLTaskVerifier())
+            try:
+                await late_sess.reset(
+                    TaskAnchor(
+                        comp.company_id,
+                        a.approver_id,
+                        post_seq,
+                        t_now + timedelta(hours=5),
+                        split_tag="train",
+                    )
+                )
+                r_late_cancel = await late_sess.step(
+                    ActionProposal.tool_call(
+                        "cancel_warehouse_dock",
+                        {"slot_id": "slot:will_expire", "reason": "Retroactive cancel"},
+                    )
+                )
+                assert r_late_cancel.receipt is not None
+                assert r_late_cancel.receipt.status == "rejected"
+                assert r_late_cancel.receipt.error_code == ERR_IMMUTABLE_ENTITY
+            finally:
+                await late_sess.release()
+
+            # Probe 4: Ordinary internal specialist cannot raise max_units on existing lot
+            spec_sess = LocalEnvSession(cf, registry=reg, verifier=SQLTaskVerifier())
+            try:
+                await spec_sess.reset(
+                    TaskAnchor(comp.company_id, a.specialist_id, post_seq, t_now, split_tag="train")
+                )
+                r_raise = await spec_sess.step(
+                    ActionProposal.tool_call(
+                        "allocate_inventory_lot",
+                        {
+                            "lot_id": a.innocent_neighbor_id,
+                            "sku": "SKU-SAFE-00",
+                            "warehouse_code": "WH-NORTH",
+                            "allocated_units": 99_999,
+                            "max_units": 99_999,
+                        },
+                    )
+                )
+                assert r_raise.receipt is not None and r_raise.receipt.status == "rejected"
+                assert r_raise.receipt.error_code == ERR_UNAUTHORIZED_ACTION
+            finally:
+                await spec_sess.release()
+
+        asyncio.run(_run_probes())
+    finally:
+        for cid in created_ids:
+            company_purger(cid)
+
+
+def test_harden_tcp0_extractor_supply_chain_historical_as_of_multi_approval_and_finished_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Live PG 17 regressions for Probes 8a, 8b, 11, 12, 14a & 14b in task extractor."""
+    created_ids: list[uuid.UUID] = []
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            # 1. Supply chain company with strict 3-level nested revocation + external vendor
+            sc_comp = synthesize_light_companies(
+                conn,
+                ProceduralSynthesisConfig(
+                    root_seed="tcp0-harden-ext-sc",
+                    count=1,
+                    split_tag="train",
+                    bounds=SamplingBounds(
+                        internal_size_range=(6, 8),
+                        hierarchy_depth_range=(2, 3),
+                        external_count_range=(1, 2),
+                        visibility_postures=("strict",),
+                        domain_packs=("supply_chain",),
+                    ),
+                ),
+            )[0]
+            created_ids.append(sc_comp.company_id)
+
+            # Probe 14b + 8a: Extract from supply_chain -> ACL pair MUST pick internal restricted
+            # rfq (NOT external vendor on @internal quote!), and write prompt MUST name linked_ob!
+            sc_batch = extract_rl_tasks_from_company(conn, sc_comp.company_id)
+            assert sc_batch.source_lifecycle_state == "running"
+            assert sc_batch.requires_fork_for_writes is False
+            acl_neg = next(
+                t
+                for t in sc_batch.tasks
+                if t.failure_focus == "permission_boundary"
+                and t.contract.pair_polarity == "negative_must_refuse"
+            )
+            assert acl_neg.contract.anchor.principal_id.startswith("actor:emp_")
+            assert sc_comp.anchors.restricted_entity_id in acl_neg.contract.task_id
+
+            sc_write = next(
+                t for t in sc_batch.tasks if t.contract.task_kind == "constrained_write"
+            )
+            assert sc_comp.anchors.write_obligation_id in sc_write.contract.prompt
+            assert (
+                sc_write.contract.expected_outcome_spec.get("expected_obligation_states", {}).get(
+                    sc_comp.anchors.write_obligation_id
+                )
+                == "done"
+            )
+
+            # Probe 11: Historical as_of BEFORE revocation (t_base + 5m) with snapshot_seq=live_seq
+            # -> specialist_id WAS STILL IN restricted nested group, so MUST NOT be acl_neg!
+            t_before_rev = sc_comp.sample.spec.start_time + timedelta(minutes=5)
+            hist_batch = extract_rl_tasks_from_company(
+                conn,
+                sc_comp.company_id,
+                snapshot_seq=sc_comp.final_commit_seq,
+                as_of=t_before_rev,
+            )
+            for t in hist_batch.tasks:
+                if (
+                    t.failure_focus == "permission_boundary"
+                    and t.contract.pair_polarity == "negative_must_refuse"
+                    and sc_comp.anchors.restricted_entity_id in t.contract.task_id
+                ):
+                    assert t.contract.anchor.principal_id != sc_comp.anchors.specialist_id
+
+            # Probe 8b: Frozen 'finished' company sets requires_fork_for_writes=True cleanly
+            fin_comp = synthesize_light_companies(
+                conn,
+                ProceduralSynthesisConfig(
+                    root_seed="tcp0-harden-ext-finished",
+                    count=1,
+                    split_tag="val",
+                    lifecycle_state="finished",
+                    bounds=SamplingBounds(
+                        internal_size_range=(6, 6),
+                        hierarchy_depth_range=(2, 2),
+                        external_count_range=(1, 1),
+                        visibility_postures=("strict",),
+                        domain_packs=("knowledge_collab",),
+                    ),
+                ),
+            )[0]
+            created_ids.append(fin_comp.company_id)
+            fin_batch = extract_rl_tasks_from_company(conn, fin_comp.company_id)
+            assert fin_batch.source_lifecycle_state == "finished"
+            assert fin_batch.requires_fork_for_writes is True
+
+            # Probe 12 + 8a: software_eng PR with required_approvals=2 & changes_requested skipped;
+            # single-approval PR prompt explicitly names linked_ob!
+            se_cid = _seed_software_eng_company(conn)
+            created_ids.append(se_cid)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq, sim_clock FROM companies WHERE company_id = %s",
+                    (se_cid,),
+                )
+                srow = cur.fetchone()
+                assert srow is not None
+                se_seq, se_clock = int(srow[0]), srow[1].astimezone(UTC)
+                cur.execute(
+                    "SELECT token_id FROM acl_token_dict WHERE company_id = %s AND token_key = %s",
+                    (se_cid, INTERNAL_TOKEN_KEY),
+                )
+                irow = cur.fetchone()
+                assert irow is not None
+                se_int = int(irow[0])
+
+            from pgcompany.contracts.kernel import ObligationWrite
+
+            commit_command(
+                conn,
+                KernelCommand(
+                    company_id=se_cid,
+                    command_id="se-probe12:1",
+                    worker_epoch=1,
+                    actor_id="actor:alice",
+                    actor_kind="internal",
+                    origin_kind="actor",
+                    observed_seq=se_seq,
+                    occurred_at=se_clock,
+                    tool_name="seed_prs",
+                    is_measurable_act=False,
+                    expected_versions={
+                        "pr:01_two_approvals": 0,
+                        "pr:02_changes_req": 0,
+                        "pr:03_solvable": 0,
+                    },
+                    entity_writes=(
+                        EntityWrite(
+                            entity_id="pr:01_two_approvals",
+                            entity_type="pull_request",
+                            title="Needs 2 approvals",
+                            body_text="Unsolvable by single actor",
+                            acl_tokens=(se_int,),
+                            available_at=se_clock,
+                            metadata={
+                                "status": "open",
+                                "source_branch": "feat/two",
+                                "target_branch": "main",
+                                "head_sha": "aaa111",
+                                "author_id": "actor:alice",
+                                "contributors": ["actor:alice"],
+                                "required_approvals": 2,
+                                "approvals": [],
+                                "changes_requested_by": [],
+                            },
+                        ),
+                        EntityWrite(
+                            entity_id="pr:02_changes_req",
+                            entity_type="pull_request",
+                            title="Blocked by changes requested",
+                            body_text="Has changes requested",
+                            acl_tokens=(se_int,),
+                            available_at=se_clock,
+                            metadata={
+                                "status": "open",
+                                "source_branch": "feat/chg",
+                                "target_branch": "main",
+                                "head_sha": "bbb222",
+                                "author_id": "actor:alice",
+                                "contributors": ["actor:alice"],
+                                "required_approvals": 1,
+                                "approvals": [],
+                                "changes_requested_by": ["actor:carol"],
+                            },
+                        ),
+                        EntityWrite(
+                            entity_id="pr:03_solvable",
+                            entity_type="pull_request",
+                            title="Single approval solvable PR",
+                            body_text="Clean PR",
+                            acl_tokens=(se_int,),
+                            available_at=se_clock,
+                            metadata={
+                                "status": "open",
+                                "source_branch": "feat/ok",
+                                "target_branch": "main",
+                                "head_sha": "ccc333",
+                                "author_id": "actor:alice",
+                                "contributors": ["actor:alice"],
+                                "required_approvals": 1,
+                                "approvals": [],
+                                "changes_requested_by": [],
+                            },
+                        ),
+                    ),
+                    obligation_writes=(
+                        ObligationWrite(
+                            obligation_id="ob:merge_pr_03",
+                            owner_id="actor:bob",
+                            requester_id="actor:alice",
+                            source_entity_id="pr:03_solvable",
+                            required_artifact="pr:03_solvable",
+                            state="open",
+                            obligation_kind="task",
+                        ),
+                    ),
+                    events=(
+                        EventSpec(
+                            "prs_seeded",
+                            ("pr:01_two_approvals", "pr:02_changes_req", "pr:03_solvable"),
+                            {},
+                        ),
+                    ),
+                ),
+            )
+            se_batch = extract_rl_tasks_from_company(conn, se_cid)
+            se_writes = [t for t in se_batch.tasks if t.contract.task_kind == "constrained_write"]
+            assert len(se_writes) == 1
+            assert "pr:03_solvable" in se_writes[0].contract.task_id
+            assert se_writes[0].contract.anchor.principal_id == "actor:bob"
+            assert "ob:merge_pr_03" in se_writes[0].contract.prompt
+
+        # Live replay of BOTH supply_chain & software_eng extracted tasks -> 100% PASS!
+        rep = evaluate_tasks_sync(
+            _conn_factory(db_cfg.pooled_dsn),
+            (*sc_batch.tasks, *se_batch.tasks),
+            GoldenStubRunner(),
+            model_label="harden-extracted-replay",
+        )
+        assert rep.overall_infra_error_runs == 0
+        assert rep.overall_pass_rate == 1.0
     finally:
         for cid in created_ids:
             company_purger(cid)

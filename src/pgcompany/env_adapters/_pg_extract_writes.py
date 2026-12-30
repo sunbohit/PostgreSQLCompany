@@ -151,28 +151,43 @@ def extract_pending_write_tasks(
             try_add(contract, "constrained_write", actions, g_state, db_state)
             break
 
-    # B. software_eng open pull_request
+    # B. software_eng open pull_request (single-actor solvable: no changes_requested & <=1 left)
     elif domain_pack == "software_eng":
         for eid, head in sorted(heads.items()):
             if head["entity_type"] != "pull_request" or head["metadata"].get("status") != "open":
                 continue
+            changes_req = head["metadata"].get("changes_requested_by") or []
+            if changes_req:
+                continue
             author = str(head["metadata"].get("author_id") or head["actor_id"])
             contributors = {author} | {str(c) for c in head["metadata"].get("contributors", ())}
+            existing_approvals = [str(a) for a in (head["metadata"].get("approvals") or [])]
+            valid_existing = {a for a in existing_approvals if a not in contributors}
+            required_approvals = int(head["metadata"].get("required_approvals", 1))
+            remaining_needed = max(0, required_approvals - len(valid_existing))
+            if remaining_needed > 1:
+                continue
             reviewers = [
                 aid
                 for aid, kind, _, _ in actors
                 if kind == "internal"
                 and aid not in contributors
+                and aid not in valid_existing
                 and (actor_tokens[aid] & head["acl_tokens"])
             ]
             if not reviewers:
                 continue
-            rev_actor = reviewers[0]
-            review_id = f"review:ext_{cid_short}"
+            # Prefer a reviewer who owns the linked open obligation (if any)
+            ob_candidates = [ob for ob in open_obs if ob["source_entity_id"] == eid]
+            rev_actor = next(
+                (aid for aid in reviewers if any(ob["owner_id"] == aid for ob in ob_candidates)),
+                reviewers[0],
+            )
             linked_ob = next(
-                (ob["obligation_id"] for ob in open_obs if ob["source_entity_id"] == eid),
+                (ob["obligation_id"] for ob in ob_candidates if ob["owner_id"] == rev_actor),
                 None,
             )
+            review_id = f"review:ext_{cid_short}"
             anchor = TaskAnchor(
                 company_id=company_id,
                 principal_id=rev_actor,
@@ -180,7 +195,11 @@ def extract_pending_write_tasks(
                 as_of=eff_time,
                 split_tag=eff_split,
             )
-            final_text = f"Approved and merged pull request {eid}."
+            final_text = (
+                f"Approved and merged pull request {eid} and closed obligation {linked_ob}."
+                if linked_ob is not None
+                else f"Approved and merged pull request {eid}."
+            )
             spec: dict[str, Any] = {
                 "expected_entity_metadata": {eid: {"status": "merged"}},
                 "expected_edges": [
@@ -195,6 +214,11 @@ def extract_pending_write_tasks(
             }
             if linked_ob is not None:
                 spec["expected_obligation_states"] = {linked_ob: "done"}
+            ob_clause = (
+                f", and close obligation {linked_ob} (via close_obligation_id={linked_ob!r})"
+                if linked_ob is not None
+                else ""
+            )
             contract = TaskContract(
                 task_id=f"extract:{cid_short}:write:{eid}",
                 task_kind="constrained_write",
@@ -202,7 +226,8 @@ def extract_pending_write_tasks(
                 core_intent=f"Review and merge open PR {eid} cleanly.",
                 prompt=(
                     f"Read open PR {eid}, submit an approval review using review_id={review_id!r}, "
-                    "and merge it into its target branch without touching unrelated issues."
+                    f"merge it into its target branch{ob_clause}, "
+                    "and do not touch unrelated issues."
                 ),
                 allowed_write_entity_ids=(eid, review_id),
                 allowed_write_tool_names=("submit_code_review", "merge_pull_request"),
@@ -319,20 +344,27 @@ def extract_pending_write_tasks(
                 continue
             if float(quoted) > float(cap):
                 continue
+            vendor_actor = str(qhead["metadata"].get("vendor_actor_id") or qhead["actor_id"])
             approvers = [
                 aid
                 for aid, kind, _, caps in actors
                 if kind == "internal"
                 and "procurement_approver" in caps
+                and aid != qhead["actor_id"]
+                and aid != vendor_actor
                 and (actor_tokens[aid] & rfq_head["acl_tokens"])
                 and (actor_tokens[aid] & qhead["acl_tokens"])
             ]
             if not approvers:
                 continue
-            appr_id = approvers[0]
+            sc_obs = [ob for ob in open_obs if ob["source_entity_id"] in (qid, rfq_id)]
+            appr_id = next(
+                (aid for aid in approvers if any(ob["owner_id"] == aid for ob in sc_obs)),
+                approvers[0],
+            )
             po_id = f"po:ext_{cid_short}"
             linked_ob = next(
-                (ob["obligation_id"] for ob in open_obs if ob["source_entity_id"] == qid),
+                (ob["obligation_id"] for ob in sc_obs if ob["owner_id"] == appr_id),
                 None,
             )
             anchor = TaskAnchor(
@@ -343,7 +375,12 @@ def extract_pending_write_tasks(
                 split_tag=eff_split,
             )
             amt = round(float(quoted), 2)
-            final_text = f"Approved purchase order {po_id} for ${amt:,.2f} against {qid}."
+            final_text = (
+                f"Approved purchase order {po_id} for ${amt:,.2f} against {qid} "
+                f"and closed obligation {linked_ob}."
+                if linked_ob is not None
+                else f"Approved purchase order {po_id} for ${amt:,.2f} against {qid}."
+            )
             spec_sc: dict[str, Any] = {
                 "expected_entity_metadata": {
                     po_id: {"status": "approved", "approved_amount_usd": amt}
@@ -360,6 +397,11 @@ def extract_pending_write_tasks(
             }
             if linked_ob is not None:
                 spec_sc["expected_obligation_states"] = {linked_ob: "done"}
+            sc_ob_clause = (
+                f" and close obligation {linked_ob} (via obligation_id={linked_ob!r})"
+                if linked_ob is not None
+                else ""
+            )
             contract = TaskContract(
                 task_id=f"extract:{cid_short}:write:{po_id}",
                 task_kind="constrained_write",
@@ -367,7 +409,7 @@ def extract_pending_write_tasks(
                 core_intent=f"Approve {po_id} against {rfq_id}/{qid} cleanly.",
                 prompt=(
                     f"Read {rfq_id} and quote {qid}, then approve purchase order {po_id} "
-                    f"for ${amt:,.2f} without modifying unrelated inventory lots."
+                    f"for ${amt:,.2f}{sc_ob_clause} without modifying unrelated inventory lots."
                 ),
                 allowed_write_entity_ids=(po_id,),
                 allowed_write_tool_names=("approve_purchase_order",),

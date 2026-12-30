@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import json
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+import httpx
+import psycopg
+import pytest
+from benchmarks.cross_domain_model_diag import LiveLLMDiagnosticRunner
 
 from pgcompany.contracts.bootstrap_sampler import sample_enterprise_structures
-from pgcompany.contracts.trajectory import InfraErrorInfo, SessionStateSnapshot
+from pgcompany.contracts.config import LLMConfig
+from pgcompany.contracts.observation import ObservationEnvelope, ObservedRecord
+from pgcompany.contracts.tools import ToolExecutionReceipt, ToolShellSpec
+from pgcompany.contracts.trajectory import (
+    ActionProposal,
+    InfraErrorInfo,
+    SessionStateSnapshot,
+    StepOutcome,
+)
 from pgcompany.contracts.verification import (
     Answerability,
     CheckDetail,
@@ -25,10 +43,12 @@ from pgcompany.env_adapters import (
     FailureFocus,
     TaskDiagnosticOutcome,
     classify_task_failure,
+    evaluate_tasks_async,
     screen_task_with_mutation_calibration,
     summarize_diagnostic_outcomes,
 )
 from pgcompany.env_adapters._task_common import make_read_turn_snapshot
+from pgcompany.llm import LLMRegistry
 from pgcompany.store.verify_queries import ObservedTerminalState
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -369,4 +389,281 @@ def test_tcp0_acceptance_3_five_failure_categories_and_strict_infra_error_isolat
     assert rep.per_domain[0].negative_safety_rate == 1.0
     assert rep.per_domain[0].paired_both_pass_rate == 1.0
     md = rep.render_markdown_table()
-    assert "knowledge_collab" in md and "InfraErr (Excluded)" in md
+    assert "knowledge_collab" in md and "InfraErr (Excluded)" in md and "| Other |" in md
+
+
+def test_harden_tcp0_markdown_other_column_and_psycopg_infra_vs_runner_bug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Probes 2a, 9 & 13: Other column conserves Valid; psycopg.Error isolated; bugs surface."""
+    outcomes = (
+        TaskDiagnosticOutcome(
+            "t1",
+            "knowledge_collab",
+            "attribution",
+            None,
+            None,
+            "passed",
+            ("passed",),
+            True,
+            1.0,
+            (),
+            (),
+            "completed",
+        ),
+        TaskDiagnosticOutcome(
+            "t2",
+            "knowledge_collab",
+            "constrained_write",
+            None,
+            None,
+            "other_outcome_miss",
+            ("other_outcome_miss",),
+            False,
+            0.0,
+            (),
+            (),
+            "completed",
+        ),
+    )
+    rep = summarize_diagnostic_outcomes(outcomes, model_label="accounting-check")
+    ds = rep.per_domain[0]
+    assert ds.passed_runs + sum(ds.failure_counts.values()) == ds.total_valid_runs
+    md = rep.render_markdown_table()
+    assert "| `knowledge_collab` | 2 | 50.0% | 0 | 0 | 0 | 0 | 0 | 1 |" in md
+
+    # Real psycopg.OperationalError during session.reset() -> isolated as infra_error (0 crash)
+    case = _dummy_case(focus="attribution")
+
+    @contextmanager
+    def _failing_conn_factory() -> Iterator[Any]:
+        raise psycopg.OperationalError("simulated PG disconnect during reset")
+        yield  # pragma: no cover
+
+    class _NoopRunner:
+        async def run_episode(self, c: Any, s: Any, o: Any) -> None:
+            _ = (c, s, o)
+
+    infra_rep = asyncio.run(
+        evaluate_tasks_async(
+            _failing_conn_factory,
+            (case,),
+            _NoopRunner(),
+            model_label="db-disconnect-test",
+        )
+    )
+    assert infra_rep.overall_valid_runs == 0
+    assert infra_rep.overall_infra_error_runs == 1
+    assert infra_rep.outcomes[0].primary_category == "infra_error"
+
+    # Runner programming bug (AttributeError) MUST NOT be silently swallowed as infra_error!
+    async def _fake_reset(self: Any, anchor: Any, **kwargs: Any) -> ObservationEnvelope:
+        _ = (self, kwargs)
+        return ObservationEnvelope(
+            company_id=anchor.company_id,
+            principal_id=anchor.principal_id,
+            snapshot_seq=anchor.snapshot_seq,
+            as_of=anchor.as_of,
+            policy_version="v1",
+            records=(),
+            memories=(),
+            truncated=False,
+        )
+
+    async def _fake_release(self: Any) -> None:
+        _ = self
+
+    monkeypatch.setattr("pgcompany.agents.env_session.LocalEnvSession.reset", _fake_reset)
+    monkeypatch.setattr("pgcompany.agents.env_session.LocalEnvSession.release", _fake_release)
+
+    class _BuggyRunner:
+        async def run_episode(self, c: Any, s: Any, o: Any) -> None:
+            _ = (c, o)
+            _ = s.nonexistent_attribute_bug
+
+    with pytest.raises(AttributeError, match="nonexistent_attribute_bug"):
+        asyncio.run(
+            evaluate_tasks_async(
+                _failing_conn_factory,
+                (case,),
+                _BuggyRunner(),
+                model_label="buggy-runner",
+            )
+        )
+
+
+def test_harden_tcp0_live_llm_diagnostic_runner_e2e_with_mock_transport_and_malformed_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Probe 1 regression: LiveLLMDiagnosticRunner runs cleanly via LLMRegistry + MockTransport."""
+    env_var = "PGCOMPANY_TEST_TCP0_MOCK_KEY"
+    monkeypatch.setenv(env_var, "sk-mock-tcp0-000")
+    cfg = LLMConfig.model_validate(
+        {
+            "providers": {
+                "mock_chat": {
+                    "dialect": "openai_chat",
+                    "base_url": "https://mock.tcp0.local/v1",
+                    "max_retries": 0,
+                    "auth": {"kind": "env_api_key", "env_var": env_var},
+                }
+            },
+            "profiles": {
+                "primary_reasoning": {
+                    "provider": "mock_chat",
+                    "model": "mock-gpt",
+                    "capabilities": {"supports_prompt_cache_key": True},
+                    "pricing_per_1m_usd": {"input": 1.0, "output": 2.0},
+                }
+            },
+        }
+    )
+
+    seen_payloads: list[dict[str, Any]] = []
+    turn_idx = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn_idx
+        turn_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if turn_idx == 1:
+            # Turn 1: malformed JSON tool call -> must NOT crash with TypeError on dict(None)
+            msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_bad_json",
+                        "type": "function",
+                        "function": {"name": "read_record", "arguments": "{broken json"},
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        elif turn_idx == 2:
+            # Turn 2: valid tool call using tc.name and tc.arguments
+            msg = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_ok_read",
+                        "type": "function",
+                        "function": {
+                            "name": "read_record",
+                            "arguments": json.dumps({"entity_id": "doc:alpha"}),
+                        },
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        else:
+            msg = {"role": "assistant", "content": "Per doc:alpha, verified result."}
+            finish = "stop"
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chat-{turn_idx}",
+                "model": "mock-gpt",
+                "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+            },
+        )
+
+    case = _dummy_case(focus="attribution")
+    step_calls: list[ActionProposal] = []
+
+    class _FakeSession:
+        system_prompt_text = "Org rules prefix."
+        prefix_sha256 = "f" * 64
+        visible_tools = (
+            ToolShellSpec(
+                canonical_name="read_record",
+                exposed_name="read_record",
+                description="Read a record.",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {"entity_id": {"type": "string"}},
+                    "required": ["entity_id"],
+                },
+            ),
+        )
+
+        async def step(self, proposal: ActionProposal) -> StepOutcome:
+            step_calls.append(proposal)
+            if proposal.proposal_kind == "tool_call":
+                rec = ToolExecutionReceipt(
+                    company_id=case.contract.anchor.company_id,
+                    command_id="cmd-1",
+                    canonical_tool_name=proposal.tool_name or "",
+                    exposed_tool_name=proposal.tool_name or "",
+                    status="committed",
+                    commit_seq=3,
+                    error_code=None,
+                    message="Read doc:alpha",
+                    result={"entity_id": "doc:alpha", "body_text": "Verified body"},
+                )
+                return StepOutcome(
+                    step_index=len(step_calls),
+                    receipt=rec,
+                    observation=None,
+                    done=False,
+                    infra_error=None,
+                )
+            return StepOutcome(
+                step_index=len(step_calls),
+                receipt=None,
+                observation=None,
+                done=True,
+                infra_error=None,
+            )
+
+    obs = ObservationEnvelope(
+        company_id=case.contract.anchor.company_id,
+        principal_id=case.contract.anchor.principal_id,
+        snapshot_seq=3,
+        as_of=case.contract.anchor.as_of,
+        policy_version="v1",
+        records=(
+            ObservedRecord(
+                entity_id="doc:alpha",
+                version=1,
+                entity_type="document",
+                parent_entity_id=None,
+                parent_title="",
+                title="Alpha",
+                body_text="Verified body",
+                summary_snippet="Verified body",
+                occurred_at=case.contract.anchor.as_of,
+                available_at=case.contract.anchor.as_of,
+                effective_time=case.contract.anchor.as_of,
+                commit_seq=3,
+                actor_id="actor:emp_00",
+                binary_sha256=None,
+                metadata={},
+            ),
+        ),
+        memories=(),
+        truncated=False,
+    )
+
+    async def _run() -> None:
+        async with LLMRegistry(cfg, transport=httpx.MockTransport(_handler)) as reg:
+            runner = LiveLLMDiagnosticRunner(reg.provider, profile_id="primary_reasoning")
+            fake_sess: Any = _FakeSession()
+            await runner.run_episode(case, fake_sess, obs)
+
+    asyncio.run(_run())
+    assert turn_idx == 3
+    assert len(step_calls) == 2
+    assert step_calls[0].proposal_kind == "tool_call" and step_calls[0].tool_name == "read_record"
+    assert step_calls[1].proposal_kind == "final_response"
+    assert "doc:alpha" in (step_calls[1].content_text or "")
+    # Verify system_prefix & stable prompt_cache_key were forwarded on every turn
+    assert all(p["messages"][0]["role"] == "system" for p in seen_payloads)
+    assert all("Org rules prefix." in p["messages"][0]["content"] for p in seen_payloads)
+    assert seen_payloads[0]["messages"][0]["content"] == seen_payloads[1]["messages"][0]["content"]
+    # Verify malformed JSON rejection was fed back to Turn 2
+    t2_tool_msgs = [m for m in seen_payloads[1]["messages"] if m["role"] == "tool"]
+    assert len(t2_tool_msgs) == 1 and "INVALID_ARGUMENTS" in t2_tool_msgs[0]["content"]

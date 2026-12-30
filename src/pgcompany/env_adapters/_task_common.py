@@ -65,6 +65,8 @@ class TaskSynthesisBatch:
     tasks: tuple[CalibratedTaskCase, ...]
     rejected_toothless_task_ids: tuple[str, ...]
     paired_group_count: int
+    source_lifecycle_state: str | None = None
+    requires_fork_for_writes: bool = False
 
 
 def make_read_turn_snapshot(
