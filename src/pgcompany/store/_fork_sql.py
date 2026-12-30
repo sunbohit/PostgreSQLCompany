@@ -145,6 +145,7 @@ SELECT %s, entity_id, version, entity_type, parent_entity_id,
        binary_sha256, content_sha256, command_id, is_deleted
   FROM entity_versions
  WHERE company_id = %s AND commit_seq <= %s
+ ORDER BY entity_id ASC, version ASC
 """
 
 COPY_ENTITY_VERSIONS_WITH_REMAPPED_META_SQL = """
@@ -168,6 +169,7 @@ SELECT %s, ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
   LEFT JOIN overrides ov
     ON ov.eid = ev.entity_id AND ov.ver = ev.version
  WHERE ev.company_id = %s AND ev.commit_seq <= %s
+ ORDER BY ev.entity_id ASC, ev.version ASC
 """
 
 COPY_SIM_EVENT_QUEUE_SQL = """

@@ -1,4 +1,4 @@
-"""Built-in ``knowledge_collab`` DomainPack facade (TC-08).
+"""Built-in ``knowledge_collab`` DomainPack facade (TC-08 / TC-16).
 
 Strictly adheres to ``R5-DOMAINS-ISOLATED``: depends ONLY on ``pgcompany.contracts.*``,
 ``pgcompany.kernel.domain_pack``, and its own subpack — zero ``store/`` or ``simulation/``
@@ -18,30 +18,45 @@ from pgcompany.contracts.tools import (
     ToolCompileContext,
 )
 from pgcompany.domains.knowledge_collab._documents import (
+    compile_comment_on_document,
+    compile_delete_document_comment,
     compile_publish_document,
+    compile_rename_document,
     compile_update_document_acl,
 )
 from pgcompany.domains.knowledge_collab._governance import (
     compile_approve_request,
-    compile_complete_meeting,
     compile_manage_group_membership,
+)
+from pgcompany.domains.knowledge_collab._meetings import (
+    compile_cancel_meeting,
+    compile_complete_meeting,
+    compile_publish_meeting_transcript,
     compile_schedule_meeting,
 )
 from pgcompany.domains.knowledge_collab._messaging import (
     compile_read_record,
     compile_send_message,
 )
+from pgcompany.domains.knowledge_collab.entities import (
+    KNOWLEDGE_COLLAB_EDGE_KINDS,
+    KNOWLEDGE_COLLAB_ENTITY_TYPES,
+)
+from pgcompany.domains.knowledge_collab.rules import SemanticWriteChecker
 from pgcompany.domains.knowledge_collab.shells import CANONICAL_TOOLS
+from pgcompany.domains.knowledge_collab.venues import compile_record_venue_action
 from pgcompany.kernel.domain_pack import default_is_tool_authorized
 
 _ToolHandler = Callable[[ToolCompileContext, dict[str, Any]], CompiledToolAction]
 
-_TOOL_HANDLERS: dict[str, _ToolHandler] = {
+_PLAIN_HANDLERS: dict[str, _ToolHandler] = {
     "read_record": compile_read_record,
-    "send_message": compile_send_message,
-    "publish_document": compile_publish_document,
     "update_document_acl": compile_update_document_acl,
+    "rename_document": compile_rename_document,
+    "comment_on_document": compile_comment_on_document,
+    "delete_document_comment": compile_delete_document_comment,
     "schedule_meeting": compile_schedule_meeting,
+    "cancel_meeting": compile_cancel_meeting,
     "complete_meeting": compile_complete_meeting,
     "approve_request": compile_approve_request,
     "manage_group_membership": compile_manage_group_membership,
@@ -50,6 +65,9 @@ _TOOL_HANDLERS: dict[str, _ToolHandler] = {
 
 class KnowledgeCollabPack:
     """Built-in general knowledge collaboration ``DomainPack``."""
+
+    def __init__(self, *, semantic_checker: SemanticWriteChecker | None = None) -> None:
+        self._semantic_checker = semantic_checker
 
     @property
     def pack_id(self) -> str:
@@ -61,11 +79,11 @@ class KnowledgeCollabPack:
 
     @property
     def entity_types(self) -> tuple[str, ...]:
-        return ("message", "document", "meeting", "meeting_minutes", "approval_request")
+        return KNOWLEDGE_COLLAB_ENTITY_TYPES
 
     @property
     def edge_kinds(self) -> tuple[str, ...]:
-        return ("attaches", "replies_to", "mentions", "reports_to", "minutes_of")
+        return KNOWLEDGE_COLLAB_EDGE_KINDS
 
     def canonical_tools(self) -> tuple[CanonicalToolSpec, ...]:
         return CANONICAL_TOOLS
@@ -79,7 +97,23 @@ class KnowledgeCollabPack:
         canonical_tool_name: str,
         canonical_args: dict[str, Any],
     ) -> CompiledToolAction:
-        handler = _TOOL_HANDLERS.get(canonical_tool_name)
+        if canonical_tool_name == "send_message":
+            return compile_send_message(
+                ctx, canonical_args, semantic_checker=self._semantic_checker
+            )
+        if canonical_tool_name == "publish_document":
+            return compile_publish_document(
+                ctx, canonical_args, semantic_checker=self._semantic_checker
+            )
+        if canonical_tool_name == "publish_meeting_transcript":
+            return compile_publish_meeting_transcript(
+                ctx, canonical_args, semantic_checker=self._semantic_checker
+            )
+        if canonical_tool_name == "record_venue_action":
+            return compile_record_venue_action(
+                ctx, canonical_args, semantic_checker=self._semantic_checker
+            )
+        handler = _PLAIN_HANDLERS.get(canonical_tool_name)
         if handler is None:
             return CompiledToolAction.reject(
                 ERR_UNKNOWN_TOOL, f"Unsupported tool {canonical_tool_name!r}"

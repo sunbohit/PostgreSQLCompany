@@ -97,6 +97,10 @@ class _FakeEngCtx:
     def fetch_obligation(self, obligation_id: str) -> ObligationSnapshot | None:
         return self.obligations.get(obligation_id)
 
+    def blob_exists(self, binary_sha256: str) -> bool:
+        _ = binary_sha256
+        return False
+
 
 def _ctx(
     actor_id: str = "actor:alice",

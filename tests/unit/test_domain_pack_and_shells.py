@@ -182,9 +182,15 @@ def test_registry_enforces_uniqueness_no_crud_and_role_filtered_stable_tool_list
     inactive_tools = [s.exposed_name for s in reg.list_visible_tools("knowledge_collab", inactive)]
 
     assert maya_tools == [
+        "cancel_meeting",
+        "comment_on_document",
         "complete_meeting",
+        "delete_document_comment",
         "publish_document",
+        "publish_meeting_transcript",
         "read_record",
+        "record_venue_action",
+        "rename_document",
         "schedule_meeting",
         "send_message",
         "update_document_acl",

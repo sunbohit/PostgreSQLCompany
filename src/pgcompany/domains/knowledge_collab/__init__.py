@@ -1,6 +1,61 @@
 """Built-in ``knowledge_collab`` DomainPack package [core]."""
 
+from pgcompany.domains.knowledge_collab.entities import (
+    KNOWLEDGE_COLLAB_EDGE_KINDS,
+    KNOWLEDGE_COLLAB_ENTITY_TYPES,
+    CommentAnchor,
+    DocumentActionEntry,
+    DocumentActionLedger,
+    DocumentCommentMetadata,
+    DocumentMetadata,
+    DocumentSection,
+    ForwardReference,
+    MeetingMetadata,
+    MessageMetadata,
+    SemanticCheckRecord,
+    StructuredDocumentContent,
+    ThreadContext,
+    TranscriptMetadata,
+    TranscriptTurn,
+    VenueReceiptMetadata,
+    VersionedAttachmentRef,
+    derive_document_action_ledger,
+    group_thread_messages,
+)
 from pgcompany.domains.knowledge_collab.pack import KnowledgeCollabPack
+from pgcompany.domains.knowledge_collab.rules import (
+    HeuristicSemanticChecker,
+    SemanticWriteChecker,
+    SemanticWriteDraft,
+    run_optional_semantic_check,
+)
 from pgcompany.domains.knowledge_collab.shells import CANONICAL_TOOLS
 
-__all__ = ["CANONICAL_TOOLS", "KnowledgeCollabPack"]
+__all__ = [
+    "CANONICAL_TOOLS",
+    "KNOWLEDGE_COLLAB_EDGE_KINDS",
+    "KNOWLEDGE_COLLAB_ENTITY_TYPES",
+    "CommentAnchor",
+    "DocumentActionEntry",
+    "DocumentActionLedger",
+    "DocumentCommentMetadata",
+    "DocumentMetadata",
+    "DocumentSection",
+    "ForwardReference",
+    "HeuristicSemanticChecker",
+    "KnowledgeCollabPack",
+    "MeetingMetadata",
+    "MessageMetadata",
+    "SemanticCheckRecord",
+    "SemanticWriteChecker",
+    "SemanticWriteDraft",
+    "StructuredDocumentContent",
+    "ThreadContext",
+    "TranscriptMetadata",
+    "TranscriptTurn",
+    "VenueReceiptMetadata",
+    "VersionedAttachmentRef",
+    "derive_document_action_ledger",
+    "group_thread_messages",
+    "run_optional_semantic_check",
+]

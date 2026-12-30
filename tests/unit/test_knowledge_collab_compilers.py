@@ -61,6 +61,7 @@ class FakeCompileContext:
     internal_token: int | None = 1
     mail_group_tokens: dict[str, tuple[int, ...]] = field(default_factory=dict)
     obligations: dict[str, ObligationSnapshot] = field(default_factory=dict)
+    existing_blobs: set[str] = field(default_factory=set)
 
     def resolve_recipient(self, ref: str) -> RecipientResolution:
         return self.recipients.get(ref, RecipientResolution(status="not_found", query=ref))
@@ -101,6 +102,9 @@ class FakeCompileContext:
 
     def fetch_obligation(self, obligation_id: str) -> ObligationSnapshot | None:
         return self.obligations.get(obligation_id)
+
+    def blob_exists(self, binary_sha256: str) -> bool:
+        return binary_sha256 in self.existing_blobs
 
 
 def _base_ctx(
@@ -420,7 +424,12 @@ def test_publish_document_visibility_metadata_sanitization_and_parent_title_pres
     assert created.kind == "command" and created.command is not None
     ew = created.command.entity_writes[0]
     assert ew.parent_title == "Project Meridian"
-    assert ew.metadata == {"tag": "q3"}  # spoofed keys stripped!
+    assert ew.metadata["tag"] == "q3"
+    assert "actor_id" not in ew.metadata and "origin_kind" not in ew.metadata
+    assert ew.metadata["revision_kind"] == "create"
+    assert ew.metadata["content_edit_count"] == 1
+    assert ew.metadata["attachment_refs"][0]["entity_id"] == "doc:ref"
+    assert ew.metadata["attachment_refs"][0]["version"] == 1
     assert len(created.command.edge_writes) == 1
 
     # Editing existing doc without visibility preserves head.parent_title!
@@ -432,7 +441,7 @@ def test_publish_document_visibility_metadata_sanitization_and_parent_title_pres
         parent_title="Project Meridian",
         title="T",
         body_text="B",
-        metadata={"tag": "q3"},
+        metadata=dict(ew.metadata),
         acl_tokens=(2, 10),
         content_sha256=ew.content_sha256(),
         available_at=T1400,

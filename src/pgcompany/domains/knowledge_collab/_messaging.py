@@ -28,7 +28,15 @@ from pgcompany.domains.knowledge_collab._helpers import (
     extract_str_list,
     non_empty_str,
     parse_aware_iso,
-    validate_attachments,
+)
+from pgcompany.domains.knowledge_collab.rules import (
+    SemanticWriteChecker,
+    SemanticWriteDraft,
+    resolve_non_granting_mentions,
+    run_optional_semantic_check,
+    validate_forward_source,
+    validate_thread_container_boundary,
+    validate_versioned_attachments,
 )
 
 
@@ -71,6 +79,7 @@ def compile_read_record(ctx: ToolCompileContext, args: dict[str, Any]) -> Compil
             "attachments": [
                 {
                     "entity_id": att.entity_id,
+                    "version": att.version,
                     "title": att.title,
                     "entity_type": att.entity_type,
                     "binary_sha256": att.binary_sha256,
@@ -81,7 +90,12 @@ def compile_read_record(ctx: ToolCompileContext, args: dict[str, Any]) -> Compil
     )
 
 
-def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> CompiledToolAction:
+def compile_send_message(
+    ctx: ToolCompileContext,
+    args: dict[str, Any],
+    *,
+    semantic_checker: SemanticWriteChecker | None = None,
+) -> CompiledToolAction:
     body = non_empty_str(args.get("body"))
     if body is None:
         return CompiledToolAction.reject(
@@ -97,13 +111,15 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
         )
 
     recipients = extract_str_list(args.get("recipients"))
-    attachments = extract_str_list(args.get("attachments"))
-    if recipients is None or attachments is None:
+    if recipients is None:
         return CompiledToolAction.reject(
-            ERR_INVALID_ARGUMENTS, "recipients and attachments must be lists of strings"
+            ERR_INVALID_ARGUMENTS, "recipients must be a list of strings"
         )
     channel_id = non_empty_str(args.get("channel_id"))
-    if not recipients and channel_id is None:
+    reply_to = non_empty_str(args.get("reply_to_entity_id"))
+    forward_of = non_empty_str(args.get("forward_of_entity_id"))
+
+    if not recipients and channel_id is None and reply_to is None:
         return CompiledToolAction.reject(
             ERR_INVALID_ARGUMENTS, "send_message requires at least one recipient or channel_id"
         )
@@ -129,29 +145,69 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
     if sender_token is None:
         return CompiledToolAction.reject(ERR_UNAUTHORIZED_ACTION, NEUTRAL_UNAVAILABLE_MESSAGE)
 
-    acl_tokens: set[int] = {sender_token}
-    resolved_ids: list[str] = []
+    edges: list[EdgeWrite] = []
+    thread_root_id: str = msg_id
     parent_entity_id: str | None = None
     parent_title = ""
+    effective_channel_id = channel_id
 
-    if channel_id is not None:
+    if reply_to is not None:
+        parent_rec = ctx.read_authorized_entity(reply_to)
+        if parent_rec is None:
+            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+        eff_ch, thread_root_id, ch_err = validate_thread_container_boundary(
+            ctx, parent_rec=parent_rec, requested_channel_id=channel_id
+        )
+        if ch_err is not None:
+            return ch_err
+        effective_channel_id = eff_ch
+        edges.append(
+            EdgeWrite(
+                src_entity_id=msg_id,
+                edge_kind="replies_to",
+                dst_entity_id=reply_to,
+                available_at=ctx.as_of,
+            )
+        )
+        if thread_root_id != reply_to:
+            edges.append(
+                EdgeWrite(
+                    src_entity_id=msg_id,
+                    edge_kind="thread_member_of",
+                    dst_entity_id=thread_root_id,
+                    available_at=ctx.as_of,
+                )
+            )
+        parent_entity_id = thread_root_id
+        parent_title = parent_rec.title
+
+    if not recipients and effective_channel_id is None:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS, "send_message requires at least one recipient or channel_id"
+        )
+
+    acl_tokens: set[int] = {sender_token}
+    resolved_ids: list[str] = []
+
+    if effective_channel_id is not None:
         if ctx.actor.actor_kind == "external":
             return CompiledToolAction.reject(
                 ERR_UNAUTHORIZED_ACTION, "External principals cannot post to internal channels"
             )
-        grp = ctx.get_group_info(channel_id)
+        grp = ctx.get_group_info(effective_channel_id)
         if grp is None or grp.group_kind == "mail_group" or grp.acl_token_id is None:
             return CompiledToolAction.reject(
-                ERR_RECIPIENT_NOT_FOUND, f"Channel {channel_id!r} not found"
+                ERR_RECIPIENT_NOT_FOUND, f"Channel {effective_channel_id!r} not found"
             )
-        if not ctx.is_actor_in_group(ctx.actor.actor_id, channel_id):
+        if not ctx.is_actor_in_group(ctx.actor.actor_id, effective_channel_id):
             return CompiledToolAction.reject(
                 ERR_UNAUTHORIZED_ACTION, "Actor is not a member of the target channel"
             )
         acl_tokens.add(grp.acl_token_id)
-        parent_entity_id = channel_id
-        parent_title = grp.display_name
-        resolved_ids.append(channel_id)
+        if parent_entity_id is None:
+            parent_entity_id = effective_channel_id
+            parent_title = grp.display_name
+        resolved_ids.append(effective_channel_id)
 
     for ref in recipients:
         res = ctx.resolve_recipient(ref)
@@ -202,28 +258,45 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
                 parent_title = grp.display_name
             resolved_ids.append(cand.target_id)
 
-    edges, att_err = validate_attachments(ctx, msg_id, attachments)
+    att_edges, att_refs, att_err = validate_versioned_attachments(
+        ctx, msg_id, args.get("attachments")
+    )
     if att_err is not None:
         return att_err
+    edges.extend(att_edges)
 
-    reply_to = non_empty_str(args.get("reply_to_entity_id"))
-    if reply_to is not None:
-        parent_rec = ctx.read_authorized_entity(reply_to)
-        if parent_rec is None:
-            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
+    fwd_meta: dict[str, Any] | None = None
+    if forward_of is not None:
+        fwd_orig, fwd_ref, fwd_err = validate_forward_source(ctx, forward_of)
+        if fwd_err is not None or fwd_orig is None or fwd_ref is None:
+            return fwd_err or CompiledToolAction.reject(
+                ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE
+            )
+        fwd_meta = fwd_ref.model_dump(mode="json")
         edges.append(
             EdgeWrite(
                 src_entity_id=msg_id,
-                edge_kind="replies_to",
-                dst_entity_id=reply_to,
+                edge_kind="forwards",
+                dst_entity_id=fwd_orig.entity_id,
                 available_at=ctx.as_of,
+                metadata={
+                    "source_version": fwd_ref.source_version,
+                    "source_sender_id": fwd_ref.source_sender_id,
+                    "original_author_id": fwd_ref.original_author_id,
+                    "original_entity_id": fwd_ref.original_entity_id,
+                },
             )
         )
-        if parent_entity_id is None:
-            parent_entity_id = reply_to
-            parent_title = parent_rec.title
+
+    mentioned_ids, mention_edges, mention_err = resolve_non_granting_mentions(
+        ctx, msg_id, args.get("mentions")
+    )
+    if mention_err is not None:
+        return mention_err
+    edges.extend(mention_edges)
 
     obligation_writes: list[ObligationWrite] = []
+    deleg_ob_ids: list[str] = []
     raw_deleg = args.get("delegated_obligation")
     if raw_deleg is not None:
         if not isinstance(raw_deleg, dict):
@@ -236,6 +309,11 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
             return CompiledToolAction.reject(
                 ERR_INVALID_ARGUMENTS,
                 "delegated_obligation requires obligation_id and owner_id",
+            )
+        if ctx.fetch_obligation(ob_id) is not None:
+            return CompiledToolAction.reject(
+                ERR_IMMUTABLE_ENTITY,
+                f"Obligation {ob_id!r} already exists and cannot be overwritten via send_message",
             )
         owner_res = ctx.resolve_recipient(owner_ref)
         if owner_res.status == "ambiguous":
@@ -260,6 +338,7 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
             return CompiledToolAction.reject(
                 ERR_INVALID_ARGUMENTS, "delegated_obligation.due_at must be aware ISO-8601"
             )
+        deleg_ob_ids.append(ob_id)
         obligation_writes.append(
             ObligationWrite(
                 obligation_id=ob_id,
@@ -273,6 +352,36 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
             )
         )
 
+    msg_meta: dict[str, Any] = {
+        "message_kind": message_kind,
+        "recipients": sorted(set(resolved_ids)),
+        "channel_id": effective_channel_id,
+        "reply_to_entity_id": reply_to,
+        "thread_root_id": thread_root_id,
+    }
+    if att_refs:
+        msg_meta["attachment_refs"] = [r.model_dump(mode="json") for r in att_refs]
+    if fwd_meta is not None:
+        msg_meta["forward_ref"] = fwd_meta
+    if mentioned_ids:
+        msg_meta["mentioned_actor_ids"] = list(mentioned_ids)
+    if deleg_ob_ids:
+        msg_meta["delegated_obligation_ids"] = deleg_ob_ids
+    if semantic_checker is not None:
+        sem_rec = run_optional_semantic_check(
+            semantic_checker,
+            SemanticWriteDraft(
+                carrier_kind="message",
+                actor_id=ctx.actor.actor_id,
+                title=subject_raw.strip(),
+                body_text=body,
+                attachment_refs=att_refs,
+                as_of=ctx.as_of,
+                metadata=msg_meta,
+            ),
+        )
+        msg_meta["semantic_check"] = sem_rec.model_dump(mode="json")
+
     ew = EntityWrite(
         entity_id=msg_id,
         entity_type="message",
@@ -282,12 +391,7 @@ def compile_send_message(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
         body_text=body,
         acl_tokens=tuple(sorted(acl_tokens)),
         available_at=ctx.as_of,
-        metadata={
-            "message_kind": message_kind,
-            "recipients": sorted(set(resolved_ids)),
-            "channel_id": channel_id,
-            "reply_to_entity_id": reply_to,
-        },
+        metadata=msg_meta,
     )
     cmd = KernelCommand(
         company_id=ctx.company_id,

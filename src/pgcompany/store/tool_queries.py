@@ -407,3 +407,104 @@ def fetch_obligations_for_verification(
         (company_id, obligation_ids),
     )
     return {str(r[0]): (str(r[1]), int(r[2]) if r[2] is not None else None) for r in cur.fetchall()}
+
+
+def blob_object_exists(
+    cur: psycopg.Cursor[Any],
+    *,
+    binary_sha256: str,
+) -> bool:
+    """Return True if a CAS ``blob_objects`` row exists for ``binary_sha256``."""
+    cur.execute(
+        "SELECT 1 FROM blob_objects WHERE binary_sha256 = %s LIMIT 1",
+        (binary_sha256,),
+    )
+    return cur.fetchone() is not None
+
+
+def fetch_entity_audit_history(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    entity_id: str,
+    snapshot_seq: int,
+    as_of: datetime,
+) -> tuple[
+    list[tuple[int, int, datetime, str, str, dict[str, Any]]],
+    list[tuple[str, int, datetime, int]],
+    list[tuple[str, int, datetime, str, dict[str, Any]]],
+]:
+    """Fetch authoritative read-only audit rows for deriving an entity's operation ledger.
+
+    Caller MUST verify actor read authorization on ``entity_id`` via ``observe()`` /
+    ``read_entity_as()`` BEFORE invoking this helper. Returns:
+    - ``version_rows``: ``(version, commit_seq, occurred_at, actor_id, title, metadata_json)``
+    - ``shown_rows``: ``(principal_id, version, at_sim_time, commit_seq)`` from
+      ``visibility_receipts(receipt_kind='shown')``
+    - ``related_event_rows``: ``(event_type, commit_seq, occurred_at, actor_id, payload_json)``
+      referencing ``entity_id`` in ``events`` up to ``(snapshot_seq, as_of)``.
+    """
+    cur.execute(
+        """
+        SELECT version, commit_seq, occurred_at, actor_id, title, metadata_json
+          FROM entity_versions
+         WHERE company_id = %s
+           AND entity_id = %s
+           AND commit_seq <= %s
+           AND available_at <= %s
+         ORDER BY version ASC
+        """,
+        (company_id, entity_id, snapshot_seq, as_of),
+    )
+    version_rows: list[tuple[int, int, datetime, str, str, dict[str, Any]]] = [
+        (
+            int(r[0]),
+            int(r[1]),
+            r[2],
+            str(r[3]),
+            str(r[4]),
+            dict(r[5]) if isinstance(r[5], dict) else {},
+        )
+        for r in cur.fetchall()
+    ]
+
+    cur.execute(
+        """
+        SELECT principal_id, version, at_sim_time, commit_seq
+          FROM visibility_receipts
+         WHERE company_id = %s
+           AND entity_id = %s
+           AND receipt_kind = 'shown'
+           AND commit_seq <= %s
+           AND at_sim_time <= %s
+         ORDER BY at_sim_time ASC, commit_seq ASC, principal_id ASC
+        """,
+        (company_id, entity_id, snapshot_seq, as_of),
+    )
+    shown_rows: list[tuple[str, int, datetime, int]] = [
+        (str(r[0]), int(r[1]), r[2], int(r[3])) for r in cur.fetchall()
+    ]
+
+    cur.execute(
+        """
+        SELECT event_type, commit_seq, occurred_at, actor_id, payload_json
+          FROM events
+         WHERE company_id = %s
+           AND %s = ANY(entity_refs)
+           AND commit_seq <= %s
+           AND occurred_at <= %s
+         ORDER BY commit_seq ASC, event_ordinal ASC
+        """,
+        (company_id, entity_id, snapshot_seq, as_of),
+    )
+    event_rows: list[tuple[str, int, datetime, str, dict[str, Any]]] = [
+        (
+            str(r[0]),
+            int(r[1]),
+            r[2],
+            str(r[3]),
+            dict(r[4]) if isinstance(r[4], dict) else {},
+        )
+        for r in cur.fetchall()
+    ]
+    return version_rows, shown_rows, event_rows

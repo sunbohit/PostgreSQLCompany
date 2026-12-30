@@ -5,11 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pgcompany.contracts.kernel import EdgeWrite
 from pgcompany.contracts.observation import NEUTRAL_UNAVAILABLE_MESSAGE
 from pgcompany.contracts.tools import (
     ERR_AMBIGUOUS_RECIPIENT,
-    ERR_ATTACHMENT_UNAVAILABLE,
     ERR_INVALID_ARGUMENTS,
     ERR_RECIPIENT_NOT_FOUND,
     ERR_UNAUTHORIZED_ACTION,
@@ -191,27 +189,3 @@ def resolve_acl_for_visibility(
         "",
         CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, f"Unsupported visibility={visibility!r}"),
     )
-
-
-def validate_attachments(
-    ctx: ToolCompileContext,
-    src_entity_id: str,
-    attachment_ids: list[str],
-) -> tuple[list[EdgeWrite], CompiledToolAction | None]:
-    """Validate every attachment exists and is readable by ``ctx.actor`` (zero fabrication)."""
-    edges: list[EdgeWrite] = []
-    for att_id in sorted(set(attachment_ids)):
-        rec = ctx.read_authorized_entity(att_id)
-        if rec is None:
-            return [], CompiledToolAction.reject(
-                ERR_ATTACHMENT_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE
-            )
-        edges.append(
-            EdgeWrite(
-                src_entity_id=src_entity_id,
-                edge_kind="attaches",
-                dst_entity_id=att_id,
-                available_at=ctx.as_of,
-            )
-        )
-    return edges, None

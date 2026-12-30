@@ -271,6 +271,9 @@ class KernelCompileContext:
             cadence=dict(row[9]) if isinstance(row[9], dict) else None,
         )
 
+    def blob_exists(self, binary_sha256: str) -> bool:
+        return tool_queries.blob_object_exists(self._cur, binary_sha256=binary_sha256)
+
 
 def _assert_trusted_command_invariants(
     command: KernelCommand,
