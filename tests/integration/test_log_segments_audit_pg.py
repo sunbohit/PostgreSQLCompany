@@ -62,7 +62,7 @@ def test_live_pg17_episode_raw_llm_answer_archived_in_log_segments_never_in_pg_o
        command_receipts, entity_versions, actor_memories);
     4. DEBUG diagnostic logs across all pgcompany loggers contain ZERO API key, prompt, or
        response text."""
-    canary_secret = "PG17_TC13_API_SECRET_4401"
+    canary_token = f"mock-tc13-token-{uuid.uuid4().hex[:8]}"
     canary_raw_answer = (
         "RAW_CANARY_8821: Per doc:meridian_plan v2, the current Meridian review date is "
         "2026-09-28 and budget approval remains pending."
@@ -171,7 +171,7 @@ def test_live_pg17_episode_raw_llm_answer_archived_in_log_segments_never_in_pg_o
                 LLMRegistry(
                     llm_cfg,
                     budget_cfg=budget_cfg,
-                    environ={"TC13_E2E_KEY": canary_secret},
+                    environ={"TC13_E2E_KEY": canary_token},
                     transport=httpx.MockTransport(_handler),
                     audit_hook=audit_hook,
                 ) as llm_reg,
@@ -229,7 +229,7 @@ def test_live_pg17_episode_raw_llm_answer_archived_in_log_segments_never_in_pg_o
         # 3. Verify DEBUG diagnostic logs contain ZERO secrets, prompts, or response bodies!
         assert_zero_body_diagnostic_logs(
             [rec.getMessage() for rec in caplog.records],
-            forbidden_markers=(canary_secret, "RAW_CANARY_8821", contract.prompt),
+            forbidden_markers=(canary_token, "RAW_CANARY_8821", contract.prompt),
         )
     finally:
         company_purger(info.company_id)
