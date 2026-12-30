@@ -25,6 +25,12 @@ from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.agents.llm_adapter import LLMDecisionAdapter
 from pgcompany.agents.memory import ActorMemoryManager, MemoryWriteInput
 from pgcompany.contracts.config import DatabaseConfig
+from pgcompany.contracts.kernel import (
+    CompanyNotWritableError,
+    EventSpec,
+    KernelCommand,
+    ObligationWrite,
+)
 from pgcompany.contracts.llm import (
     LLMRequest,
     LLMResponse,
@@ -36,6 +42,7 @@ from pgcompany.contracts.tools import ToolCallRequest
 from pgcompany.contracts.verification import TaskAnchor, TaskContract
 from pgcompany.domains import build_default_registry
 from pgcompany.kernel.acl import record_group_membership, register_group_acl
+from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.simulation.observe import observe, observe_actor_obligations, read_entity_as
 
@@ -601,5 +608,128 @@ def test_strict_revoke_vs_human_like_on_acl_and_group_removal_pg(
             )
             assert all(m.memory_id != m_space.memory_id for m in obs_s6.memories)
             assert "FALCON" not in "\n".join(m.content_text for m in obs_s6.memories)
+
+            # --- P1-1A & P1-1C: Late historical summary (observed_seq=1) after seq=3 revocation ---
+            # Even with OMITTED source_entity_refs (only mentioning doc:acl_target in content_text!)
+            # and observed_seq=1 (when Maya COULD see it), strict_revoke MUST stamp invalidation at
+            # seq=3 so it NEVER resurrects at seq=6!
+            m_late, was_late_inv = maya_strict.write_memory(
+                conn,
+                MemoryWriteInput(
+                    "summary",
+                    "Late async summary of doc:acl_target: SECRET_LATE_999 ($91,000).",
+                    source_entity_refs=(),  # deliberately omitted!
+                ),
+                observed_seq=1,
+                observed_at=T0900,
+            )
+            assert was_late_inv is True
+            assert "doc:acl_target" in m_late.source_entity_refs
+            obs_after_late = observe(
+                conn, company_id=wid, principal_id="actor:maya", snapshot_seq=6, as_of=T1200
+            )
+            assert all("SECRET_LATE_999" not in m.content_text for m in obs_after_late.memories)
+
+            # --- P1-2: observe_actor_obligations rolls back future cancelled/missed obligations ---
+            commit_command(
+                conn,
+                KernelCommand(
+                    company_id=wid,
+                    command_id="ob-cancel-open",
+                    worker_epoch=1,
+                    actor_id="actor:helena",
+                    actor_kind="internal",
+                    origin_kind="seed",
+                    observed_seq=6,
+                    occurred_at=T1200,
+                    tool_name="seed",
+                    expected_versions={},
+                    obligation_writes=(
+                        ObligationWrite(
+                            "ob:cancel_test",
+                            "actor:maya",
+                            "actor:helena",
+                            "doc:acl_target",
+                            "task",
+                            "open",
+                        ),
+                    ),
+                    events=(EventSpec("ob_opened", ("ob:cancel_test",)),),
+                ),
+            )  # seq=7
+            commit_command(
+                conn,
+                KernelCommand(
+                    company_id=wid,
+                    command_id="ob-cancel-future",
+                    worker_epoch=1,
+                    actor_id="actor:helena",
+                    actor_kind="internal",
+                    origin_kind="seed",
+                    observed_seq=7,
+                    occurred_at=T1420,
+                    tool_name="seed",
+                    expected_versions={},
+                    obligation_writes=(
+                        ObligationWrite(
+                            "ob:cancel_test",
+                            "actor:maya",
+                            "actor:helena",
+                            "doc:acl_target",
+                            "task",
+                            "cancelled",
+                            close_with_witness=True,
+                        ),
+                    ),
+                    events=(EventSpec("ob_cancelled", ("ob:cancel_test",)),),
+                ),
+            )  # seq=8
+
+            # At historical (seq=7, T1200): ob:cancel_test MUST roll back to state='open'!
+            hist_cancel = observe_actor_obligations(
+                conn,
+                company_id=wid,
+                principal_id="actor:maya",
+                snapshot_seq=7,
+                as_of=T1200,
+                active_only=True,
+            )
+            assert any(
+                o.obligation_id == "ob:cancel_test"
+                and o.state == "open"
+                and o.witness_commit_seq is None
+                for o in hist_cancel
+            )
+            # At live (seq=8, T1420): ob:cancel_test is cancelled and excluded from active_only!
+            live_cancel_active = observe_actor_obligations(
+                conn,
+                company_id=wid,
+                principal_id="actor:maya",
+                snapshot_seq=8,
+                as_of=T1420,
+                active_only=True,
+            )
+            assert all(o.obligation_id != "ob:cancel_test" for o in live_cancel_active)
+
+            # --- P1-1B: Finished / stopped company blocks record & invalidate fail-closed ---
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE companies SET lifecycle_state = 'finished' WHERE company_id = %s",
+                    (wid,),
+                )
+            with pytest.raises(CompanyNotWritableError):
+                maya_strict.write_memory(
+                    conn,
+                    MemoryWriteInput("episodic", "Attempt write to finished company."),
+                    observed_seq=8,
+                    observed_at=T1420,
+                )
+            with pytest.raises(CompanyNotWritableError):
+                maya_strict.invalidate_memory(
+                    conn,
+                    m_space.memory_id,
+                    invalidated_at_seq=8,
+                    invalidated_at_time=T1420,
+                )
     finally:
         company_purger(wid)

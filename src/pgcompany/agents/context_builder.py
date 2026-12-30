@@ -25,6 +25,7 @@ from uuid import UUID
 from pgcompany.agents.compaction import (
     CompactionResult,
     DeterministicCompactor,
+    LLMBackedCompactor,
     group_atomic_message_blocks,
     truncate_messages_preserving_tool_pairs,
     validate_tool_call_pairing,
@@ -224,6 +225,68 @@ def render_dynamic_tail(
     return "\n".join(lines)
 
 
+def render_dynamic_tail_delta(
+    *,
+    obs: ObservationEnvelope,
+    obligations: Sequence[ObservedObligation],
+    previous_record_versions: Mapping[str, int],
+    previous_memory_ids: frozenset[UUID],
+    retrieved_memories: Sequence[RankedMemory] = (),
+    belief_conflicts: Sequence[BeliefConflict] = (),
+    work_window: WorkingHoursWindow | None = None,
+    task_prompt_reminder: str | None = None,
+) -> str:
+    """Render a compact Section-3 incremental state delta for Turn 2+ (O(N + T*delta)).
+
+    Preserves the byte-identical KV Prefix Cache of earlier turns while avoiding O(T^2) history
+    bloat when ``snapshot_seq`` or simulation clock advances every turn.
+    """
+    lines: list[str] = [
+        "=== DYNAMIC STATE DELTA ===",
+        f"Simulation Clock: {obs.as_of.isoformat()} (snapshot_seq={obs.snapshot_seq})",
+    ]
+    if work_window is not None:
+        status = "in_shift" if work_window.is_working_hours else "off_hours"
+        lines.append(
+            f"Working Hours ({work_window.timezone_name}): "
+            f"[{status}, remaining={work_window.remaining_work_minutes:.0f} min]"
+        )
+
+    lines.append("Active obligations ledger:")
+    if not obligations:
+        lines.append("  (none)")
+    else:
+        for ob in obligations:
+            lines.append(f"  - {ob.obligation_id} [{ob.state}] owner={ob.owner_id}")
+
+    changed_recs = [
+        rec for rec in obs.records if previous_record_versions.get(rec.entity_id) != rec.version
+    ]
+    if changed_recs:
+        lines.append(f"New/updated authorized records ({len(changed_recs)}):")
+        for rec in changed_recs[:20]:
+            snippet = rec.summary_snippet.replace("\n", " ").strip()
+            lines.append(f"  - {rec.entity_id} (v{rec.version}): {rec.title} — {snippet}")
+
+    new_mems = [
+        item for item in retrieved_memories if item.memory.memory_id not in previous_memory_ids
+    ]
+    if new_mems:
+        lines.append("New subjective memories (non-authoritative):")
+        for item in new_mems:
+            m = item.memory
+            lines.append(f"  - [{m.memory_kind}@seq={m.observed_seq}] {m.content_text}")
+
+    if belief_conflicts:
+        lines.append("Active belief conflicts:")
+        for cf in belief_conflicts:
+            lines.append(f"  - ({cf.conflict_kind}) {cf.summary}")
+
+    if task_prompt_reminder and task_prompt_reminder.strip():
+        lines.extend(["", "=== TASK ===", task_prompt_reminder.strip()])
+    return "\n".join(lines)
+
+
 class HierarchicalContextBuilder:
     """Three-section Prefix-Cache context builder implementing ``LLMDecisionAdapter`` seam."""
 
@@ -238,6 +301,7 @@ class HierarchicalContextBuilder:
         work_window_provider: Callable[[ObservationEnvelope], WorkingHoursWindow | None]
         | None = None,
         compactor: DeterministicCompactor | None = None,
+        async_compactor: LLMBackedCompactor | None = None,
         max_dialog_chars: int = 16_000,
         max_summary_chars: int = 2_000,
         keep_recent_blocks: int = 2,
@@ -254,15 +318,110 @@ class HierarchicalContextBuilder:
         self._obligations_fetcher = obligations_fetcher
         self._work_window_provider = work_window_provider
         self._compactor = compactor or DeterministicCompactor()
+        self._async_compactor = async_compactor
         self._max_dialog_chars = max_dialog_chars
         self._max_summary_chars = max_summary_chars
         self._keep_recent_blocks = keep_recent_blocks
         self._max_memories = max_memories
         self._last_tail_fingerprint: str | None = None
+        self._rendered_record_versions: dict[str, int] = {}
+        self._rendered_memory_ids: set[UUID] = set()
 
     @property
     def static_prefix(self) -> StaticPrefixBundle:
         return self._static_prefix
+
+    def _finalize_assembled(
+        self,
+        *,
+        obs: ObservationEnvelope,
+        task_prompt: str,
+        mid_msgs: tuple[LLMMessage, ...],
+        eff_obs: tuple[ObservedObligation, ...],
+        eff_window: WorkingHoursWindow | None,
+        semantic_scores: Mapping[UUID, float] | None,
+        append_dynamic_tail: bool,
+        delta_mode: bool,
+        compaction_res: CompactionResult | None,
+    ) -> AssembledContext:
+        truncated_after_compact = False
+        if mid_msgs and sum(b.char_length for b in group_atomic_message_blocks(mid_msgs)) > (
+            self._max_dialog_chars
+        ):
+            mid_msgs = truncate_messages_preserving_tool_pairs(
+                mid_msgs,
+                max_chars=self._max_dialog_chars,
+                keep_recent_blocks=max(1, self._keep_recent_blocks),
+            )
+            truncated_after_compact = True
+
+        retrieved = retrieve_relevant_memories(
+            obs.memories,
+            query_text=task_prompt,
+            obs=obs,
+            obligations=eff_obs,
+            semantic_scores=semantic_scores,
+            top_k=self._max_memories,
+            expected_actor_id=obs.principal_id,
+        )
+        conflicts = detect_belief_conflicts(
+            obs.memories, obs=obs, expected_actor_id=obs.principal_id
+        )
+        need_task_in_tail: bool = (
+            not mid_msgs
+            or truncated_after_compact
+            or (
+                compaction_res is not None
+                and compaction_res.compacted_block_count > 0
+                and bool(task_prompt.strip())
+                and task_prompt.strip() not in compaction_res.summary_text
+            )
+        )
+        if delta_mode and mid_msgs:
+            tail_text = render_dynamic_tail_delta(
+                obs=obs,
+                obligations=eff_obs,
+                previous_record_versions=self._rendered_record_versions,
+                previous_memory_ids=frozenset(self._rendered_memory_ids),
+                retrieved_memories=retrieved,
+                belief_conflicts=conflicts,
+                work_window=eff_window,
+                task_prompt_reminder=task_prompt if need_task_in_tail else None,
+            )
+        else:
+            tail_text = render_dynamic_tail(
+                obs=obs,
+                task_prompt=task_prompt,
+                obligations=eff_obs,
+                retrieved_memories=retrieved,
+                belief_conflicts=conflicts,
+                work_window=eff_window,
+                include_task_prompt=need_task_in_tail,
+            )
+
+        should_append = append_dynamic_tail or (
+            truncated_after_compact and bool(task_prompt.strip())
+        )
+        final_msgs = (
+            (*mid_msgs, LLMMessage(role="user", content=tail_text)) if should_append else mid_msgs
+        )
+        violations = validate_tool_call_pairing(final_msgs)
+        if violations:
+            raise ValueError(f"Assembled context violated tool-call pairing: {violations!r}")
+
+        if should_append:
+            self._rendered_record_versions = {r.entity_id: r.version for r in obs.records}
+            self._rendered_memory_ids.update(item.memory.memory_id for item in retrieved)
+
+        return AssembledContext(
+            static_prefix=self._static_prefix,
+            messages=final_msgs,
+            dynamic_tail_text=tail_text,
+            obligations=eff_obs,
+            retrieved_memories=retrieved,
+            belief_conflicts=conflicts,
+            compaction_result=compaction_res,
+        )
 
     def assemble(
         self,
@@ -274,6 +433,7 @@ class HierarchicalContextBuilder:
         work_window: WorkingHoursWindow | None = None,
         semantic_scores: Mapping[UUID, float] | None = None,
         append_dynamic_tail: bool = True,
+        delta_mode: bool = False,
     ) -> AssembledContext:
         """Assemble Sections [1. Static Prefix] -> [2. Quasi-Stable Dialog] -> [3. Dynamic Tail]."""
         eff_obs = (
@@ -293,7 +453,6 @@ class HierarchicalContextBuilder:
             )
         )
 
-        # Section 2: Quasi-stable dialog with atomic tool-pair-safe compaction when over budget
         compaction_res: CompactionResult | None = None
         mid_msgs = tuple(dialog_history)
         mid_chars = sum(b.char_length for b in group_atomic_message_blocks(mid_msgs))
@@ -301,57 +460,87 @@ class HierarchicalContextBuilder:
             compaction_res = self._compactor.compact(
                 mid_msgs,
                 active_obligations=eff_obs,
+                pinned_task_prompt=task_prompt,
                 max_summary_chars=self._max_summary_chars,
                 keep_recent_blocks=self._keep_recent_blocks,
             )
             mid_msgs = compaction_res.compacted_messages
-            if sum(b.char_length for b in group_atomic_message_blocks(mid_msgs)) > (
-                self._max_dialog_chars
-            ):
-                mid_msgs = truncate_messages_preserving_tool_pairs(
-                    mid_msgs,
-                    max_chars=self._max_dialog_chars,
-                    keep_recent_blocks=max(1, self._keep_recent_blocks),
-                )
 
-        # Section 3: Dynamic Tail (actor's non-invalidated memories + authoritative obligations)
-        retrieved = retrieve_relevant_memories(
-            obs.memories,
-            query_text=task_prompt,
-            obs=obs,
-            obligations=eff_obs,
-            semantic_scores=semantic_scores,
-            top_k=self._max_memories,
-            expected_actor_id=obs.principal_id,
-        )
-        conflicts = detect_belief_conflicts(obs.memories, obs=obs)
-        tail_text = render_dynamic_tail(
+        return self._finalize_assembled(
             obs=obs,
             task_prompt=task_prompt,
-            obligations=eff_obs,
-            retrieved_memories=retrieved,
-            belief_conflicts=conflicts,
-            work_window=eff_window,
-            include_task_prompt=not mid_msgs,
+            mid_msgs=mid_msgs,
+            eff_obs=eff_obs,
+            eff_window=eff_window,
+            semantic_scores=semantic_scores,
+            append_dynamic_tail=append_dynamic_tail,
+            delta_mode=delta_mode,
+            compaction_res=compaction_res,
         )
 
-        final_msgs = (
-            (*mid_msgs, LLMMessage(role="user", content=tail_text))
-            if append_dynamic_tail
-            else mid_msgs
+    async def aassemble(
+        self,
+        *,
+        obs: ObservationEnvelope,
+        task_prompt: str,
+        dialog_history: Sequence[LLMMessage] = (),
+        obligations: Sequence[ObservedObligation] | None = None,
+        work_window: WorkingHoursWindow | None = None,
+        semantic_scores: Mapping[UUID, float] | None = None,
+        append_dynamic_tail: bool = True,
+        delta_mode: bool = False,
+    ) -> AssembledContext:
+        """Async assembly seam supporting optional ``LLMBackedCompactor`` (with ``company_id``)."""
+        eff_obs = (
+            tuple(obligations)
+            if obligations is not None
+            else (
+                tuple(self._obligations_fetcher(obs))
+                if self._obligations_fetcher is not None
+                else ()
+            )
         )
-        violations = validate_tool_call_pairing(final_msgs)
-        if violations:
-            raise ValueError(f"Assembled context violated tool-call pairing: {violations!r}")
+        eff_window = (
+            work_window
+            if work_window is not None
+            else (
+                self._work_window_provider(obs) if self._work_window_provider is not None else None
+            )
+        )
 
-        return AssembledContext(
-            static_prefix=self._static_prefix,
-            messages=final_msgs,
-            dynamic_tail_text=tail_text,
-            obligations=eff_obs,
-            retrieved_memories=retrieved,
-            belief_conflicts=conflicts,
-            compaction_result=compaction_res,
+        compaction_res: CompactionResult | None = None
+        mid_msgs = tuple(dialog_history)
+        mid_chars = sum(b.char_length for b in group_atomic_message_blocks(mid_msgs))
+        if mid_msgs and mid_chars > self._max_dialog_chars:
+            if self._async_compactor is not None:
+                compaction_res = await self._async_compactor.compact(
+                    mid_msgs,
+                    active_obligations=eff_obs,
+                    pinned_task_prompt=task_prompt,
+                    company_id=obs.company_id,
+                    max_summary_chars=self._max_summary_chars,
+                    keep_recent_blocks=self._keep_recent_blocks,
+                )
+            else:
+                compaction_res = self._compactor.compact(
+                    mid_msgs,
+                    active_obligations=eff_obs,
+                    pinned_task_prompt=task_prompt,
+                    max_summary_chars=self._max_summary_chars,
+                    keep_recent_blocks=self._keep_recent_blocks,
+                )
+            mid_msgs = compaction_res.compacted_messages
+
+        return self._finalize_assembled(
+            obs=obs,
+            task_prompt=task_prompt,
+            mid_msgs=mid_msgs,
+            eff_obs=eff_obs,
+            eff_window=eff_window,
+            semantic_scores=semantic_scores,
+            append_dynamic_tail=append_dynamic_tail,
+            delta_mode=delta_mode,
+            compaction_res=compaction_res,
         )
 
     def build_turn_context(
@@ -370,25 +559,28 @@ class HierarchicalContextBuilder:
             {
                 "snapshot_seq": obs.snapshot_seq,
                 "as_of": obs.as_of.isoformat(),
-                "record_count": len(obs.records),
+                "record_versions": [(r.entity_id, r.version) for r in obs.records],
                 "memory_ids": [str(m.memory_id) for m in obs.memories],
                 "obligations": [(o.obligation_id, o.state, o.witness_commit_seq) for o in eff_obs],
             }
         )
 
         if turn_number == 1:
+            self._rendered_record_versions = {}
+            self._rendered_memory_ids = set()
             assembled = self.assemble(
                 obs=obs,
                 task_prompt=task_prompt,
                 dialog_history=(),
                 obligations=eff_obs,
                 append_dynamic_tail=True,
+                delta_mode=False,
             )
             self._last_tail_fingerprint = tail_fp
             return self._static_prefix.system_text, assembled.messages
 
         # Turn 2+: preserve prefix of quasi-stable history verbatim for KV Cache hits;
-        # append fresh Dynamic Tail at the end ONLY if authoritative state / clock changed!
+        # append compact Dynamic Tail DELTA ONLY when authoritative state / clock changed!
         state_changed = tail_fp != self._last_tail_fingerprint
         assembled = self.assemble(
             obs=obs,
@@ -396,6 +588,7 @@ class HierarchicalContextBuilder:
             dialog_history=history,
             obligations=eff_obs,
             append_dynamic_tail=state_changed,
+            delta_mode=True,
         )
         self._last_tail_fingerprint = tail_fp
         return self._static_prefix.system_text, assembled.messages
@@ -410,4 +603,5 @@ __all__ = [
     "WorkingHoursWindow",
     "build_static_prefix",
     "render_dynamic_tail",
+    "render_dynamic_tail_delta",
 ]

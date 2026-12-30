@@ -190,7 +190,7 @@ INSERT INTO obligations (
 SELECT %s, ob.obligation_id, ob.owner_id, ob.requester_id, ob.source_entity_id,
        ob.obligation_kind,
        CASE
-           WHEN ob.state = 'done'
+           WHEN ob.state IN ('done', 'cancelled', 'missed')
             AND ob.witness_commit_seq IS NOT NULL
             AND ob.witness_commit_seq > %s
            THEN 'open'

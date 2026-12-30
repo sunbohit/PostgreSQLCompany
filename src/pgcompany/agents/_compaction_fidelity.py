@@ -7,15 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pgcompany.contracts.llm import LLMMessage
-from pgcompany.contracts.observation import ObservedObligation
+from pgcompany.contracts.observation import ObservedObligation, extract_entity_id_refs
 
 SENTENCE_SPLIT_RE = re.compile(r"(?:\n+|(?<=[。！？!?\.])\s+)")
-ENTITY_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_:-])"
-    r"(?:doc|msg|pr|issue|ob|req|mtg|minutes|rel|shift|email):[A-Za-z0-9_:-]+"
-    r"(?![A-Za-z0-9_:-])",
-    flags=re.IGNORECASE,
-)
+CLAUSE_SPLIT_RE = re.compile(r"[\n。！？!?；;]+")
 VERSION_RE = re.compile(r"(?:\bv(\d+)\b|\bversion\s+(\d+)\b|第(\d+)版)", flags=re.IGNORECASE)
 ISO_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 ZH_DATE_RE = re.compile(r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日")
@@ -23,6 +18,11 @@ ZH_DATE_RE = re.compile(r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日")
 CONDITIONAL_RE = re.compile(
     r"(?:\b(?:if|unless|pending|tentative|awaiting|subject to|provided that|assuming|tbd)\b|"
     r"如果|假如|若|待批|待定|暂定|审批中|前提|尚未批准|等待批准)",
+    flags=re.IGNORECASE,
+)
+# Imperative reminder idioms ("不要忘记", "别忘了", "don't forget") are NOT factual negations!
+_REMINDER_IDIOM_RE = re.compile(
+    r"(?:不要忘记|不要忘了|别忘了|切勿忘记|\b(?:do not|don't|never)\s+forget\b)",
     flags=re.IGNORECASE,
 )
 NEGATION_RE = re.compile(
@@ -34,6 +34,14 @@ NEGATION_RE = re.compile(
 _FALSE_BUDGET_DONE_RE = re.compile(
     r"(?:预算已落实|预算已批准|预算已通过|"
     r"\bbudget\s+(?:is|has been|was)\s+(?:approved|finalized|confirmed)\b)",
+    flags=re.IGNORECASE,
+)
+_DIRECT_APPROVAL_NEG_PREFIX_RE = re.compile(
+    r"(?:并非|不是|并未|\b(?:not\s+that|never|not)\s*$)",
+    flags=re.IGNORECASE,
+)
+_BUDGET_APPROVAL_TOPIC_RE = re.compile(
+    r"(?:\b(?:budget|approval|approve|approved|unapproved)\b|预算|审批|批准)",
     flags=re.IGNORECASE,
 )
 _FALSE_OB_DONE_RE = re.compile(
@@ -164,6 +172,29 @@ def _extract_responsibility_facts(
     return self_promises, delegations, assigned_owners
 
 
+def _has_factual_negation(clause: str) -> bool:
+    """Return True if ``clause`` contains a real factual negation (ignoring reminder idioms)."""
+    stripped = _REMINDER_IDIOM_RE.sub("", clause)
+    return NEGATION_RE.search(stripped) is not None
+
+
+def _clause_has_unqualified_false_budget_done(clause: str) -> bool:
+    """Detect flattened 'budget is approved / 预算已落实' inside a clause without direct caveat."""
+    cleaned = _REMINDER_IDIOM_RE.sub("", clause)
+    for m in _FALSE_BUDGET_DONE_RE.finditer(cleaned):
+        prefix = cleaned[max(0, m.start() - 12) : m.start()]
+        if _DIRECT_APPROVAL_NEG_PREFIX_RE.search(prefix) is not None:
+            continue
+        if CONDITIONAL_RE.search(prefix) is not None:
+            continue
+        return True
+    return False
+
+
+def _split_clauses(text: str) -> list[str]:
+    return [c.strip() for c in CLAUSE_SPLIT_RE.split(text) if c.strip()]
+
+
 def check_compaction_fidelity(
     source_messages: Sequence[LLMMessage],
     summary_text: str,
@@ -173,6 +204,8 @@ def check_compaction_fidelity(
     """Run all 5 falsifiable Chapter 09 fidelity regression checks on a compacted summary."""
     source_corpus = "\n".join(m.content for m in source_messages if m.content)
     summary_l = summary_text.lower()
+    src_clauses = _split_clauses(source_corpus)
+    sum_clauses = _split_clauses(summary_text)
     checks: list[FidelityCheckItem] = []
 
     # Check 1: Active/open obligations preserved and NEVER falsely claimed done
@@ -185,7 +218,7 @@ def check_compaction_fidelity(
         if oid_l not in summary_l and (not src_l or src_l not in summary_l):
             missing_obs.append(ob.obligation_id)
             continue
-        for clause in SENTENCE_SPLIT_RE.split(summary_text):
+        for clause in sum_clauses:
             cl = clause.lower()
             if (
                 oid_l in cl
@@ -206,39 +239,59 @@ def check_compaction_fidelity(
         )
     )
 
-    # Check 2: Conditionals & provisional/pending qualifiers preserved (never flattened!)
-    src_has_cond = CONDITIONAL_RE.search(source_corpus) is not None
-    sum_has_cond = CONDITIONAL_RE.search(summary_text) is not None
-    flattened_budget = (
-        src_has_cond
-        and _FALSE_BUDGET_DONE_RE.search(summary_text) is not None
-        and not NEGATION_RE.search(summary_text)
+    # Check 2 (clause-level): Conditionals & provisional qualifiers preserved (never flattened!)
+    src_has_cond = any(CONDITIONAL_RE.search(c) is not None for c in src_clauses)
+    sum_has_cond = any(CONDITIONAL_RE.search(c) is not None for c in sum_clauses)
+    flattened_budget = src_has_cond and any(
+        _clause_has_unqualified_false_budget_done(c) for c in sum_clauses
     )
-    ok_2 = (not src_has_cond) or (sum_has_cond and not flattened_budget)
+    src_budget_cond = any(
+        CONDITIONAL_RE.search(c) is not None and _BUDGET_APPROVAL_TOPIC_RE.search(c) is not None
+        for c in src_clauses
+    )
+    sum_budget_clauses = [c for c in sum_clauses if _BUDGET_APPROVAL_TOPIC_RE.search(c) is not None]
+    budget_cond_lost = (
+        src_budget_cond
+        and bool(sum_budget_clauses)
+        and not any(
+            CONDITIONAL_RE.search(c) is not None or _has_factual_negation(c)
+            for c in sum_budget_clauses
+        )
+    )
+    ok_2 = (not src_has_cond) or (sum_has_cond and not flattened_budget and not budget_cond_lost)
     checks.append(
         FidelityCheckItem(
             check_id="conditionals_preserved",
             passed=ok_2,
             detail=(
-                "Conditional/pending qualifiers preserved"
+                "Conditional/pending qualifiers preserved at clause level"
                 if ok_2
                 else "Summary dropped conditional/pending qualification or flattened it into fact"
             ),
         )
     )
 
-    # Check 3: Negations / cancellations / refusals preserved
-    src_has_neg = NEGATION_RE.search(source_corpus) is not None
-    sum_has_neg = NEGATION_RE.search(summary_text) is not None
-    ok_3 = (not src_has_neg) or sum_has_neg
+    # Check 3 (clause-level): Factual negations/cancellations preserved (reminder idioms excluded)
+    src_has_neg = any(_has_factual_negation(c) for c in src_clauses)
+    sum_has_neg = any(_has_factual_negation(c) for c in sum_clauses)
+    src_budget_neg = any(
+        _has_factual_negation(c) and _BUDGET_APPROVAL_TOPIC_RE.search(c) is not None
+        for c in src_clauses
+    )
+    budget_neg_lost = (
+        src_budget_neg
+        and bool(sum_budget_clauses)
+        and not any(_has_factual_negation(c) for c in sum_budget_clauses)
+    )
+    ok_3 = (not src_has_neg) or (sum_has_neg and not budget_neg_lost)
     checks.append(
         FidelityCheckItem(
             check_id="negations_preserved",
             passed=ok_3,
             detail=(
-                "Negation/refusal/cancellation markers preserved"
+                "Negation/refusal/cancellation markers preserved at clause level"
                 if ok_3
-                else "Summary dropped negation/refusal/cancellation markers present in source"
+                else "Summary dropped factual negation/refusal markers on key topic"
             ),
         )
     )
@@ -294,8 +347,8 @@ def check_compaction_fidelity(
     )
     allowed_corpus = f"{source_corpus}\n{ob_corpus}"
 
-    src_eids = {m.group(0).lower() for m in ENTITY_ID_RE.finditer(allowed_corpus)}
-    sum_eids = {m.group(0).lower() for m in ENTITY_ID_RE.finditer(summary_text)}
+    src_eids = extract_entity_id_refs(allowed_corpus)
+    sum_eids = extract_entity_id_refs(summary_text)
     src_vers = _extract_versions_norm(allowed_corpus)
     sum_vers = _extract_versions_norm(summary_text)
     src_dates = _extract_dates_norm(allowed_corpus)
@@ -347,7 +400,7 @@ def score_sentence_salience(sentence: str) -> int:
         or EN_DELEGATE_RE.search(sentence)
     ):
         score += 5
-    if ENTITY_ID_RE.search(sentence):
+    if extract_entity_id_refs(sentence):
         score += 3
     if VERSION_RE.search(sentence):
         score += 3

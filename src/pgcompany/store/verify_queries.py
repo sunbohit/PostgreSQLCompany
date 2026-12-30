@@ -374,7 +374,7 @@ def fetch_observed_terminal_state(
                 and raw_witness > snapshot_seq
                 and raw_witness not in session_seq_set
             ):
-                eff_state = "open" if raw_state == "done" else raw_state
+                eff_state = "open" if raw_state in ("done", "cancelled", "missed") else raw_state
                 eff_witness: int | None = None
             else:
                 eff_state = raw_state

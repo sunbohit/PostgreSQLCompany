@@ -665,7 +665,7 @@ def fetch_actor_obligations_at_slice(
         if raw_witness is not None and (
             raw_witness > snapshot_seq or (witness_time is not None and witness_time > as_of)
         ):
-            eff_state = "open" if raw_state == "done" else raw_state
+            eff_state = "open" if raw_state in ("done", "cancelled", "missed") else raw_state
             eff_witness: int | None = None
         else:
             eff_state = raw_state

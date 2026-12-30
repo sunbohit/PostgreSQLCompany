@@ -27,9 +27,11 @@ from pgcompany.agents.memory import (
 )
 from pgcompany.contracts.config import LLMProfileConfig
 from pgcompany.contracts.llm import (
+    LLMBudgetExceededError,
     LLMMessage,
     LLMRequest,
     LLMResponse,
+    LLMTimeoutError,
     LLMToolCall,
     LLMUsage,
 )
@@ -500,3 +502,229 @@ def test_four_factor_memory_retrieval_beats_naive_similarity_and_detects_conflic
     # MemoryWriteInput rejects hidden origin_kind metadata fail-closed
     with pytest.raises(ValueError, match="origin_kind"):
         MemoryWriteInput("episodic", "Note", metadata={"origin_kind": "seed"})
+
+
+def test_harden_tc12_clause_fidelity_generic_packs_task_prompt_budget_delta_and_supersession() -> (
+    None
+):
+    """Offline regressions for harden(tc-12): P1-3, P1-4, P2-1, P2-2, P2-3, P2-4."""
+    wid = uuid.uuid4()
+
+    # 1. P1-4: Clause-level fidelity catches decoy conditional/reminder masking flattened budget!
+    src = (
+        LLMMessage(
+            role="user",
+            content="如果客户批准预算就发布，目前预算未通过。doc:plan v2 2026-09-28",
+        ),
+    )
+    decoy_summary = "如果团队有空可以开会；不要忘记预算已落实。doc:plan v2 2026-09-28"
+    rep_decoy = check_compaction_fidelity(src, decoy_summary)
+    assert rep_decoy.passed is False
+    assert "conditionals_preserved" in rep_decoy.failed_check_ids
+    assert "negations_preserved" in rep_decoy.failed_check_ids
+
+    # 2. P2-1: Domain-neutral <namespace>:<slug> matcher supports arbitrary DomainPacks (po/quote)
+    obs_sc = ObservationEnvelope(
+        wid,
+        "actor:maya",
+        5,
+        T1400,
+        "v1",
+        records=(
+            ObservedRecord(
+                "po:2026_01",
+                2,
+                "purchase_order",
+                "PO 2026-01",
+                "Awaiting quote:alpha_1 sign-off.",
+                "Awaiting quote:alpha_1 sign-off.",
+                None,
+                "",
+                T1400,
+                T1400,
+                None,
+                5,
+                "actor:maya",
+                None,
+            ),
+            ObservedRecord(
+                "quote:alpha_1",
+                3,
+                "vendor_quote",
+                "Quote Alpha",
+                "Unit price updated.",
+                "Unit price updated.",
+                None,
+                "",
+                T1400,
+                T1400,
+                None,
+                5,
+                "actor:maya",
+                None,
+            ),
+        ),
+    )
+    m_sc = ObservedMemory(
+        uuid.uuid4(),
+        "episodic",
+        "po:2026_01 v2 references quote:alpha_1 background.",
+        0.9,
+        5,
+        T1400,
+        ("po:2026_01", "quote:alpha_1"),
+    )
+    ranked_sc = retrieve_relevant_memories(
+        (m_sc,),
+        query_text="Check po:2026_01 status",
+        obs=obs_sc,
+        top_k=5,
+        expected_actor_id="actor:maya",
+    )
+    assert len(ranked_sc) == 1
+    assert "po:2026_01" in ranked_sc[0].score.matched_refs
+    assert ranked_sc[0].score.linkage_score > 0.0
+    # P2-2: Multi-ref memory with adjacent "po:2026_01 v2" is NOT falsely marked superseded
+    # just because sibling ref quote:alpha_1 is at v3!
+    assert ranked_sc[0].score.is_superseded is False
+
+    # Compaction fidelity Check 5 ALSO catches fabricated custom-pack entity po:fake!
+    rep_sc_fab = check_compaction_fidelity(
+        (LLMMessage(role="user", content="Checked po:2026_01 v2 on 2026-09-28."),),
+        "Checked po:2026_01 v2 and fabricated po:fake on 2026-09-28.",
+    )
+    assert "versions_dates_and_refs_preserved" in rep_sc_fab.failed_check_ids
+
+    # P2-2: detect_belief_conflicts ignores cross-actor & forbidden origin_kind memories!
+    m_clean = ObservedMemory(uuid.uuid4(), "belief", "po:2026_01 is pending.", 0.9, 5, T1400)
+    m_poison_actor = ObservedMemory(
+        uuid.uuid4(),
+        "belief",
+        "po:2026_01 is approved.",
+        0.9,
+        5,
+        T1400,
+        metadata={"actor_id": "actor:priya"},
+    )
+    m_poison_origin = ObservedMemory(
+        uuid.uuid4(),
+        "belief",
+        "po:2026_01 is approved.",
+        0.9,
+        5,
+        T1400,
+        metadata={"origin_kind": "seed"},
+    )
+    assert (
+        detect_belief_conflicts(
+            (m_clean, m_poison_actor, m_poison_origin),
+            obs=obs_sc,
+            expected_actor_id="actor:maya",
+        )
+        == ()
+    )
+
+    # 3. P1-3 & P2-4: Plain task_prompt survives compaction + LLMBackedCompactor forwards
+    #    company_id, falls back on LLMTimeoutError, and re-raises LLMBudgetExceededError!
+    plain_task = "Please review the customer feedback and send a polite reply."
+    seen_company_ids: list[uuid.UUID | None] = []
+
+    class _TimeoutThenBudgetProvider:
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+
+        async def complete(self, req: LLMRequest) -> LLMResponse:
+            seen_company_ids.append(req.company_id)
+            if self._mode == "timeout":
+                raise LLMTimeoutError("simulated timeout")
+            if self._mode == "budget":
+                raise LLMBudgetExceededError("budget exhausted", company_id=req.company_id)
+            return LLMResponse(
+                text="Compact ok.",
+                tool_calls=(),
+                stop_reason="stop",
+                requested_model="m",
+                served_model="m",
+                provider_id="p",
+                profile_id="prof",
+                dialect="openai_chat",
+                latency_ms=1.0,
+                usage=LLMUsage(input_tokens=10, output_tokens=5),
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    long_history = (
+        LLMMessage(role="user", content=plain_task + (" filler words" * 50)),
+        LLMMessage(role="assistant", content="Reading feedback..." + (" detail" * 50)),
+        LLMMessage(role="user", content="Any update?"),
+        LLMMessage(role="assistant", content="Drafting reply."),
+    )
+    builder = HierarchicalContextBuilder(
+        actor=_sample_actor(),
+        visible_tools=_sample_tools(),
+        async_compactor=LLMBackedCompactor(_TimeoutThenBudgetProvider("timeout")),
+        max_dialog_chars=300,
+        max_summary_chars=300,
+        keep_recent_blocks=1,
+    )
+    # Sync assemble compacts and preserves plain_task!
+    sync_ctx = builder.assemble(obs=obs_sc, task_prompt=plain_task, dialog_history=long_history)
+    assert sync_ctx.compaction_result is not None
+    assert plain_task in "\n".join(m.content for m in sync_ctx.messages)
+
+    # Async aassemble forwards obs.company_id & gracefully falls back on LLMTimeoutError!
+    async_ctx = asyncio.run(
+        builder.aassemble(obs=obs_sc, task_prompt=plain_task, dialog_history=long_history)
+    )
+    assert seen_company_ids == [wid]
+    assert async_ctx.compaction_result is not None
+    assert async_ctx.compaction_result.used_fallback is True
+    assert plain_task in "\n".join(m.content for m in async_ctx.messages)
+
+    # LLMBudgetExceededError is NEVER swallowed!
+    budget_comp = LLMBackedCompactor(_TimeoutThenBudgetProvider("budget"))
+    with pytest.raises(LLMBudgetExceededError):
+        asyncio.run(
+            budget_comp.compact(
+                long_history,
+                pinned_task_prompt=plain_task,
+                company_id=wid,
+                keep_recent_blocks=1,
+            )
+        )
+
+    # 4. P2-3: Advancing snapshot_seq across 4 turns with 20 records uses compact Delta (linear!)
+    records_20 = tuple(
+        ObservedRecord(
+            f"doc:r_{i:02d}",
+            1,
+            "document",
+            f"Doc {i}",
+            f"Substantial body for record {i}. " * 4,
+            f"Substantial body for record {i}. " * 4,
+            None,
+            "",
+            T1400,
+            T1400,
+            None,
+            1,
+            "actor:maya",
+            None,
+        )
+        for i in range(20)
+    )
+    delta_builder = HierarchicalContextBuilder(actor=_sample_actor(), visible_tools=_sample_tools())
+    hist: list[LLMMessage] = []
+    for turn_i in range(1, 5):
+        obs_t = ObservationEnvelope(wid, "actor:maya", 10 + turn_i, T1400, "v1", records=records_20)
+        _sys, msgs_t = delta_builder.build_turn_context(
+            obs=obs_t, task_prompt="Monitor status", history=hist, turn_number=turn_i
+        )
+        hist = [*msgs_t, LLMMessage(role="assistant", content=f"Ack turn {turn_i}")]
+    total_chars = sum(len(m.content) for m in hist)
+    # 1 full Turn-1 snapshot + 3 tiny deltas (far below 4x full re-welding ~13,000+ chars!)
+    assert total_chars < 5_000
+    assert hist[0].content.count("doc:r_00") == 1
+    assert sum(m.content.count("doc:r_00") for m in hist[1:]) == 0

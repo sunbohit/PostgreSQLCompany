@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from uuid import UUID
 
 from pgcompany.agents._compaction_fidelity import (
     SENTENCE_SPLIT_RE,
@@ -31,7 +32,13 @@ from pgcompany.agents._compaction_fidelity import (
     check_compaction_fidelity,
     score_sentence_salience,
 )
-from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
+from pgcompany.contracts.llm import (
+    LLMBudgetExceededError,
+    LLMError,
+    LLMMessage,
+    LLMProvider,
+    LLMRequest,
+)
 from pgcompany.contracts.observation import ObservedObligation
 
 
@@ -236,6 +243,7 @@ class DeterministicCompactor:
         messages: Sequence[LLMMessage],
         *,
         active_obligations: Sequence[ObservedObligation] = (),
+        pinned_task_prompt: str | None = None,
         max_summary_chars: int = 2_000,
         keep_recent_blocks: int = 2,
     ) -> CompactionResult:
@@ -266,6 +274,8 @@ class DeterministicCompactor:
         lines: list[str] = [
             "[COMPACTED HISTORY SUMMARY — NON-AUTHORITATIVE; VERIFY AGAINST LEDGER & RECORDS]"
         ]
+        if pinned_task_prompt is not None and pinned_task_prompt.strip():
+            lines.append(f"Pinned task objective: {pinned_task_prompt.strip()}")
         open_obs = [ob for ob in active_obligations if ob.state in ("open", "waiting")]
         if open_obs:
             lines.append("Active obligations (read-only authoritative ledger):")
@@ -296,7 +306,8 @@ class DeterministicCompactor:
                     candidates.append((sal, order, sent[:280]))
                     order += 1
 
-        # Prioritize highest-salience facts within max_summary_chars, rendered chronologically
+        # Prioritize highest-salience facts within max_summary_chars, rendered chronologically;
+        # under very tight budgets, truncate the top salient clause rather than dropping everything.
         candidates.sort(key=lambda item: (-item[0], item[1]))
         header_len = sum(len(ln) + 1 for ln in lines)
         budget = max(80, max_summary_chars - header_len)
@@ -305,6 +316,9 @@ class DeterministicCompactor:
         for _sal, idx_ord, sent in candidates:
             entry = f"- {sent}"
             if used + len(entry) + 1 > budget:
+                if not selected and budget >= 24:
+                    selected.append((idx_ord, entry[: budget - 2] + "…"))
+                    used = budget
                 continue
             selected.append((idx_ord, entry))
             used += len(entry) + 1
@@ -355,6 +369,8 @@ class LLMBackedCompactor:
         messages: Sequence[LLMMessage],
         *,
         active_obligations: Sequence[ObservedObligation] = (),
+        pinned_task_prompt: str | None = None,
+        company_id: UUID | None = None,
         max_summary_chars: int = 2_000,
         keep_recent_blocks: int = 2,
     ) -> CompactionResult:
@@ -364,6 +380,7 @@ class LLMBackedCompactor:
             return self._fallback.compact(
                 messages,
                 active_obligations=active_obligations,
+                pinned_task_prompt=pinned_task_prompt,
                 max_summary_chars=max_summary_chars,
                 keep_recent_blocks=keep_recent_blocks,
             )
@@ -383,6 +400,7 @@ class LLMBackedCompactor:
         req = LLMRequest(
             role=self._role if self._profile_id is None else None,
             profile_id=self._profile_id,
+            company_id=company_id,
             caller_family="compaction",
             system_prefix=(
                 "Summarize the conversation concisely while STRICTLY preserving: "
@@ -402,7 +420,31 @@ class LLMBackedCompactor:
             ),
             max_output_tokens=min(1_024, max(128, max_summary_chars // 2)),
         )
-        resp = await self._provider.complete(req)
+        try:
+            resp = await self._provider.complete(req)
+        except LLMBudgetExceededError:
+            # Never swallow OQ-03 hard per-company budget circuit breaker!
+            raise
+        except LLMError:
+            fb = self._fallback.compact(
+                messages,
+                active_obligations=active_obligations,
+                pinned_task_prompt=pinned_task_prompt,
+                max_summary_chars=max_summary_chars,
+                keep_recent_blocks=keep_recent_blocks,
+            )
+            return CompactionResult(
+                compacted_messages=fb.compacted_messages,
+                summary_text=fb.summary_text,
+                fidelity_report=fb.fidelity_report,
+                original_chars=fb.original_chars,
+                compacted_chars=fb.compacted_chars,
+                compacted_block_count=fb.compacted_block_count,
+                kept_recent_block_count=fb.kept_recent_block_count,
+                used_fallback=True,
+                rejected_llm_report=None,
+            )
+
         candidate = resp.text.strip()[:max_summary_chars]
         llm_report = check_compaction_fidelity(
             older_msgs, candidate, active_obligations=active_obligations
@@ -411,6 +453,7 @@ class LLMBackedCompactor:
             fb = self._fallback.compact(
                 messages,
                 active_obligations=active_obligations,
+                pinned_task_prompt=pinned_task_prompt,
                 max_summary_chars=max_summary_chars,
                 keep_recent_blocks=keep_recent_blocks,
             )
@@ -426,10 +469,10 @@ class LLMBackedCompactor:
                 rejected_llm_report=llm_report,
             )
 
-        summary_text = (
-            "[COMPACTED HISTORY SUMMARY — NON-AUTHORITATIVE; VERIFY AGAINST LEDGER & RECORDS]\n"
-            + candidate
-        )
+        header = "[COMPACTED HISTORY SUMMARY — NON-AUTHORITATIVE; VERIFY AGAINST LEDGER & RECORDS]"
+        if pinned_task_prompt is not None and pinned_task_prompt.strip():
+            header += f"\nPinned task objective: {pinned_task_prompt.strip()}"
+        summary_text = f"{header}\n{candidate}"
         recent_msgs = tuple(m for b in recent_blocks for m in b.messages)
         compacted_msgs = (LLMMessage(role="user", content=summary_text), *recent_msgs)
         return CompactionResult(

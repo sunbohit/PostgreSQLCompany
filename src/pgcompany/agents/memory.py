@@ -31,6 +31,7 @@ from pgcompany.contracts.observation import (
     ObservationEnvelope,
     ObservedMemory,
     ObservedObligation,
+    extract_entity_id_refs,
 )
 from pgcompany.kernel.memories import (
     FORBIDDEN_MEMORY_METADATA_KEYS,
@@ -39,15 +40,14 @@ from pgcompany.kernel.memories import (
     record_actor_memory,
 )
 
-_ENTITY_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_:-])"
-    r"(?:doc|msg|pr|issue|ob|req|mtg|minutes|rel|shift|email):[A-Za-z0-9_:-]+"
-    r"(?![A-Za-z0-9_:-])",
-    flags=re.IGNORECASE,
-)
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_:-]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _VERSION_RE = re.compile(r"(?:\bv(\d+)\b|\bversion\s+(\d+)\b|第(\d+)版)", flags=re.IGNORECASE)
+_ADJACENT_ENTITY_VER_RE = re.compile(
+    r"([a-z][a-z_]{1,15}:[a-z0-9](?:[a-z0-9_:-]|\.[a-z0-9])*)"
+    r"(?:[\s(\uff08,]*)(?:\bv(\d+)\b|\bversion\s+(\d+)\b|第(\d+)版)",
+    flags=re.IGNORECASE,
+)
 _ISO_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 _ZH_DATE_RE = re.compile(r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日")
 
@@ -150,7 +150,19 @@ class BeliefConflict:
 
 
 def _extract_entity_ids(text: str) -> set[str]:
-    return {m.group(0).lower() for m in _ENTITY_ID_RE.finditer(text)}
+    return extract_entity_id_refs(text)
+
+
+def _extract_adjacent_entity_versions(text: str) -> dict[str, int]:
+    """Extract entity-bound inline versions such as ``doc:a v2`` or ``doc:a (第2版)``."""
+    found: dict[str, int] = {}
+    for m in _ADJACENT_ENTITY_VER_RE.finditer(text):
+        eid = m.group(1).lower()
+        raw_v = m.group(2) or m.group(3) or m.group(4)
+        if raw_v:
+            v = int(raw_v)
+            found[eid] = max(found.get(eid, 0), v)
+    return found
 
 
 def _extract_versions(text: str) -> set[int]:
@@ -200,17 +212,24 @@ def _is_memory_superseded(
 ) -> bool:
     if str(mem.memory_id) in superseded_ids:
         return True
+    # 1. Explicit per-entity version map in metadata
     raw_vers = mem.metadata.get("entity_versions")
     if isinstance(raw_vers, Mapping):
         for eid, ver_val in raw_vers.items():
             if isinstance(ver_val, int) and observed_versions.get(str(eid).lower(), 0) > ver_val:
                 return True
-    inline_vers = _extract_versions(mem.content_text)
-    if inline_vers:
-        max_inline = max(inline_vers)
-        for ref in mem.source_entity_refs:
-            live_v = observed_versions.get(ref.lower(), 0)
-            if live_v > max_inline:
+
+    # 2. Inline entity-bound versions (e.g. "doc:a v2 references doc:b" binds v2 ONLY to doc:a!)
+    adj_vers = _extract_adjacent_entity_versions(mem.content_text)
+    if adj_vers:
+        return any(observed_versions.get(eid, 0) > ver_val for eid, ver_val in adj_vers.items())
+
+    # 3. Unattached inline version marker only applies when memory references exactly ONE entity
+    if len(mem.source_entity_refs) == 1:
+        inline_vers = _extract_versions(mem.content_text)
+        if inline_vers:
+            ref = mem.source_entity_refs[0].lower()
+            if observed_versions.get(ref, 0) > max(inline_vers):
                 return True
     return False
 
@@ -351,13 +370,16 @@ def detect_belief_conflicts(
     memories: Sequence[ObservedMemory],
     *,
     obs: ObservationEnvelope | None = None,
+    expected_actor_id: str | None = None,
 ) -> tuple[BeliefConflict, ...]:
     """Identify conflicting active subjective memories on the same entity/obligation."""
-    if len(memories) < 2:
+    actor_guard = expected_actor_id or (obs.principal_id if obs is not None else None)
+    clean_pool = [m for m in memories if _is_clean_actor_memory(m, actor_guard)]
+    if len(clean_pool) < 2:
         return ()
 
     superseded_ids: set[str] = set()
-    for m in memories:
+    for m in clean_pool:
         raw_sup = m.metadata.get("supersedes_memory_ids")
         if isinstance(raw_sup, (list, tuple)):
             superseded_ids.update(str(x) for x in raw_sup)
@@ -365,7 +387,7 @@ def detect_belief_conflicts(
 
     active = [
         m
-        for m in memories
+        for m in clean_pool
         if not _is_memory_superseded(m, superseded_ids=superseded_ids, observed_versions=obs_vers)
     ]
 

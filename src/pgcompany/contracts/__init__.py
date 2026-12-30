@@ -69,6 +69,7 @@ from pgcompany.contracts.observation import (
     ObservedObligation,
     ObservedRecord,
     VisibilityReceiptKind,
+    extract_entity_id_refs,
 )
 from pgcompany.contracts.trajectory import (
     ActionProposal,
@@ -194,6 +195,7 @@ __all__ = [
     "canonical_sha256",
     "export_batch_for_training",
     "export_trajectory_for_training",
+    "extract_entity_id_refs",
     "load_config",
     "migrate_config_dict",
     "migrate_config_file",

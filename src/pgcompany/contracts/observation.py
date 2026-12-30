@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
@@ -10,6 +11,57 @@ from uuid import UUID
 from pgcompany.contracts.hashing import canonical_sha256
 
 NEUTRAL_UNAVAILABLE_MESSAGE: str = "Resource unavailable"
+
+# Domain-neutral <namespace>:<slug> entity reference extractor (supports arbitrary DomainPacks
+# such as po:2026_01, quote:alpha_1, rel:1.0, minutes:mtg:review while excluding URI/label keys).
+_GENERIC_ENTITY_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])"
+    r"([a-z][a-z_]{1,15}:[a-z0-9](?:[a-z0-9_-]|[:.][a-z0-9])*)"
+    r"(?![A-Za-z0-9_-]|[:.][a-z0-9])",
+    flags=re.IGNORECASE,
+)
+_NON_ENTITY_REF_PREFIXES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "ftp",
+        "mailto",
+        "tel",
+        "file",
+        "data",
+        "urn",
+        "actor",
+        "incomplete",
+        "status",
+        "error",
+        "note",
+        "owner",
+        "requester",
+        "source",
+        "kind",
+        "due",
+        "artifact",
+        "refs",
+        "conf",
+        "result",
+        "message",
+    }
+)
+
+
+def extract_entity_id_refs(text: str) -> set[str]:
+    """Extract normalized lowercase ``<namespace>:<slug>`` entity references from free text."""
+    if not text:
+        return set()
+    found: set[str] = set()
+    for match in _GENERIC_ENTITY_ID_RE.finditer(text):
+        token = match.group(1).lower()
+        prefix = token.split(":", 1)[0]
+        if prefix in _NON_ENTITY_REF_PREFIXES:
+            continue
+        found.add(token)
+    return found
+
 
 VisibilityReceiptKind = Literal["delivered", "shown", "import_preserved"]
 MemoryRevocationMode = Literal["strict_revoke", "human_like"]
