@@ -107,7 +107,7 @@ jobs:
           from pgcompany.domains import build_default_registry
 
           reg = build_default_registry()
-          assert set(reg.list_packs()) >= {"knowledge_collab", "software_eng"}
+          assert set(reg.list_packs()) >= {"knowledge_collab", "software_eng", "supply_chain"}
           for pack_id in reg.list_packs():
               pack = reg.get(pack_id)
               for spec in pack.canonical_tools():
