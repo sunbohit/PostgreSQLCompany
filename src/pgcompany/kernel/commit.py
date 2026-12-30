@@ -162,6 +162,14 @@ def commit_command(
             result=result_payload,
             replayed=False,
         )
+        scheduled_event_seqs: tuple[int, ...] = ()
+        if command.scheduled_events:
+            scheduled_event_seqs = kernel_repo.allocate_event_seqs(
+                cur,
+                company_id=command.company_id,
+                count=len(command.scheduled_events),
+            )
+
         with conn.pipeline():
             kernel_repo.apply_edge_writes(
                 cur,
@@ -181,6 +189,7 @@ def commit_command(
                     company_id=command.company_id,
                     commit_seq=commit_seq,
                     scheduled_events=command.scheduled_events,
+                    reserved_seqs=scheduled_event_seqs,
                 )
             if command.complete_scheduled_dedup_tokens:
                 kernel_repo.complete_scheduled_events(

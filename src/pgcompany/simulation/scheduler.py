@@ -1,0 +1,344 @@
+"""Pure Discrete-Event Virtual Time Scheduler backed by PG ``sim_event_queue`` (TC-14).
+
+Core invariants (Chapter 05 / Plan 03 §A):
+1. Pure virtual time: advances ``companies.sim_clock`` strictly along ``sim_event_queue``
+   timestamps with ``0 ms`` empty-window jumps (NEVER calls ``time.sleep`` or ``asyncio.sleep``
+   to simulate work duration!).
+2. Total causal ordering: ``(scheduled_time ASC, phase ASC, reserved_seq ASC)`` where:
+   - ``phase = 0`` (``PHASE_DELIVERY``): due state commits, long-action completions, deliveries;
+   - ``phase = 1`` (``PHASE_DECISION``): concurrent actor Decision Barrier;
+   - ``phase = 2`` (``PHASE_EXTERNAL``): external arrivals & periodic routine triggers.
+3. Crash-restart idempotency: ``recover_in_flight()`` requeues only crashed ``in_flight``
+   events; completed ``done`` events NEVER replay, and active ``resource_reservations`` remain
+   intact across restarts.
+"""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from pgcompany.contracts.observation import MemoryRevocationMode
+from pgcompany.contracts.simulation import (
+    PHASE_DELIVERY,
+    PHASE_EXTERNAL,
+    BarrierOutcome,
+    BarrierTimeoutPolicy,
+    SchedulerRunResult,
+    SchedulerStopReason,
+    SimEvent,
+    SimulationSchedulerError,
+    StepTimestampResult,
+)
+from pgcompany.contracts.tools import ToolShellProfile
+from pgcompany.kernel.domain_pack import DomainPackRegistry
+from pgcompany.simulation.barrier import BarrierDecider, ConnFactory, DecisionBarrier
+from pgcompany.store import sim_queue_repo
+
+PhaseEventHandler = Callable[
+    [ConnFactory, SimEvent, int],
+    int | None | Awaitable[int | None],
+]
+
+_MAX_SAME_TIMESTAMP_PASSES: int = 32
+
+
+class DiscreteEventScheduler:
+    """Single-company discrete-event virtual clock & causal barrier driver."""
+
+    def __init__(
+        self,
+        *,
+        conn_factory: ConnFactory,
+        company_id: UUID,
+        worker_epoch: int,
+        registry: DomainPackRegistry,
+        decider: BarrierDecider,
+        phase0_handlers: Mapping[str, PhaseEventHandler] | None = None,
+        phase2_handlers: Mapping[str, PhaseEventHandler] | None = None,
+        barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
+        proposal_timeout_seconds: float | None = None,
+        max_concurrency: int = 16,
+        max_missing_rate: float = 0.25,
+        min_samples_for_missing_breaker: int = 4,
+        memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
+        shell_profile: ToolShellProfile | None = None,
+        prompt_override_dir: str | Path | None = None,
+        allowed_lifecycle_states: Sequence[str] = sim_queue_repo.DEFAULT_SCHEDULER_WRITABLE_STATES,
+        _on_proposals_gathering: Callable[[datetime, tuple[SimEvent, ...]], Awaitable[None] | None]
+        | None = None,
+    ) -> None:
+        self._conn_factory = conn_factory
+        self._company_id = company_id
+        self._worker_epoch = worker_epoch
+        self._phase0_handlers: dict[str, PhaseEventHandler] = dict(phase0_handlers or {})
+        self._phase2_handlers: dict[str, PhaseEventHandler] = dict(phase2_handlers or {})
+        self._allowed_states = tuple(allowed_lifecycle_states)
+        self._barrier = DecisionBarrier(
+            conn_factory=conn_factory,
+            company_id=company_id,
+            worker_epoch=worker_epoch,
+            registry=registry,
+            decider=decider,
+            timeout_policy=barrier_timeout_policy,
+            proposal_timeout_seconds=proposal_timeout_seconds,
+            max_concurrency=max_concurrency,
+            max_missing_rate=max_missing_rate,
+            min_samples_for_missing_breaker=min_samples_for_missing_breaker,
+            memory_revocation_mode=memory_revocation_mode,
+            shell_profile=shell_profile,
+            prompt_override_dir=prompt_override_dir,
+            allowed_lifecycle_states=self._allowed_states,
+            _on_proposals_gathering=_on_proposals_gathering,
+        )
+
+    @property
+    def company_id(self) -> UUID:
+        return self._company_id
+
+    @property
+    def worker_epoch(self) -> int:
+        return self._worker_epoch
+
+    @property
+    def barrier(self) -> DecisionBarrier:
+        return self._barrier
+
+    def enqueue_event(
+        self,
+        *,
+        scheduled_time: datetime,
+        phase: int,
+        event_kind: str,
+        dedup_token: str,
+        payload: Mapping[str, Any] | None = None,
+        actor_id: str | None = None,
+        reserved_seq: int | None = None,
+        allow_past_clock: bool = False,
+    ) -> SimEvent:
+        """Persistently enqueue one event into ``sim_event_queue`` (idempotent on dedup_token)."""
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            return sim_queue_repo.enqueue_sim_event(
+                cur,
+                company_id=self._company_id,
+                worker_epoch=self._worker_epoch,
+                scheduled_time=scheduled_time,
+                phase=phase,
+                event_kind=event_kind,
+                dedup_token=dedup_token,
+                payload=payload,
+                actor_id=actor_id,
+                reserved_seq=reserved_seq,
+                allow_past_clock=allow_past_clock,
+                allowed_states=self._allowed_states,
+            )
+
+    def recover_in_flight(self) -> int:
+        """Requeue crashed ``in_flight`` events to ``pending`` without replaying ``done`` rows."""
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            return sim_queue_repo.recover_in_flight_events(
+                cur,
+                company_id=self._company_id,
+                worker_epoch=self._worker_epoch,
+                allowed_states=self._allowed_states,
+            )
+
+    def current_clock_and_horizon(self) -> tuple[datetime, datetime]:
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            _seq, sim_clock, horizon_end = sim_queue_repo.fetch_company_clock_and_horizon(
+                cur, company_id=self._company_id
+            )
+            return sim_clock, horizon_end
+
+    def peek_next_time(self, *, up_to: datetime | None = None) -> datetime | None:
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            return sim_queue_repo.peek_next_due_timestamp(
+                cur, company_id=self._company_id, up_to=up_to
+            )
+
+    def list_events(self, *, statuses: Sequence[str] | None = None) -> tuple[SimEvent, ...]:
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            return sim_queue_repo.list_sim_events(
+                cur,
+                company_id=self._company_id,
+                statuses=statuses,  # type: ignore[arg-type]
+            )
+
+    async def _run_non_barrier_phase(
+        self,
+        *,
+        scheduled_time: datetime,
+        phase: int,
+        handlers: Mapping[str, PhaseEventHandler],
+    ) -> tuple[SimEvent, ...]:
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            _seq, claimed = sim_queue_repo.claim_due_phase_batch(
+                cur,
+                company_id=self._company_id,
+                worker_epoch=self._worker_epoch,
+                scheduled_time=scheduled_time,
+                phase=phase,
+                allowed_states=self._allowed_states,
+            )
+        if not claimed:
+            return ()
+
+        processed: list[SimEvent] = []
+        for ev in claimed:
+            handler = handlers.get(ev.event_kind) or handlers.get("*")
+            completed_seq: int | None = None
+            if handler is not None:
+                res = handler(self._conn_factory, ev, self._worker_epoch)
+                completed_seq = await res if inspect.isawaitable(res) else res
+            with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+                sim_queue_repo.mark_sim_event_status(
+                    cur,
+                    company_id=self._company_id,
+                    worker_epoch=self._worker_epoch,
+                    dedup_token=ev.dedup_token,
+                    new_status="done",
+                    completed_commit_seq=completed_seq,
+                    allowed_states=self._allowed_states,
+                )
+            processed.append(ev)
+        return tuple(processed)
+
+    async def step_next_timestamp(
+        self, *, up_to: datetime | None = None
+    ) -> StepTimestampResult | None:
+        """Jump ``0 ms`` to the earliest unresolved timestamp and drain phases ``0 -> 1 -> 2``."""
+        cur_clock, horizon_end = self.current_clock_and_horizon()
+        effective_bound = horizon_end if up_to is None else min(up_to, horizon_end)
+        next_time = self.peek_next_time(up_to=effective_bound)
+        if next_time is None:
+            return None
+
+        # Advance virtual clock ONLY if zero earlier unresolved events exist (DB hard guard)
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            prev_clock, new_clock = sim_queue_repo.advance_sim_clock_if_clear(
+                cur,
+                company_id=self._company_id,
+                worker_epoch=self._worker_epoch,
+                target_time=next_time,
+                allowed_states=self._allowed_states,
+            )
+
+        delivered_all: list[SimEvent] = []
+        decisions_all: list[BarrierOutcome] = []
+        external_all: list[SimEvent] = []
+
+        # Drain phases 0 -> 1 -> 2 at next_time; loop if a phase enqueues same-timestamp follow-up
+        for _pass in range(_MAX_SAME_TIMESTAMP_PASSES):
+            p0 = await self._run_non_barrier_phase(
+                scheduled_time=next_time,
+                phase=PHASE_DELIVERY,
+                handlers=self._phase0_handlers,
+            )
+            delivered_all.extend(p0)
+
+            p1 = await self._barrier.execute_at(next_time)
+            if p1 is not None:
+                decisions_all.append(p1)
+
+            p2 = await self._run_non_barrier_phase(
+                scheduled_time=next_time,
+                phase=PHASE_EXTERNAL,
+                handlers=self._phase2_handlers,
+            )
+            external_all.extend(p2)
+
+            with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+                cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                still_open = sim_queue_repo.count_unresolved_at_timestamp(
+                    cur, company_id=self._company_id, scheduled_time=next_time
+                )
+            if still_open == 0:
+                break
+        else:
+            raise SimulationSchedulerError(
+                f"Exceeded {_MAX_SAME_TIMESTAMP_PASSES} passes at {next_time.isoformat()} "
+                "(possible zero-duration infinite event loop)"
+            )
+
+        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            remaining = sim_queue_repo.count_pending_events(
+                cur, company_id=self._company_id, up_to=effective_bound
+            )
+
+        return StepTimestampResult(
+            company_id=self._company_id,
+            prev_sim_clock=prev_clock,
+            new_sim_clock=new_clock,
+            delivered_events=tuple(delivered_all),
+            decision_outcomes=tuple(decisions_all),
+            external_events=tuple(external_all),
+            remaining_pending=remaining,
+        )
+
+    async def run_until(
+        self,
+        *,
+        until: datetime | None = None,
+        max_timestamps: int = 10_000,
+        recover_on_start: bool = True,
+    ) -> SchedulerRunResult:
+        """Advance virtual time until queue exhaustion, ``until`` / ``horizon_end``, or step cap."""
+        if max_timestamps < 1:
+            raise ValueError("max_timestamps must be >= 1")
+        if recover_on_start:
+            self.recover_in_flight()
+
+        start_clock, horizon_end = self.current_clock_and_horizon()
+        effective_bound = horizon_end if until is None else min(until, horizon_end)
+        steps: list[StepTimestampResult] = []
+        total_events = 0
+        stop_reason: SchedulerStopReason = "queue_empty"
+
+        for _ in range(max_timestamps):
+            step = await self.step_next_timestamp(up_to=effective_bound)
+            if step is None:
+                # Distinguish empty queue vs pending events strictly beyond until / horizon_end
+                any_future = self.peek_next_time(up_to=None)
+                if any_future is None:
+                    stop_reason = "queue_empty"
+                elif until is not None and until < horizon_end:
+                    stop_reason = "until_reached"
+                else:
+                    stop_reason = "horizon_reached"
+                break
+            steps.append(step)
+            total_events += (
+                len(step.delivered_events)
+                + sum(o.claimed_event_count for o in step.decision_outcomes)
+                + len(step.external_events)
+            )
+        else:
+            stop_reason = "max_timestamps_reached"
+
+        end_clock, _ = self.current_clock_and_horizon()
+        return SchedulerRunResult(
+            company_id=self._company_id,
+            start_clock=start_clock,
+            end_clock=end_clock,
+            timestamps_processed=len(steps),
+            total_events_processed=total_events,
+            total_decisions_attempted=self._barrier.total_decisions_attempted,
+            total_disclosures=self._barrier.total_disclosures,
+            missing_rate=self._barrier.missing_rate,
+            stop_reason=stop_reason,
+            steps=tuple(steps),
+        )
+
+
+__all__ = [
+    "DiscreteEventScheduler",
+    "PhaseEventHandler",
+]

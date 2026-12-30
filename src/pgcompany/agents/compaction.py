@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID
 
 from pgcompany.agents._compaction_fidelity import (
@@ -40,6 +41,7 @@ from pgcompany.contracts.llm import (
     LLMRequest,
 )
 from pgcompany.contracts.observation import ObservedObligation
+from pgcompany.prompts import render_prompt
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,7 @@ class CompactionResult:
     kept_recent_block_count: int
     used_fallback: bool = False
     rejected_llm_report: CompactionFidelityReport | None = None
+    prompt_sha256: str | None = None
 
 
 def _message_char_len(msg: LLMMessage) -> int:
@@ -358,11 +361,13 @@ class LLMBackedCompactor:
         role: str = "compactor",
         profile_id: str | None = None,
         deterministic_fallback: DeterministicCompactor | None = None,
+        prompt_override_dir: str | Path | None = None,
     ) -> None:
         self._provider = provider
         self._role = role
         self._profile_id = profile_id
         self._fallback = deterministic_fallback or DeterministicCompactor()
+        self._prompt_override_dir = prompt_override_dir
 
     async def compact(
         self,
@@ -397,18 +402,15 @@ class LLMBackedCompactor:
             if ob.state in ("open", "waiting")
         )
         transcript = "\n".join(f"[{m.role}] {m.content}" for m in older_msgs if m.content.strip())
+        rendered_sys = render_prompt(
+            "agents/dialog_compaction", override_dir=self._prompt_override_dir
+        )
         req = LLMRequest(
             role=self._role if self._profile_id is None else None,
             profile_id=self._profile_id,
             company_id=company_id,
             caller_family="compaction",
-            system_prefix=(
-                "Summarize the conversation concisely while STRICTLY preserving: "
-                "(1) all open obligations, (2) all conditional/pending qualifiers, "
-                "(3) all negations/cancellations, (4) exact dual-party responsibility attribution "
-                "without swapping promiser vs assignee, and (5) exact entity IDs, versions & dates "
-                "with zero fabrication."
-            ),
+            system_prefix=rendered_sys.text,
             messages=(
                 LLMMessage(
                     role="user",
@@ -443,6 +445,7 @@ class LLMBackedCompactor:
                 kept_recent_block_count=fb.kept_recent_block_count,
                 used_fallback=True,
                 rejected_llm_report=None,
+                prompt_sha256=rendered_sys.prompt_sha256,
             )
 
         candidate = resp.text.strip()[:max_summary_chars]
@@ -467,6 +470,7 @@ class LLMBackedCompactor:
                 kept_recent_block_count=fb.kept_recent_block_count,
                 used_fallback=True,
                 rejected_llm_report=llm_report,
+                prompt_sha256=rendered_sys.prompt_sha256,
             )
 
         header = "[COMPACTED HISTORY SUMMARY — NON-AUTHORITATIVE; VERIFY AGAINST LEDGER & RECORDS]"
@@ -484,6 +488,7 @@ class LLMBackedCompactor:
             compacted_block_count=len(older_blocks),
             kept_recent_block_count=len(recent_blocks),
             used_fallback=False,
+            prompt_sha256=rendered_sys.prompt_sha256,
         )
 
 

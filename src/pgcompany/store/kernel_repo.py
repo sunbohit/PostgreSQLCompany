@@ -34,6 +34,7 @@ from pgcompany.contracts.kernel import (
     StaleEpochError,
     VersionConflictError,
 )
+from pgcompany.store.sim_queue_repo import allocate_event_seqs as allocate_event_seqs
 
 
 def lock_company_and_verify_epoch(
@@ -666,15 +667,21 @@ def insert_scheduled_events(
     company_id: UUID,
     commit_seq: int,
     scheduled_events: Sequence[ScheduledEventWrite],
+    reserved_seqs: Sequence[int] | None = None,
 ) -> None:
-    """Enqueue future discrete-event completions atomically with the scheduling commit.
+    """Enqueue future discrete-event completions atomically with the scheduling commit."""
+    if not scheduled_events:
+        return
+    if reserved_seqs is None:
+        seqs: Sequence[int] = allocate_event_seqs(
+            cur, company_id=company_id, count=len(scheduled_events)
+        )
+    else:
+        if len(reserved_seqs) != len(scheduled_events):
+            raise ValueError("reserved_seqs length must match scheduled_events length")
+        seqs = reserved_seqs
 
-    Note for TC-14 scheduler: commit-linked completions reserve ``commit_seq * 1_000 + ordinal``;
-    non-commit arrivals/activations in TC-14 will coordinate via a unified per-company sequence
-    source to guarantee zero ``reserved_seq`` collisions.
-    """
-    for ordinal, sev in enumerate(scheduled_events):
-        reserved_seq = commit_seq * 1_000 + ordinal
+    for sev, reserved_seq in zip(scheduled_events, seqs, strict=True):
         cur.execute(
             """
             INSERT INTO sim_event_queue (

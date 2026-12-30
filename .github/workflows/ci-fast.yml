@@ -72,6 +72,7 @@ jobs:
           modules: list[str] = ["pgcompany"]
           for top in (
               "pgcompany.contracts",
+              "pgcompany.prompts",
               "pgcompany.store",
               "pgcompany.kernel",
               "pgcompany.domains",
@@ -111,6 +112,17 @@ jobs:
               for spec in pack.canonical_tools():
                   assert not is_forbidden_crud_tool_name(spec.canonical_name)
                   assert not is_forbidden_crud_tool_name(spec.default_shell.exposed_name)
+
+          # Verify externalized Markdown prompt assets are packaged inside the wheel
+          from pgcompany.prompts import load_prompt_template
+
+          for pname in (
+              "agents/actor_org_rules",
+              "agents/barrier_activation_turn",
+              "agents/dialog_compaction",
+          ):
+              tpl = load_prompt_template(pname)
+              assert len(tpl.template_sha256) == 64
 
           if extra == "llm":
               help_res = subprocess.run(

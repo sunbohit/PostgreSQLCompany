@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID
 
 from pgcompany.agents.compaction import (
@@ -43,13 +44,9 @@ from pgcompany.contracts.observation import (
     ObservedObligation,
 )
 from pgcompany.contracts.tools import ActorIdentity, ToolShellSpec
+from pgcompany.prompts import load_prompt_template
 
-DEFAULT_ORG_RULES = (
-    "You are acting inside a simulated organization. Rely strictly on authorized records and "
-    "committed tool receipts returned by the environment. Subjective memory notes and summaries "
-    "are non-authoritative and can never override the authoritative obligations ledger or "
-    "business records. Never fabricate unavailable data or modify records outside your scope."
-)
+DEFAULT_ORG_RULES: str = load_prompt_template("agents/actor_org_rules").raw_markdown
 
 ObligationsFetcher = Callable[[ObservationEnvelope], Sequence[ObservedObligation]]
 
@@ -78,6 +75,7 @@ class StaticPrefixBundle:
     system_text: str
     tools: tuple[ToolShellSpec, ...]
     sha256: str
+    prompt_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -97,17 +95,27 @@ def build_static_prefix(
     actor: ActorIdentity,
     visible_tools: Sequence[ToolShellSpec],
     *,
-    org_rules: str = DEFAULT_ORG_RULES,
+    org_rules: str | None = None,
     role_responsibilities: str = "",
+    prompt_override_dir: str | Path | None = None,
 ) -> StaticPrefixBundle:
     """Build byte-deterministic Section-1 Static Prefix with fixed canonical tool order.
 
     Tools are frozen in deterministic sorted order by ``exposed_name`` so single-turn changes
-    never shift the tool array or bust cloud KV Prefix Cache.
+    never shift the tool array or bust cloud KV Prefix Cache. When ``org_rules`` is omitted,
+    loads the externalized ``agents/actor_org_rules.md`` asset (with optional override dir).
     """
+    if org_rules is None:
+        tpl = load_prompt_template("agents/actor_org_rules", override_dir=prompt_override_dir)
+        eff_rules = tpl.raw_markdown
+        rules_sha = tpl.template_sha256
+    else:
+        eff_rules = org_rules.strip()
+        rules_sha = canonical_sha256({"custom_org_rules": eff_rules})
+
     ordered_tools = tuple(sorted(visible_tools, key=lambda t: t.exposed_name))
     lines = [
-        org_rules.strip(),
+        eff_rules,
         "",
         "=== STABLE ACTOR IDENTITY ===",
         f"Actor ID: {actor.actor_id}",
@@ -141,7 +149,12 @@ def build_static_prefix(
         ],
     }
     digest = canonical_sha256(prefix_payload)
-    return StaticPrefixBundle(system_text=system_text, tools=ordered_tools, sha256=digest)
+    return StaticPrefixBundle(
+        system_text=system_text,
+        tools=ordered_tools,
+        sha256=digest,
+        prompt_sha256=rules_sha,
+    )
 
 
 def render_dynamic_tail(
@@ -295,8 +308,9 @@ class HierarchicalContextBuilder:
         *,
         actor: ActorIdentity,
         visible_tools: Sequence[ToolShellSpec],
-        org_rules: str = DEFAULT_ORG_RULES,
+        org_rules: str | None = None,
         role_responsibilities: str = "",
+        prompt_override_dir: str | Path | None = None,
         obligations_fetcher: ObligationsFetcher | None = None,
         work_window_provider: Callable[[ObservationEnvelope], WorkingHoursWindow | None]
         | None = None,
@@ -314,6 +328,7 @@ class HierarchicalContextBuilder:
             visible_tools,
             org_rules=org_rules,
             role_responsibilities=role_responsibilities,
+            prompt_override_dir=prompt_override_dir,
         )
         self._obligations_fetcher = obligations_fetcher
         self._work_window_provider = work_window_provider

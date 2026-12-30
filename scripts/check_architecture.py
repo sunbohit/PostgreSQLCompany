@@ -50,7 +50,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
 )
 
 _CORE_TOP_LAYERS: frozenset[str] = frozenset(
-    {"contracts", "store", "kernel", "domains", "retrieval"}
+    {"contracts", "prompts", "store", "kernel", "domains", "retrieval"}
 )
 _CORE_EXACT_MODULES: frozenset[str] = frozenset(
     {
@@ -321,6 +321,23 @@ def _check_imports_for_module(
                                 f"llm/ may only depend on contracts/ and llm/, got '{target}'",
                             )
                         )
+
+            # Rule 10: pgcompany.prompts is a pure stdlib leaf asset package (zero internal deps)
+            if (
+                top_layer == "prompts"
+                and _matches_prefix(target, "pgcompany")
+                and not _matches_prefix(target, "pgcompany.prompts")
+                and target != "pgcompany"
+            ):
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        rel_file,
+                        lineno,
+                        "R10-PROMPTS-PURE",
+                        f"prompts/ must not import internal module '{target}'",
+                    )
+                )
 
     return findings
 

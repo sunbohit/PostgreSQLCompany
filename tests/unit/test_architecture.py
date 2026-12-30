@@ -197,6 +197,11 @@ def test_cli_subprocess_exits_nonzero_on_violation(tmp_path: Path) -> None:
             "R9-LLM-PURE-TRANSPORT",
         ),
         (
+            "src/pgcompany/prompts/bad_internal.py",
+            "from pgcompany.contracts import config\n",
+            "R10-PROMPTS-PURE",
+        ),
+        (
             "src/pgcompany/kernel/bad_io.py",
             'from pathlib import Path\nP = Path("docs/contracts/golden.md")\n',
             "R7-NO-GITIGNORED-IO",
