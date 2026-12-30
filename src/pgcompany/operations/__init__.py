@@ -1,1 +1,19 @@
-"""Control plane: Director, ETL, SKIP LOCKED job scheduler, observability, and API [platform]."""
+"""Control plane: Dual-Lens Inspector, Restricted Director, ETL & ops [platform] (TC-18)."""
+
+from pgcompany.operations.director import Director
+from pgcompany.operations.inspector import (
+    explain_visibility_gap,
+    inspect_causal_timeline,
+    inspect_principal_slice,
+    inspect_real_artifact_slice,
+    list_control_interventions,
+)
+
+__all__ = [
+    "Director",
+    "explain_visibility_gap",
+    "inspect_causal_timeline",
+    "inspect_principal_slice",
+    "inspect_real_artifact_slice",
+    "list_control_interventions",
+]

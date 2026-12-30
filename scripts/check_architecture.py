@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
 import sys
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +42,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "pool",
         "readonly",
         "tool_queries",
+        "inspector_queries",
         "verify_queries",
         "log_segments",
         "_log_object_store",
@@ -47,6 +50,15 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "_log_spool",
         "store_map",
     }
+)
+
+_FORBIDDEN_DIRECTOR_TRANSITIVE_PREFIXES: tuple[str, ...] = (
+    "pgcompany.evaluation",
+    "pgcompany.store.verify_queries",
+)
+_TASK_CASES_SQL_RE = re.compile(
+    r"\b(?:from|join|into|update|table)\s+(?:public\.)?task_cases\b",
+    flags=re.IGNORECASE,
 )
 
 _CORE_TOP_LAYERS: frozenset[str] = frozenset(
@@ -373,6 +385,104 @@ def _check_gitignored_runtime_io(rel_file: str, tree: ast.AST) -> list[Finding]:
     return findings
 
 
+def _is_director_or_inspector_module(module_name: str) -> bool:
+    parts = module_name.split(".")
+    if len(parts) < 3 or parts[0] != "pgcompany":
+        return False
+    if parts[1] == "operations":
+        leaf = parts[2]
+        return leaf in {"director", "inspector"} or leaf.startswith(
+            ("_director", "_inspector", "director_", "inspector_")
+        )
+    return module_name == "pgcompany.store.inspector_queries"
+
+
+def _resolve_import_module_edge(target: str, known_modules: set[str]) -> str | None:
+    """Resolve an import target (e.g. ``pgcompany.a.b.func``) to its containing module."""
+    cur = target
+    while cur:
+        if cur in known_modules:
+            return cur
+        if "." not in cur:
+            return None
+        cur = cur.rsplit(".", 1)[0]
+    return None
+
+
+def _check_director_no_eval_secrets(
+    module_files: dict[str, str],
+    module_imports: dict[str, list[tuple[int, str]]],
+    module_trees: dict[str, ast.AST],
+) -> list[Finding]:
+    """Enforce TC-18 stop condition: ZERO direct or transitive path to evaluation/task_cases."""
+    findings: list[Finding] = []
+    known_modules = set(module_files.keys())
+
+    adjacency: dict[str, list[str]] = {}
+    for mod, raw_targets in module_imports.items():
+        neighbors: list[str] = []
+        for _ln, target in raw_targets:
+            if any(_matches_prefix(target, bad) for bad in _FORBIDDEN_DIRECTOR_TRANSITIVE_PREFIXES):
+                neighbors.append(target)
+                continue
+            resolved = _resolve_import_module_edge(target, known_modules)
+            if resolved is not None and resolved != mod:
+                neighbors.append(resolved)
+        adjacency[mod] = neighbors
+
+    for root_mod in sorted(known_modules):
+        if not _is_director_or_inspector_module(root_mod):
+            continue
+        rel_file = module_files[root_mod]
+
+        # 1. Direct & transitive BFS over the full src/pgcompany module import graph
+        queue: deque[tuple[str, list[str]]] = deque([(root_mod, [root_mod])])
+        visited: set[str] = {root_mod}
+        found_bad_paths: list[str] = []
+        while queue:
+            cur_mod, chain = queue.popleft()
+            for nxt in adjacency.get(cur_mod, ()):
+                if any(
+                    _matches_prefix(nxt, bad) for bad in _FORBIDDEN_DIRECTOR_TRANSITIVE_PREFIXES
+                ):
+                    found_bad_paths.append(" -> ".join([*chain, nxt]))
+                    continue
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, [*chain, nxt]))
+
+        for bad_chain in sorted(set(found_bad_paths)):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    rel_file,
+                    1,
+                    "R11-DIRECTOR-NO-EVAL-SECRETS",
+                    f"Director/Inspector module reaches forbidden evaluation path: {bad_chain}",
+                )
+            )
+
+        # 2. Block SQL queries referencing hidden task_cases table
+        tree = module_trees[root_mod]
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and _TASK_CASES_SQL_RE.search(node.value)
+            ):
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        rel_file,
+                        getattr(node, "lineno", 1),
+                        "R11-DIRECTOR-NO-EVAL-SECRETS",
+                        "Director/Inspector SQL must never query hidden table 'task_cases'",
+                    )
+                )
+
+    return findings
+
+
 def check_repository(
     repo_root: Path,
     *,
@@ -381,6 +491,9 @@ def check_repository(
 ) -> list[Finding]:
     findings: list[Finding] = []
     src_root = repo_root / "src"
+    module_files: dict[str, str] = {}
+    module_imports: dict[str, list[tuple[int, str]]] = {}
+    module_trees: dict[str, ast.AST] = {}
 
     scan_dirs = [src_root, repo_root / "scripts"]
     for scan_dir in scan_dirs:
@@ -417,15 +530,22 @@ def check_repository(
             tree = ast.parse(text, filename=rel_file)
             if py_file.is_relative_to(src_root):
                 mod_name = _module_name_for_src_file(src_root, py_file)
-                findings.extend(
-                    _check_imports_for_module(
-                        rel_file, mod_name, py_file.name == "__init__.py", tree
-                    )
-                )
+                is_init = py_file.name == "__init__.py"
+                module_files[mod_name] = rel_file
+                module_trees[mod_name] = tree
+                raw_imps: list[tuple[int, str]] = []
+                for imp_node in ast.walk(tree):
+                    if isinstance(imp_node, (ast.Import, ast.ImportFrom)):
+                        ln = getattr(imp_node, "lineno", 1)
+                        for tgt in _resolve_import_targets(imp_node, mod_name, is_init):
+                            raw_imps.append((ln, tgt))
+                module_imports[mod_name] = raw_imps
+                findings.extend(_check_imports_for_module(rel_file, mod_name, is_init, tree))
 
             if py_file.name != "check_architecture.py":
                 findings.extend(_check_gitignored_runtime_io(rel_file, tree))
 
+    findings.extend(_check_director_no_eval_secrets(module_files, module_imports, module_trees))
     return findings
 
 

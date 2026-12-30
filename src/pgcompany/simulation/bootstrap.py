@@ -66,7 +66,7 @@ from pgcompany.simulation.work_supply import (
     schedule_routine_triggers,
 )
 from pgcompany.store import bootstrap_repo
-from pgcompany.store.snapshot_fork import create_logical_snapshot
+from pgcompany.store.snapshot_fork import create_logical_snapshot, fork_company
 
 
 def bootstrap_company(
@@ -355,5 +355,6 @@ def bootstrap_company(
 __all__ = [
     "bootstrap_company",
     "continue_company",
+    "fork_company",
     "validate_bootstrap_spec",
 ]

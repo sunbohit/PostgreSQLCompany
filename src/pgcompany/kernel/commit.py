@@ -32,7 +32,7 @@ from pgcompany.kernel.acl import (
     revoke_actor_acl,
 )
 from pgcompany.kernel.reservations import cancel_reservations, reserve_resources
-from pgcompany.store import kernel_repo
+from pgcompany.store import _control_repo, kernel_repo
 
 DEFAULT_WRITABLE_STATES: tuple[str, ...] = ("running", "initializing")
 
@@ -216,6 +216,21 @@ def commit_command(
                     company_id=command.company_id,
                     dedup_tokens=command.complete_scheduled_dedup_tokens,
                     commit_seq=commit_seq,
+                )
+            if command.intervention_write is not None:
+                _control_repo.insert_control_intervention_row(
+                    cur,
+                    company_id=command.company_id,
+                    observed_seq=command.observed_seq,
+                    at_sim_time=command.occurred_at,
+                    write=command.intervention_write,
+                )
+            if command.config_patch:
+                _control_repo.merge_company_config_json(
+                    cur,
+                    company_id=command.company_id,
+                    worker_epoch=command.worker_epoch,
+                    config_patch=command.config_patch,
                 )
             kernel_repo.insert_events(
                 cur,

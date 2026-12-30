@@ -233,6 +233,43 @@ class ScheduledEventWrite:
 
 
 @dataclass(frozen=True)
+class ControlInterventionWrite:
+    """Immutable control-plane audit row committed atomically with a Director command."""
+
+    intervention_id: UUID
+    operator_or_rule: str
+    lifecycle_phase: Literal["design", "running", "repair"]
+    reason: str
+    target_refs: tuple[str, ...] = ()
+    change: dict[str, Any] = field(default_factory=dict)
+    expected_effect: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.operator_or_rule.strip():
+            raise ValueError("ControlInterventionWrite.operator_or_rule must be non-empty")
+        if not self.reason.strip():
+            raise ValueError("ControlInterventionWrite.reason must be non-empty")
+        if self.lifecycle_phase not in ("design", "running", "repair"):
+            raise ValueError(
+                f"Invalid ControlInterventionWrite.lifecycle_phase={self.lifecycle_phase!r}"
+            )
+
+
+_FORBIDDEN_CONTROL_PLANE_ENTITY_TYPES: frozenset[str] = frozenset(
+    {
+        "document",
+        "doc_comment",
+        "approval_request",
+        "meeting",
+        "meeting_minutes",
+        "transcript",
+        "message",
+        "venue_receipt",
+    }
+)
+
+
+@dataclass(frozen=True)
 class KernelCommand:
     """Canonical domain-agnostic command submitted to ``kernel.commit_command``."""
 
@@ -257,6 +294,8 @@ class KernelCommand:
     revoked_actor_ids: tuple[str, ...] = ()
     scheduled_events: tuple[ScheduledEventWrite, ...] = ()
     complete_scheduled_dedup_tokens: tuple[str, ...] = ()
+    intervention_write: ControlInterventionWrite | None = None
+    config_patch: dict[str, Any] | None = None
     sim_cost_minutes: float = 0.0
     is_measurable_act: bool = True
     status: Literal["committed", "scheduled"] = "committed"
@@ -274,6 +313,31 @@ class KernelCommand:
         for aid in self.revoked_actor_ids:
             if not aid.strip():
                 raise ValueError("KernelCommand.revoked_actor_ids must contain non-empty strings")
+
+        # Defense-in-depth kernel lock for TC-18 control-plane commands:
+        # Director/control_plane can NEVER impersonate employees, close obligations, or forge
+        # actor deliverables even if an upper layer tries to construct a raw KernelCommand!
+        if self.intervention_write is not None and self.origin_kind != "control_plane":
+            raise ValueError(
+                "KernelCommand with intervention_write requires origin_kind='control_plane'"
+            )
+        if self.origin_kind == "control_plane":
+            if self.actor_kind != "system":
+                raise ValueError(
+                    "origin_kind='control_plane' requires actor_kind='system' (no impersonation)"
+                )
+            if self.is_measurable_act:
+                raise ValueError("origin_kind='control_plane' must set is_measurable_act=False")
+            if self.obligation_writes:
+                raise ValueError(
+                    "origin_kind='control_plane' cannot mutate or close employee obligations"
+                )
+            for ew in self.entity_writes:
+                if ew.entity_type in _FORBIDDEN_CONTROL_PLANE_ENTITY_TYPES:
+                    raise ValueError(
+                        "origin_kind='control_plane' cannot fabricate actor entity_type="
+                        f"{ew.entity_type!r}"
+                    )
 
         seen_ids: set[str] = set()
         for ew in self.entity_writes:
@@ -311,6 +375,8 @@ class KernelCommand:
                 "revoked_actor_ids": self.revoked_actor_ids,
                 "scheduled_events": self.scheduled_events,
                 "complete_scheduled_dedup_tokens": self.complete_scheduled_dedup_tokens,
+                "intervention_write": self.intervention_write,
+                "config_patch": self.config_patch,
                 "sim_cost_minutes": self.sim_cost_minutes,
                 "is_measurable_act": self.is_measurable_act,
                 "status": self.status,

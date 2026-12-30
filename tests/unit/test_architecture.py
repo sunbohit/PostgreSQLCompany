@@ -273,4 +273,64 @@ def test_line_count_warning_and_hard_limit(tmp_path: Path) -> None:
 
     _write_py(tmp_path, "src/pgcompany/kernel/too_big.py", "x = 1\n" * 1_201)
     findings_fail = _CHECKER_MOD.check_repository(tmp_path)
-    assert any(f.severity == "ERROR" and f.rule == "R8-LINE-LIMIT" for f in findings_fail)
+    assert any(f.rule == "R8-LINE-LIMIT" and f.severity == "ERROR" for f in findings_fail)
+
+
+def test_director_and_inspector_block_direct_transitive_eval_and_task_cases_sql(
+    tmp_path: Path,
+) -> None:
+    """TC-18 Stop Condition (R11-DIRECTOR-NO-EVAL-SECRETS): direct, 2-hop transitive & SQL."""
+    # 1. Direct import of pgcompany.evaluation from operations/director.py
+    d1 = tmp_path / "direct_eval"
+    _write_py(d1, "src/pgcompany/__init__.py", "")
+    _write_py(
+        d1,
+        "src/pgcompany/operations/director.py",
+        "from pgcompany.evaluation import sql_verifier\n",
+    )
+    f1 = _CHECKER_MOD.check_repository(d1)
+    assert any(f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS" and f.severity == "ERROR" for f in f1)
+
+    # 2. Direct import of pgcompany.store.verify_queries from operations/inspector.py
+    d2 = tmp_path / "direct_vq"
+    _write_py(d2, "src/pgcompany/__init__.py", "")
+    _write_py(
+        d2,
+        "src/pgcompany/operations/inspector.py",
+        "from pgcompany.store import verify_queries\n",
+    )
+    f2 = _CHECKER_MOD.check_repository(d2)
+    assert any(f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS" and f.severity == "ERROR" for f in f2)
+
+    # 3. 2-hop TRANSITIVE import: operations/director -> simulation/bridge -> evaluation/contract
+    d3 = tmp_path / "transitive_eval"
+    _write_py(d3, "src/pgcompany/__init__.py", "")
+    _write_py(d3, "src/pgcompany/evaluation/contract.py", "SECRET = 1\n")
+    _write_py(
+        d3,
+        "src/pgcompany/simulation/bridge.py",
+        "from pgcompany.evaluation.contract import SECRET\n",
+    )
+    _write_py(
+        d3,
+        "src/pgcompany/operations/director.py",
+        "from pgcompany.simulation import bridge\n",
+    )
+    f3 = _CHECKER_MOD.check_repository(d3)
+    assert any(
+        f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS"
+        and "pgcompany.simulation.bridge" in f.message
+        and "pgcompany.evaluation" in f.message
+        for f in f3
+    )
+
+    # 4. SQL query targeting hidden table task_cases inside store/inspector_queries.py
+    d4 = tmp_path / "sql_task_cases"
+    _write_py(d4, "src/pgcompany/__init__.py", "")
+    _write_py(
+        d4,
+        "src/pgcompany/store/inspector_queries.py",
+        'SQL = "SELECT bundle_json FROM task_cases WHERE company_id = %s"\n',
+    )
+    f4 = _CHECKER_MOD.check_repository(d4)
+    assert any(f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS" and "task_cases" in f.message for f in f4)
