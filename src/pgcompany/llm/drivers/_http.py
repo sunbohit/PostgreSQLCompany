@@ -237,6 +237,34 @@ def build_usage(
     )
 
 
+def _decode_json_response(
+    resp: httpx.Response,
+    *,
+    latency_ms: float,
+    provider_id: str,
+    profile_id: str,
+) -> tuple[dict[str, Any], httpx.Headers, float]:
+    if resp.status_code >= 400:
+        raise classify_http_error(resp, provider_id=provider_id, profile_id=profile_id)
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise LLMTransientServerError(
+            f"[{provider_id}/{profile_id}] Upstream returned non-JSON body",
+            status_code=resp.status_code,
+            provider_id=provider_id,
+            profile_id=profile_id,
+        ) from exc
+    if not isinstance(body, dict):
+        raise LLMTransientServerError(
+            f"[{provider_id}/{profile_id}] Expected JSON object body, got {type(body).__name__}",
+            status_code=resp.status_code,
+            provider_id=provider_id,
+            profile_id=profile_id,
+        )
+    return body, resp.headers, latency_ms
+
+
 async def post_json(
     client: httpx.AsyncClient,
     *,
@@ -272,22 +300,46 @@ async def post_json(
         ) from exc
 
     latency_ms = (time.monotonic() - start) * 1000.0
-    if resp.status_code >= 400:
-        raise classify_http_error(resp, provider_id=provider_id, profile_id=profile_id)
+    return _decode_json_response(
+        resp, latency_ms=latency_ms, provider_id=provider_id, profile_id=profile_id
+    )
+
+
+def post_json_sync(
+    client: httpx.Client,
+    *,
+    url: str,
+    headers: Mapping[str, str],
+    query_params: Mapping[str, str],
+    payload: dict[str, Any],
+    timeout_seconds: float,
+    provider_id: str,
+    profile_id: str,
+) -> tuple[dict[str, Any], httpx.Headers, float]:
+    """Execute one JSON POST via sync ``httpx.Client`` (safe inside running asyncio loops)."""
+    start = time.monotonic()
     try:
-        body = resp.json()
-    except ValueError as exc:
-        raise LLMTransientServerError(
-            f"[{provider_id}/{profile_id}] Upstream returned non-JSON body",
-            status_code=resp.status_code,
+        resp = client.post(
+            url,
+            headers=dict(headers),
+            params=dict(query_params) if query_params else None,
+            json=payload,
+            timeout=timeout_seconds,
+        )
+    except httpx.TimeoutException as exc:
+        raise LLMTimeoutError(
+            f"[{provider_id}/{profile_id}] Request timed out after {timeout_seconds:.1f}s",
             provider_id=provider_id,
             profile_id=profile_id,
         ) from exc
-    if not isinstance(body, dict):
+    except httpx.TransportError as exc:
         raise LLMTransientServerError(
-            f"[{provider_id}/{profile_id}] Expected JSON object body, got {type(body).__name__}",
-            status_code=resp.status_code,
+            f"[{provider_id}/{profile_id}] Transport failure: {type(exc).__name__}",
             provider_id=provider_id,
             profile_id=profile_id,
-        )
-    return body, resp.headers, latency_ms
+        ) from exc
+
+    latency_ms = (time.monotonic() - start) * 1000.0
+    return _decode_json_response(
+        resp, latency_ms=latency_ms, provider_id=provider_id, profile_id=profile_id
+    )

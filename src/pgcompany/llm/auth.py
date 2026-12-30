@@ -14,6 +14,7 @@ import asyncio
 import hmac
 import importlib
 import os
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -98,13 +99,18 @@ def load_dotenv_file(path: str | Path, *, override: bool = False) -> tuple[str, 
 
 
 class AuthProvider(Protocol):
-    """Async credential resolver returning HTTP auth headers without leaking secrets."""
+    """Async & sync credential resolver returning HTTP auth headers without leaking secrets."""
+
+    def get_headers_sync(self) -> dict[str, str]: ...
 
     async def get_headers(self) -> dict[str, str]: ...
 
 
 class NoneAuthProvider:
     """No-op auth for local loopback inference servers (vLLM, SGLang, Ollama, TEI)."""
+
+    def get_headers_sync(self) -> dict[str, str]:
+        return {}
 
     async def get_headers(self) -> dict[str, str]:
         return {}
@@ -139,13 +145,16 @@ class EnvApiKeyAuthProvider:
             )
         return SecretStr(raw)
 
-    async def get_headers(self) -> dict[str, str]:
+    def get_headers_sync(self) -> dict[str, str]:
         secret = self._resolve_secret()
         return {self._header: f"{self._prefix}{secret.get_secret_value()}"}
 
+    async def get_headers(self) -> dict[str, str]:
+        return self.get_headers_sync()
+
 
 class AzureEntraIdAuthProvider:
-    """Lazy-imported Azure Entra ID credential wrapper using ``asyncio.to_thread()``."""
+    """Lazy-imported Azure Entra ID credential wrapper (non-blocking via ``to_thread``)."""
 
     def __init__(
         self,
@@ -162,7 +171,7 @@ class AzureEntraIdAuthProvider:
         self._credential: Any | None = None
         self._cached_token: SecretStr | None = None
         self._expires_at: float = 0.0
-        self._lock = asyncio.Lock()
+        self._lock = threading.Lock()
 
     def _ensure_credential(self) -> Any:
         if self._credential is not None:
@@ -178,17 +187,17 @@ class AzureEntraIdAuthProvider:
         self._credential = az_mod.DefaultAzureCredential()
         return self._credential
 
-    async def get_headers(self) -> dict[str, str]:
+    def get_headers_sync(self) -> dict[str, str]:
         now = time.time()
         if self._cached_token is not None and now < self._expires_at - 60.0:
             return {self._header: f"{self._prefix}{self._cached_token.get_secret_value()}"}
-        async with self._lock:
+        with self._lock:
             now = time.time()
             if self._cached_token is not None and now < self._expires_at - 60.0:
                 return {self._header: f"{self._prefix}{self._cached_token.get_secret_value()}"}
             cred = self._ensure_credential()
             try:
-                access_token = await asyncio.to_thread(cred.get_token, self._scope)
+                access_token = cred.get_token(self._scope)
             except Exception as exc:  # pragma: no cover - depends on external azure-identity
                 raise LLMAuthError(
                     f"Azure Entra ID token acquisition failed for {self._provider_id!r}: "
@@ -198,6 +207,9 @@ class AzureEntraIdAuthProvider:
             self._cached_token = SecretStr(str(access_token.token))
             self._expires_at = float(getattr(access_token, "expires_on", now + 300.0))
             return {self._header: f"{self._prefix}{self._cached_token.get_secret_value()}"}
+
+    async def get_headers(self) -> dict[str, str]:
+        return await asyncio.to_thread(self.get_headers_sync)
 
 
 def build_auth_provider(

@@ -22,14 +22,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from pgcompany.contracts.llm import EMBEDDING_DIMENSIONS, ReasoningEffort
 
-LLMDialect = Literal[
-    "openai_responses",
-    "openai_chat",
-    "anthropic_messages",
-    "gemini_generate",
-    "openai_embeddings",
-    "http_rerank",
-]
+_DIALECT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+BUILTIN_LLM_DIALECTS: frozenset[str] = frozenset(
+    {
+        "openai_responses",
+        "openai_chat",
+        "anthropic_messages",
+        "gemini_generate",
+        "openai_embeddings",
+        "http_rerank",
+    }
+)
+LLMDialect = str
 LLMUrlStyle = Literal["standard", "azure_v1", "azure_deployment", "custom"]
 LLMAuthKind = Literal["env_api_key", "azure_entra_id", "none"]
 LLMCacheStyle = Literal["none", "implicit_prefix", "anthropic_explicit"]
@@ -85,7 +89,7 @@ class LLMAuthConfig(_StrictLLMModel):
 class LLMProviderConfig(_StrictLLMModel):
     """HTTP transport, URL style, timeouts, and auth descriptor for one model endpoint."""
 
-    dialect: LLMDialect
+    dialect: LLMDialect = Field(min_length=2)
     base_url: str = Field(min_length=1)
     url_style: LLMUrlStyle = "standard"
     path_template: str | None = None
@@ -95,6 +99,14 @@ class LLMProviderConfig(_StrictLLMModel):
     total_request_timeout_seconds: float = Field(default=120.0, gt=0.0, le=1_800.0)
     max_retries: int = Field(default=2, ge=0, le=10)
     auth: LLMAuthConfig = Field(default_factory=LLMAuthConfig)
+
+    @field_validator("dialect")
+    @classmethod
+    def _validate_dialect_identifier(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _DIALECT_NAME_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid LLM dialect {value!r}: must match ^[a-z][a-z0-9_]{{1,47}}$")
+        return cleaned
 
     @field_validator("base_url")
     @classmethod
@@ -155,6 +167,7 @@ class LLMProfileCapabilities(_StrictLLMModel):
     cache_style: LLMCacheStyle = "implicit_prefix"
     max_tokens_field: MaxTokensField | None = None
     supports_prompt_cache_key: bool = False
+    send_dimensions: bool = True
 
 
 class LLMPricingConfig(_StrictLLMModel):
@@ -267,6 +280,7 @@ class LLMConfig(_StrictLLMModel):
 
 
 __all__ = [
+    "BUILTIN_LLM_DIALECTS",
     "LLMAuthConfig",
     "LLMAuthKind",
     "LLMCacheStyle",

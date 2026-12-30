@@ -10,10 +10,18 @@ from pgcompany.contracts.config import LLMProfileConfig, LLMProviderConfig
 from pgcompany.contracts.llm import LLMProtocolCapabilityError, LLMRequest, LLMResponse
 from pgcompany.llm.auth import AuthProvider
 from pgcompany.llm.drivers.anthropic import call_anthropic_messages
-from pgcompany.llm.drivers.embeddings import call_openai_embeddings
+from pgcompany.llm.drivers.embeddings import (
+    EmbeddingsCallResult,
+    call_openai_embeddings,
+    call_openai_embeddings_sync,
+)
 from pgcompany.llm.drivers.openai_chat import call_openai_chat
 from pgcompany.llm.drivers.openai_responses import call_openai_responses
-from pgcompany.llm.drivers.rerank import call_http_rerank
+from pgcompany.llm.drivers.rerank import (
+    RerankCallResult,
+    call_http_rerank,
+    call_http_rerank_sync,
+)
 
 ChatDriverFn = Callable[..., Awaitable[LLMResponse]]
 
@@ -68,10 +76,14 @@ async def dispatch_chat_call(
 
 __all__ = [
     "ChatDriverFn",
+    "EmbeddingsCallResult",
+    "RerankCallResult",
     "call_anthropic_messages",
     "call_http_rerank",
+    "call_http_rerank_sync",
     "call_openai_chat",
     "call_openai_embeddings",
+    "call_openai_embeddings_sync",
     "call_openai_responses",
     "dispatch_chat_call",
     "get_chat_driver",

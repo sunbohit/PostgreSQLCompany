@@ -264,6 +264,99 @@ class LocalEnvSession:
         self._turns.append(err_turn)
         return err_turn
 
+    def record_parse_error_turn(
+        self,
+        *,
+        raw_text: str,
+        tool_name: str,
+        raw_arguments_json: str,
+        error_message: str,
+        token_ids: tuple[int, ...] | None = None,
+        logprobs: tuple[float, ...] | None = None,
+    ) -> tuple[TurnRecord, TurnRecord]:
+        """Faithfully log a model tool-argument JSON parse failure in trajectory turns.
+
+        Model formatting errors are NEVER infrastructure faults (``_had_infra_error`` stays
+        ``False`` so evaluation denominators comply with ``SF-10``).
+        """
+        anchor = self._require_active()
+        agent_turn = TurnRecord(
+            turn_index=len(self._turns),
+            producer="agent_generated",
+            role="assistant",
+            content_text=raw_text or raw_arguments_json,
+            tool_name=tool_name,
+            tool_arguments=None,
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+            token_ids=token_ids,
+            logprobs=logprobs,
+        )
+        self._turns.append(agent_turn)
+        feedback_json = canonical_json_bytes(
+            {
+                "status": "parse_error",
+                "tool_name": tool_name,
+                "error": error_message,
+                "raw_arguments_json": raw_arguments_json,
+            }
+        ).decode("utf-8")
+        env_turn = TurnRecord(
+            turn_index=len(self._turns),
+            producer="env_returned",
+            role="tool",
+            content_text=feedback_json,
+            tool_name=tool_name,
+            tool_receipt=None,
+            infra_error=None,
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+        )
+        self._turns.append(env_turn)
+        return agent_turn, env_turn
+
+    def terminate_episode_without_response(
+        self,
+        reason: str,
+        *,
+        stop_reason: str | None = None,
+        token_ids: tuple[int, ...] | None = None,
+        logprobs: tuple[float, ...] | None = None,
+    ) -> TurnRecord:
+        """Close an episode as a completed model failure (NOT ``env_error``) without fabricating
+        a synthetic ``final_response`` (e.g. ``parse_error_exhausted`` or ``output_truncated``).
+        """
+        anchor = self._require_active()
+        if stop_reason is not None:
+            self._turns.append(
+                TurnRecord(
+                    turn_index=len(self._turns),
+                    producer="agent_generated",
+                    role="assistant",
+                    content_text="",
+                    snapshot_seq=self._current_seq,
+                    at_sim_time=anchor.as_of,
+                    token_ids=token_ids,
+                    logprobs=logprobs,
+                )
+            )
+        payload: dict[str, Any] = {"status": reason}
+        if stop_reason is not None:
+            payload["stop_reason"] = stop_reason
+        env_turn = TurnRecord(
+            turn_index=len(self._turns),
+            producer="env_returned",
+            role="tool",
+            content_text=canonical_json_bytes(payload).decode("utf-8"),
+            tool_receipt=None,
+            infra_error=None,
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+        )
+        self._turns.append(env_turn)
+        self._done = True
+        return env_turn
+
     @property
     def turns(self) -> tuple[TurnRecord, ...]:
         return tuple(self._turns)

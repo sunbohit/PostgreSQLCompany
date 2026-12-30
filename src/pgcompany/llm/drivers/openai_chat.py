@@ -109,6 +109,9 @@ def encode_chat_payload(
     if eff_reasoning is not None:
         payload["reasoning_effort"] = eff_reasoning
 
+    if caps.supports_prompt_cache_key and request.prefix_cache_key:
+        payload["prompt_cache_key"] = request.prefix_cache_key
+
     return payload
 
 

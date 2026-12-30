@@ -16,7 +16,9 @@ Design philosophy (mini-swe-agent style):
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.contracts.branch import BranchScope
@@ -36,6 +38,32 @@ from pgcompany.contracts.trajectory import (
     StepOutcome,
 )
 from pgcompany.contracts.verification import StepMode, TaskAnchor
+
+_TRUNCATED_STOP_REASONS: frozenset[str] = frozenset(
+    {"length", "max_tokens", "max_output_tokens", "incomplete"}
+)
+
+
+def _is_truncated_stop_reason(stop_reason: str) -> bool:
+    low = stop_reason.strip().lower()
+    return low in _TRUNCATED_STOP_REASONS or low.startswith("incomplete:")
+
+
+class ContextBuilder(Protocol):
+    """Optional context/compaction seam for TC-12 (3-tier memory + stable prefix + compaction).
+
+    Returns ``(optional_system_prefix_override, messages_for_turn)``; returning ``None`` for the
+    first element reuses ``session.system_prompt_text`` unchanged.
+    """
+
+    def build_turn_context(
+        self,
+        *,
+        obs: ObservationEnvelope,
+        task_prompt: str,
+        history: Sequence[LLMMessage],
+        turn_number: int,
+    ) -> tuple[str | None, tuple[LLMMessage, ...]]: ...
 
 
 @dataclass(frozen=True)
@@ -153,6 +181,7 @@ class LLMDecisionAdapter:
         pinned: bool | None = None,
         max_turns: int = 12,
         max_parse_retries: int = 2,
+        context_builder: ContextBuilder | None = None,
     ) -> None:
         if max_turns < 1:
             raise ValueError("LLMDecisionAdapter.max_turns must be >= 1")
@@ -168,6 +197,7 @@ class LLMDecisionAdapter:
         self._pinned = pinned
         self._max_turns = max_turns
         self._max_parse_retries = max_parse_retries
+        self._context_builder = context_builder
 
     async def run_episode(
         self,
@@ -180,10 +210,10 @@ class LLMDecisionAdapter:
     ) -> AdapterEpisodeResult:
         """Execute a complete episode strictly observing ``Zero-DB-During-LLM``."""
         # Phase 1: short READ ONLY PG transaction inside session.reset() -> closed immediately!
-        obs = await session.reset(anchor, branch=branch, step_mode=step_mode)
+        current_obs = await session.reset(anchor, branch=branch, step_mode=step_mode)
 
         messages: list[LLMMessage] = [
-            LLMMessage(role="user", content=render_observation_prompt(obs, task_prompt))
+            LLMMessage(role="user", content=render_observation_prompt(current_obs, task_prompt))
         ]
         calls: list[AdapterCallTelemetry] = []
         parse_errors: list[ParseErrorRecord] = []
@@ -191,9 +221,21 @@ class LLMDecisionAdapter:
         consecutive_parse_failures = 0
 
         for turn_num in range(1, self._max_turns + 1):
+            sys_prefix = session.system_prompt_text
+            turn_messages: tuple[LLMMessage, ...] = tuple(messages)
+            if self._context_builder is not None:
+                sys_override, turn_messages = self._context_builder.build_turn_context(
+                    obs=current_obs,
+                    task_prompt=task_prompt,
+                    history=messages,
+                    turn_number=turn_num,
+                )
+                if sys_override is not None:
+                    sys_prefix = sys_override
+
             req = LLMRequest(
-                messages=tuple(messages),
-                system_prefix=session.system_prompt_text,
+                messages=turn_messages,
+                system_prefix=sys_prefix,
                 tools=session.visible_tools,
                 role=self._role if self._profile_id is None else None,
                 profile_id=self._profile_id,
@@ -242,8 +284,23 @@ class LLMDecisionAdapter:
                 )
             )
 
-            # Phase 3A: Direct final response (no tool calls)
+            # Phase 3A: No tool calls — detect reasoning/output truncation vs normal final answer
             if not resp.tool_calls:
+                if not resp.text.strip() and _is_truncated_stop_reason(resp.stop_reason):
+                    session.terminate_episode_without_response(
+                        "output_truncated",
+                        stop_reason=resp.stop_reason,
+                        token_ids=resp.token_ids,
+                        logprobs=resp.logprobs,
+                    )
+                    return AdapterEpisodeResult(
+                        final_response=None,
+                        terminated_reason="output_truncated",
+                        calls=tuple(calls),
+                        parse_errors=tuple(parse_errors),
+                        step_outcomes=tuple(step_outcomes),
+                        infra_error=None,
+                    )
                 outcome = await session.step(
                     ActionProposal.final_response(
                         resp.text,
@@ -261,33 +318,61 @@ class LLMDecisionAdapter:
                     infra_error=outcome.infra_error,
                 )
 
-            # Phase 3B: Validate tool-call JSON payloads; audit & bounded-retry on parse_error
+            # Phase 3B: Validate tool-call JSON payloads; faithfully record in trajectory & retry.
+            # Model formatting errors are NEVER infra_error (preserves SF-10 eval denominator!).
             bad_calls = [tc for tc in resp.tool_calls if tc.arguments is None]
             if bad_calls:
                 consecutive_parse_failures += 1
-                for bc in bad_calls:
+                for idx, bc in enumerate(bad_calls):
+                    err_msg = bc.parse_error or "Invalid tool arguments JSON"
                     parse_errors.append(
                         ParseErrorRecord(
                             turn_number=turn_num,
                             call_id=bc.call_id,
                             tool_name=bc.name,
                             raw_arguments_json=bc.raw_arguments_json,
-                            error_message=bc.parse_error or "Invalid tool arguments JSON",
+                            error_message=err_msg,
                         )
                     )
-                messages.append(
-                    LLMMessage(role="assistant", content=resp.text, tool_calls=resp.tool_calls)
+                    session.record_parse_error_turn(
+                        raw_text=resp.text if idx == 0 else "",
+                        tool_name=bc.name,
+                        raw_arguments_json=bc.raw_arguments_json,
+                        error_message=err_msg,
+                        token_ids=resp.token_ids if idx == 0 else None,
+                        logprobs=resp.logprobs if idx == 0 else None,
+                    )
+
+                # Replay safe valid JSON ("{}") inside history tool_calls so strict gateways/vLLM
+                # never reject the retry request with HTTP 400, while attaching raw preview in tool.
+                safe_replay_calls = tuple(
+                    tc
+                    if tc.arguments is not None
+                    else LLMToolCall(
+                        call_id=tc.call_id,
+                        name=tc.name,
+                        arguments={},
+                        raw_arguments_json="{}",
+                    )
+                    for tc in resp.tool_calls
                 )
-                # Emit a matching tool message for EVERY call_id to preserve pairing invariant.
+                messages.append(
+                    LLMMessage(role="assistant", content=resp.text, tool_calls=safe_replay_calls)
+                )
                 for tc in resp.tool_calls:
-                    err_payload = {
-                        "status": "parse_error",
-                        "error": (
-                            tc.parse_error
-                            if tc.arguments is None
-                            else "Skipped because a sibling tool call had malformed JSON arguments"
-                        ),
-                    }
+                    if tc.arguments is None:
+                        err_payload: dict[str, object] = {
+                            "status": "parse_error",
+                            "error": tc.parse_error or "Invalid tool arguments JSON",
+                            "raw_arguments_preview": tc.raw_arguments_json[:200],
+                        }
+                    else:
+                        err_payload = {
+                            "status": "parse_error",
+                            "error": (
+                                "Skipped because a sibling tool call had malformed JSON arguments"
+                            ),
+                        }
                     messages.append(
                         LLMMessage(
                             role="tool",
@@ -297,22 +382,14 @@ class LLMDecisionAdapter:
                         )
                     )
                 if consecutive_parse_failures > self._max_parse_retries:
-                    infra = InfraErrorInfo(
-                        error_type="LLMToolParseError",
-                        message=(
-                            f"Exceeded max_parse_retries={self._max_parse_retries} "
-                            f"({len(parse_errors)} malformed tool call(s))"
-                        ),
-                        retryable=False,
-                    )
-                    session.record_infra_error(infra)
+                    session.terminate_episode_without_response("parse_error_exhausted")
                     return AdapterEpisodeResult(
                         final_response=None,
                         terminated_reason="parse_error_exhausted",
                         calls=tuple(calls),
                         parse_errors=tuple(parse_errors),
                         step_outcomes=tuple(step_outcomes),
-                        infra_error=infra,
+                        infra_error=None,
                     )
                 continue
 
@@ -349,6 +426,8 @@ class LLMDecisionAdapter:
                     )
                 )
                 step_outcomes.append(outcome)
+                if outcome.observation is not None:
+                    current_obs = outcome.observation
                 tool_text = (
                     outcome.emitted_turns[-1].content_text
                     if outcome.emitted_turns
@@ -400,6 +479,7 @@ class LLMDecisionAdapter:
 __all__ = [
     "AdapterCallTelemetry",
     "AdapterEpisodeResult",
+    "ContextBuilder",
     "LLMDecisionAdapter",
     "ParseErrorRecord",
     "render_observation_prompt",

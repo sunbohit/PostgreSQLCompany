@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
@@ -19,28 +20,40 @@ from pgcompany.contracts.config import (
 from pgcompany.contracts.llm import (
     EMBEDDING_DIMENSIONS,
     LLMAuditHook,
+    LLMBudgetExceededError,
     LLMProtocolCapabilityError,
     LLMProvider,
     LLMRequest,
     LLMResponse,
+    LLMUsage,
 )
 from pgcompany.contracts.retrieval import RerankScore
 from pgcompany.llm.auth import AuthProvider, build_auth_provider
 from pgcompany.llm.drivers import (
     call_http_rerank,
+    call_http_rerank_sync,
     call_openai_embeddings,
+    call_openai_embeddings_sync,
     dispatch_chat_call,
+    get_chat_driver,
 )
 from pgcompany.llm.middleware import (
     ClockFn,
     CompanyBudgetGuardMiddleware,
     CompanyBudgetLedger,
+    CooldownTracker,
+    JitterFn,
     PinAndFallbackMiddleware,
+    ProfileExecutor,
     RetryCooldownMiddleware,
     SleepFn,
+    SyncSleepFn,
     UsageAndAuditMiddleware,
     UsageHistogramCollector,
+    default_jitter,
 )
+
+_NON_CHAT_DIALECTS: frozenset[str] = frozenset({"openai_embeddings", "http_rerank"})
 
 
 def parse_role_overrides(raw_overrides: Sequence[str]) -> dict[str, str]:
@@ -87,19 +100,25 @@ class _WireProfileExecutor:
 
 
 class AsyncHTTPEmbeddingProvider:
-    """Async embedding client backed by ``openai_embeddings`` with strict 384-d check."""
+    """Embedding client sharing budget, 429 cooldown, retry, and telemetry with Chat.
+
+    - Async callers invoke ``aembed_batch()`` (shared ``httpx.AsyncClient``).
+    - Sync callers (``EmbedWorker`` / ``PgHybridRetriever``) invoke ``embed_batch()`` using a
+      lazily-created dedicated sync ``httpx.Client`` — NEVER calling ``asyncio.run()``, so it
+      is 100% safe inside running asyncio event loops and repeated sync batches.
+    """
 
     def __init__(
         self,
         *,
-        client: httpx.AsyncClient,
+        registry: LLMRegistry,
         provider_id: str,
         profile_id: str,
         provider_cfg: LLMProviderConfig,
         profile_cfg: LLMProfileConfig,
         auth: AuthProvider,
     ) -> None:
-        self._client = client
+        self._registry = registry
         self._provider_id = provider_id
         self._profile_id = profile_id
         self._provider_cfg = provider_cfg
@@ -120,15 +139,27 @@ class AsyncHTTPEmbeddingProvider:
         *,
         company_id: UUID | None = None,
     ) -> tuple[tuple[float, ...], ...]:
-        return await call_openai_embeddings(
-            self._client,
-            provider_id=self._provider_id,
+        if not texts:
+            return ()
+
+        async def _call() -> tuple[tuple[tuple[float, ...], ...], LLMUsage, str, float, str | None]:
+            res = await call_openai_embeddings(
+                self._registry.get_async_client(self._provider_id),
+                provider_id=self._provider_id,
+                profile_id=self._profile_id,
+                provider_cfg=self._provider_cfg,
+                profile_cfg=self._profile_cfg,
+                auth=self._auth,
+                texts=texts,
+            )
+            return res.vectors, res.usage, res.served_model, res.latency_ms, res.request_id
+
+        return await self._registry.retry_middleware.run_auxiliary_async(
             profile_id=self._profile_id,
-            provider_cfg=self._provider_cfg,
-            profile_cfg=self._profile_cfg,
-            auth=self._auth,
-            texts=texts,
             company_id=company_id,
+            caller_family="embedding",
+            budget_ledger=self._registry.budget_ledger,
+            call_fn=_call,
         )
 
     def embed_batch(
@@ -137,24 +168,45 @@ class AsyncHTTPEmbeddingProvider:
         *,
         company_id: UUID | None = None,
     ) -> tuple[tuple[float, ...], ...]:
-        """Sync ``EmbeddingProvider`` seam for ``EmbedWorker`` / ``PgHybridRetriever``."""
-        return asyncio.run(self.aembed_batch(texts, company_id=company_id))
+        """Sync ``EmbeddingProvider`` seam backed by dedicated ``httpx.Client``."""
+        if not texts:
+            return ()
+
+        def _call() -> tuple[tuple[tuple[float, ...], ...], LLMUsage, str, float, str | None]:
+            res = call_openai_embeddings_sync(
+                self._registry.get_sync_client(self._provider_id),
+                provider_id=self._provider_id,
+                profile_id=self._profile_id,
+                provider_cfg=self._provider_cfg,
+                profile_cfg=self._profile_cfg,
+                auth=self._auth,
+                texts=texts,
+            )
+            return res.vectors, res.usage, res.served_model, res.latency_ms, res.request_id
+
+        return self._registry.retry_middleware.run_auxiliary_sync(
+            profile_id=self._profile_id,
+            company_id=company_id,
+            caller_family="embedding",
+            budget_ledger=self._registry.budget_ledger,
+            call_fn=_call,
+        )
 
 
 class AsyncHTTPRerankProvider:
-    """Async rerank client backed by ``http_rerank`` matching ``RerankProvider``."""
+    """Rerank client sharing budget, 429 cooldown, retry, and telemetry with Chat."""
 
     def __init__(
         self,
         *,
-        client: httpx.AsyncClient,
+        registry: LLMRegistry,
         provider_id: str,
         profile_id: str,
         provider_cfg: LLMProviderConfig,
         profile_cfg: LLMProfileConfig,
         auth: AuthProvider,
     ) -> None:
-        self._client = client
+        self._registry = registry
         self._provider_id = provider_id
         self._profile_id = profile_id
         self._provider_cfg = provider_cfg
@@ -173,17 +225,29 @@ class AsyncHTTPRerankProvider:
         top_k: int,
         company_id: UUID | None = None,
     ) -> tuple[RerankScore, ...]:
-        return await call_http_rerank(
-            self._client,
-            provider_id=self._provider_id,
+        if not documents or top_k <= 0:
+            return ()
+
+        async def _call() -> tuple[tuple[RerankScore, ...], LLMUsage, str, float, str | None]:
+            res = await call_http_rerank(
+                self._registry.get_async_client(self._provider_id),
+                provider_id=self._provider_id,
+                profile_id=self._profile_id,
+                provider_cfg=self._provider_cfg,
+                profile_cfg=self._profile_cfg,
+                auth=self._auth,
+                query=query,
+                documents=documents,
+                top_k=top_k,
+            )
+            return res.scores, res.usage, res.served_model, res.latency_ms, res.request_id
+
+        return await self._registry.retry_middleware.run_auxiliary_async(
             profile_id=self._profile_id,
-            provider_cfg=self._provider_cfg,
-            profile_cfg=self._profile_cfg,
-            auth=self._auth,
-            query=query,
-            documents=documents,
-            top_k=top_k,
             company_id=company_id,
+            caller_family="rerank",
+            budget_ledger=self._registry.budget_ledger,
+            call_fn=_call,
         )
 
     def rerank(
@@ -194,12 +258,35 @@ class AsyncHTTPRerankProvider:
         top_k: int,
         company_id: UUID | None = None,
     ) -> tuple[RerankScore, ...]:
-        """Sync ``RerankProvider`` seam for ``PgHybridRetriever``."""
-        return asyncio.run(self.arerank(query, documents, top_k=top_k, company_id=company_id))
+        """Sync ``RerankProvider`` seam backed by dedicated ``httpx.Client``."""
+        if not documents or top_k <= 0:
+            return ()
+
+        def _call() -> tuple[tuple[RerankScore, ...], LLMUsage, str, float, str | None]:
+            res = call_http_rerank_sync(
+                self._registry.get_sync_client(self._provider_id),
+                provider_id=self._provider_id,
+                profile_id=self._profile_id,
+                provider_cfg=self._provider_cfg,
+                profile_cfg=self._profile_cfg,
+                auth=self._auth,
+                query=query,
+                documents=documents,
+                top_k=top_k,
+            )
+            return res.scores, res.usage, res.served_model, res.latency_ms, res.request_id
+
+        return self._registry.retry_middleware.run_auxiliary_sync(
+            profile_id=self._profile_id,
+            company_id=company_id,
+            caller_family="rerank",
+            budget_ledger=self._registry.budget_ledger,
+            call_fn=_call,
+        )
 
 
 class LLMRegistry:
-    """Owns shared ``httpx.AsyncClient`` pools, auth providers, and the middleware chain."""
+    """Owns shared HTTP clients, auth providers, cooldown tracker, and middleware chain."""
 
     def __init__(
         self,
@@ -209,11 +296,29 @@ class LLMRegistry:
         role_overrides: Mapping[str, str] | None = None,
         environ: Mapping[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        sync_transport: httpx.BaseTransport | None = None,
+        profile_executor: ProfileExecutor | None = None,
         audit_hook: LLMAuditHook | None = None,
         clock: ClockFn | None = None,
         sleeper: SleepFn | None = None,
+        sync_sleeper: SyncSleepFn | None = None,
+        jitter_fn: JitterFn = default_jitter,
         source_id: str = "local",
     ) -> None:
+        # Fail-closed at construction time: verify every completion dialect is registered!
+        if profile_executor is None:
+            for prov_id, prov_cfg in llm_cfg.providers.items():
+                if prov_cfg.dialect not in _NON_CHAT_DIALECTS:
+                    try:
+                        get_chat_driver(prov_cfg.dialect)
+                    except LLMProtocolCapabilityError as exc:
+                        raise LLMProtocolCapabilityError(
+                            f"Provider {prov_id!r} references unregistered dialect "
+                            f"{prov_cfg.dialect!r}: {exc}",
+                            status_code=None,
+                            provider_id=prov_id,
+                        ) from exc
+
         self._cfg = llm_cfg
         merged_roles = dict(llm_cfg.roles)
         if role_overrides:
@@ -224,6 +329,14 @@ class LLMRegistry:
                     )
                 merged_roles[rname] = pid
         self._roles = merged_roles
+
+        self._sync_transport: httpx.BaseTransport | None = (
+            sync_transport
+            if sync_transport is not None
+            else (transport if isinstance(transport, httpx.BaseTransport) else None)
+        )
+        self._sync_lock = threading.Lock()
+        self._sync_clients: dict[str, httpx.Client] = {}
 
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._auths: dict[str, AuthProvider] = {}
@@ -238,21 +351,38 @@ class LLMRegistry:
                 prov_cfg.auth, provider_id=prov_id, environ=environ
             )
 
+        eff_clock = clock or time.monotonic
         self.budget_ledger = CompanyBudgetLedger.from_budget_config(budget_cfg)
         self.usage_collector = UsageHistogramCollector(source_id=source_id)
+        self.cooldown_tracker = CooldownTracker(clock=eff_clock)
 
-        wire = _WireProfileExecutor(llm_cfg=llm_cfg, clients=self._clients, auths=self._auths)
-        audited = UsageAndAuditMiddleware(
-            wire, llm_cfg=llm_cfg, collector=self.usage_collector, audit_hook=audit_hook
+        wire: ProfileExecutor = (
+            profile_executor
+            if profile_executor is not None
+            else _WireProfileExecutor(llm_cfg=llm_cfg, clients=self._clients, auths=self._auths)
         )
-        retry_kwargs: dict[str, Any] = {"llm_cfg": llm_cfg}
-        if clock is not None:
-            retry_kwargs["clock"] = clock
+        audited = UsageAndAuditMiddleware(
+            wire,
+            llm_cfg=llm_cfg,
+            collector=self.usage_collector,
+            audit_hook=audit_hook,
+            clock=eff_clock,
+        )
+        retry_kwargs: dict[str, Any] = {
+            "llm_cfg": llm_cfg,
+            "cooldowns": self.cooldown_tracker,
+            "collector": self.usage_collector,
+            "audit_hook": audit_hook,
+            "clock": eff_clock,
+            "jitter_fn": jitter_fn,
+        }
         if sleeper is not None:
             retry_kwargs["sleeper"] = sleeper
+        if sync_sleeper is not None:
+            retry_kwargs["sync_sleeper"] = sync_sleeper
         self.retry_middleware = RetryCooldownMiddleware(audited, **retry_kwargs)
         self._router = PinAndFallbackMiddleware(
-            self.retry_middleware, llm_cfg=llm_cfg, role_map=self._roles
+            self.retry_middleware, llm_cfg=llm_cfg, role_map=self._roles, clock=eff_clock
         )
         self._provider: LLMProvider = CompanyBudgetGuardMiddleware(
             self._router, ledger=self.budget_ledger, close_fn=self.aclose
@@ -266,10 +396,19 @@ class LLMRegistry:
         role_overrides: Mapping[str, str] | None = None,
         environ: Mapping[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        sync_transport: httpx.BaseTransport | None = None,
+        profile_executor: ProfileExecutor | None = None,
         audit_hook: LLMAuditHook | None = None,
         clock: ClockFn | None = None,
         sleeper: SleepFn | None = None,
+        sync_sleeper: SyncSleepFn | None = None,
+        jitter_fn: JitterFn = default_jitter,
     ) -> LLMRegistry:
+        if app_cfg.budget.mode == "stub_zero_cost":
+            raise LLMBudgetExceededError(
+                "Cannot construct live LLMRegistry when budget.mode='stub_zero_cost' "
+                "(set budget.mode='live_llm' with explicit positive USD & token caps)"
+            )
         if app_cfg.llm is None:
             raise ValueError("AppConfig.llm is None; configure an 'llm:' section before building")
         return cls(
@@ -278,9 +417,13 @@ class LLMRegistry:
             role_overrides=role_overrides,
             environ=environ,
             transport=transport,
+            sync_transport=sync_transport,
+            profile_executor=profile_executor,
             audit_hook=audit_hook,
             clock=clock,
             sleeper=sleeper,
+            sync_sleeper=sync_sleeper,
+            jitter_fn=jitter_fn,
         )
 
     @property
@@ -295,6 +438,23 @@ class LLMRegistry:
     def provider(self) -> LLMProvider:
         """Return the fully wrapped ``LLMProvider`` ready for ``LLMDecisionAdapter``."""
         return self._provider
+
+    def get_async_client(self, provider_id: str) -> httpx.AsyncClient:
+        return self._clients[provider_id]
+
+    def get_sync_client(self, provider_id: str) -> httpx.Client:
+        """Lazily create a dedicated sync ``httpx.Client`` for safe sync Embedding/Rerank."""
+        with self._sync_lock:
+            existing = self._sync_clients.get(provider_id)
+            if existing is not None:
+                return existing
+            prov_cfg = self._cfg.providers[provider_id]
+            kwargs: dict[str, Any] = {"timeout": httpx.Timeout(prov_cfg.timeout_seconds)}
+            if self._sync_transport is not None:
+                kwargs["transport"] = self._sync_transport
+            client = httpx.Client(**kwargs)
+            self._sync_clients[provider_id] = client
+            return client
 
     def resolve_profile(self, role_or_profile: str) -> tuple[str, LLMProfileConfig]:
         pid = self._roles.get(role_or_profile, role_or_profile)
@@ -315,7 +475,7 @@ class LLMRegistry:
                 profile_id=pid,
             )
         return AsyncHTTPEmbeddingProvider(
-            client=self._clients[prof.provider],
+            registry=self,
             provider_id=prof.provider,
             profile_id=pid,
             provider_cfg=prov,
@@ -334,7 +494,7 @@ class LLMRegistry:
                 profile_id=pid,
             )
         return AsyncHTTPRerankProvider(
-            client=self._clients[prof.provider],
+            registry=self,
             provider_id=prof.provider,
             profile_id=pid,
             provider_cfg=prov,
@@ -342,7 +502,15 @@ class LLMRegistry:
             auth=self._auths[prof.provider],
         )
 
+    def close_sync_clients(self) -> None:
+        with self._sync_lock:
+            clients = list(self._sync_clients.values())
+            self._sync_clients.clear()
+        for client in clients:
+            client.close()
+
     async def aclose(self) -> None:
+        self.close_sync_clients()
         for client in self._clients.values():
             await client.aclose()
 

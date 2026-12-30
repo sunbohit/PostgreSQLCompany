@@ -343,5 +343,103 @@ def test_llm_adapter_parse_error_retry_multi_tool_pairing_and_infra_error_mappin
         assert ep_b.infra_error.retryable is True
         assert ver_b.execution_status == "env_error"
         assert ver_b.outcome_passed is None
+
+        # Scenario C (P1-2A + P2-3): Exhausted malformed JSON tool calls MUST classify as
+        # execution_status='completed' & outcome_passed=False (NEVER env_error!), record raw
+        # parse_error turns in session.turns, and replay safe '{}' JSON in retry history!
+        bad_json_resp = LLMResponse(
+            text="",
+            tool_calls=(
+                LLMToolCall(
+                    call_id="broken_c",
+                    name="read_record",
+                    arguments=None,
+                    raw_arguments_json='{"entity_id": "unclosed',
+                    parse_error="Invalid JSON tool arguments",
+                ),
+            ),
+            stop_reason="tool_calls",
+            requested_model="m1",
+            served_model="m1",
+            provider_id="p1",
+            profile_id="prof1",
+            dialect="openai_responses",
+            latency_ms=5.0,
+            usage=LLMUsage(input_tokens=50, output_tokens=10),
+        )
+        prov_c = _ScriptedSlowLLMProvider([bad_json_resp, bad_json_resp])
+
+        async def _run_c() -> tuple[Any, Any, Any]:
+            adapter = LLMDecisionAdapter(prov_c, max_parse_retries=1)
+            async with LocalEnvSession(_conn_factory(db_cfg.pooled_dsn), registry=reg) as sess:
+                ep = await adapter.run_episode(sess, anchor, contract.prompt)
+                ver = await sess.verify(contract)
+                return ep, ver, sess.snapshot_state()
+
+        ep_c, ver_c, snap_c = asyncio.run(_run_c())
+        assert ep_c.terminated_reason == "parse_error_exhausted"
+        assert ep_c.infra_error is None
+        assert len(ep_c.parse_errors) == 2
+        assert ver_c.execution_status == "completed"  # SF-10: model mistake, NOT env_error!
+        assert ver_c.outcome_passed is False
+        assert snap_c.had_infra_error is False
+        # Session trajectory recorded the raw malformed attempt & parse_error feedback!
+        assert any("parse_error" in t.content_text for t in snap_c.turns)
+        assert any('"unclosed' in t.content_text for t in snap_c.turns)
+        # Retry request to upstream used safe '{}' placeholder in assistant tool_call arguments!
+        turn2_asst = [m for m in prov_c.received_requests[1].messages if m.role == "assistant"]
+        assert turn2_asst[0].tool_calls[0].raw_arguments_json == "{}"
+
+        # Scenario D (P1-2B + P2-1): Reasoning model hits incomplete:max_output_tokens with empty
+        # text -> terminated_reason='output_truncated' (NOT silent final_response("")!),
+        # execution_status='completed', outcome_passed=False; ContextBuilder seam invoked!
+        seen_cb_turns: list[int] = []
+
+        class _SpyContextBuilder:
+            def build_turn_context(
+                self,
+                *,
+                obs: Any,
+                task_prompt: str,
+                history: Any,
+                turn_number: int,
+            ) -> tuple[str | None, tuple[Any, ...]]:
+                del obs, task_prompt
+                seen_cb_turns.append(turn_number)
+                return None, tuple(history)
+
+        prov_d = _ScriptedSlowLLMProvider(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=(),
+                    stop_reason="incomplete:max_output_tokens",
+                    requested_model="m-reason",
+                    served_model="m-reason",
+                    provider_id="p1",
+                    profile_id="prof1",
+                    dialect="openai_responses",
+                    latency_ms=10.0,
+                    usage=LLMUsage(input_tokens=100, output_tokens=256, reasoning_tokens=256),
+                )
+            ]
+        )
+
+        async def _run_d() -> tuple[Any, Any, Any]:
+            adapter = LLMDecisionAdapter(prov_d, context_builder=_SpyContextBuilder())
+            async with LocalEnvSession(_conn_factory(db_cfg.pooled_dsn), registry=reg) as sess:
+                ep = await adapter.run_episode(sess, anchor, contract.prompt)
+                ver = await sess.verify(contract)
+                return ep, ver, sess.snapshot_state()
+
+        ep_d, ver_d, snap_d = asyncio.run(_run_d())
+        assert seen_cb_turns == [1]
+        assert ep_d.terminated_reason == "output_truncated"
+        assert ep_d.final_response is None
+        assert ep_d.infra_error is None
+        assert snap_d.final_response is None
+        assert ver_d.execution_status == "completed"
+        assert ver_d.outcome_passed is False
+        assert any("output_truncated" in t.content_text for t in snap_d.turns)
     finally:
         company_purger(info.company_id)
