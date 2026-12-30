@@ -24,79 +24,101 @@
   <line x1="24" y1="36" x2="936" y2="36" stroke="#21262D" stroke-width="1"/>
 
   <!-- ==================== TOP LAYER: DECOUPLED TRACKS ==================== -->
-  <!-- Track A: pgcompany[env] (Planned, Unlocked) -->
-  <rect x="24" y="50" width="332" height="118" rx="4" fill="#0D1117" stroke="#6E7681" stroke-width="1.1" stroke-dasharray="5 3"/>
-  <text x="38" y="70" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">
-    Track A: <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.2" fill="#58A6FF">pgcompany[env]</tspan>
+  <!-- Track A Container: pgcompany[env] -->
+  <rect x="24" y="50" width="412" height="118" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.1"/>
+  <text x="36" y="69" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
+    Track A: <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" fill="#58A6FF">pgcompany[env]</tspan>
+    <tspan fill="#8B949E" font-weight="400" font-size="9.6">  (zero Track B / HTTP deps)</tspan>
   </text>
-  <text x="38" y="86" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">
-    RLVR Sandbox &amp; Post-Training (Unlocked)
+
+  <!-- Track A Left Inner Card (IMPLEMENTED: Procedural Synth & Diagnostics) -->
+  <rect x="34" y="77" width="212" height="83" rx="3" fill="#0D1117" stroke="#8B949E" stroke-width="1.2"/>
+  <text x="43" y="93" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
+    Live Synth &amp; Diagnostics
   </text>
-  <text x="38" y="108" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">
-    • 6-axis LHS synth · Pooled UNLOGGED Slots
+  <text x="43" y="109" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • 6-axis LHS · 20 cos &lt;10s ($0)
   </text>
-  <text x="38" y="126" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">
-    • OpenEnv / MCP thin adapters · Parquet
+  <text x="43" y="123" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • Counterfactual · PG extractor
   </text>
-  <text x="38" y="144" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">
-    • ToolShellRandomizer · split_tag firewall
+  <text x="43" y="137" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • 5-cat diag · 36-task bench
   </text>
-  <text x="38" y="160" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2">
-    CI-isolated: zero Track B / httpx / web dependencies
+  <text x="43" y="151" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • quickstart_2min.py (0.35s)
+  </text>
+
+  <!-- Track A Right Inner Card (PLANNED: RL Scale) -->
+  <rect x="254" y="77" width="172" height="83" rx="3" fill="#0D1117" stroke="#6E7681" stroke-width="1.1" stroke-dasharray="4 2.5"/>
+  <text x="263" y="93" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600">
+    Planned RL Scale
+  </text>
+  <text x="263" y="109" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • Pooled UNLOGGED slots
+  </text>
+  <text x="263" y="123" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • OpenEnv / MCP adapters
+  </text>
+  <text x="263" y="137" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • Trajectory Parquet
+  </text>
+  <text x="263" y="151" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • ToolShellRandomizer
   </text>
 
   <!-- Track B -> Track A reuse connector -->
-  <line x1="416" y1="109" x2="361" y2="109" stroke="#6E7681" stroke-width="1.1" stroke-dasharray="3 2" marker-end="url(#arrow-muted-dark)"/>
-  <text x="388" y="101" text-anchor="middle" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">frozen</text>
-  <text x="388" y="123" text-anchor="middle" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">(c, seq)</text>
+  <line x1="478" y1="109" x2="441" y2="109" stroke="#6E7681" stroke-width="1.1" stroke-dasharray="3 2" marker-end="url(#arrow-muted-dark)"/>
+  <text x="458" y="101" text-anchor="middle" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6">frozen</text>
+  <text x="458" y="123" text-anchor="middle" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6">(c,seq)</text>
 
   <!-- Track B Container -->
-  <rect x="418" y="50" width="518" height="118" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.1"/>
-  <text x="432" y="69" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
+  <rect x="480" y="50" width="456" height="118" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.1"/>
+  <text x="492" y="69" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
     Track B: <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" fill="#58A6FF">pgcompany[llm]</tspan> &amp; <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" fill="#58A6FF">pgcompany[platform]</tspan>
   </text>
 
   <!-- Track B Left Inner Card (IMPLEMENTED: Simulation, Control & LLM Runtime) -->
-  <rect x="430" y="77" width="292" height="83" rx="3" fill="#0D1117" stroke="#8B949E" stroke-width="1.2"/>
-  <text x="440" y="93" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
-    Live Simulation, Control &amp; LLM Runtime
+  <rect x="490" y="77" width="264" height="83" rx="3" fill="#0D1117" stroke="#8B949E" stroke-width="1.2"/>
+  <text x="499" y="93" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
+    Live Simulation, Control &amp; LLM
   </text>
-  <text x="440" y="109" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
-    • [llm] httpx drivers · pgcompany-llm-probe
+  <text x="499" y="109" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • [llm] httpx · pgcompany-llm-probe
   </text>
-  <text x="440" y="123" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
-    • 3-tier memory · compaction · log_segments
+  <text x="499" y="123" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • 3-tier memory · zstd log_segments
   </text>
-  <text x="440" y="137" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
-    • DecisionBarrier · bootstrap · continue_company
+  <text x="499" y="137" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • DecisionBarrier · continue_company
   </text>
-  <text x="440" y="151" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
-    • Restricted Director · Dual-Lens Inspector
+  <text x="499" y="151" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • Restricted Director · Dual Inspector
   </text>
 
   <!-- Track B Right Inner Card (PLANNED: Platform Scale) -->
-  <rect x="732" y="77" width="192" height="83" rx="3" fill="#0D1117" stroke="#6E7681" stroke-width="1.1" stroke-dasharray="4 2.5"/>
-  <text x="742" y="93" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">
-    Planned Platform Scale
+  <rect x="762" y="77" width="164" height="83" rx="3" fill="#0D1117" stroke="#6E7681" stroke-width="1.1" stroke-dasharray="4 2.5"/>
+  <text x="771" y="93" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600">
+    Planned Scale
   </text>
-  <text x="742" y="109" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
+  <text x="771" y="109" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
     • 4-path task gen
   </text>
-  <text x="742" y="123" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
+  <text x="771" y="123" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
     • pass^k · health report
   </text>
-  <text x="742" y="137" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
-    • COPY ETL · SKIP LOCKED
+  <text x="771" y="137" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • COPY · SKIP LOCKED
   </text>
-  <text x="742" y="151" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">
-    • Prefix gateway · Pilot DR
+  <text x="771" y="151" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+    • Prefix GW · Pilot DR
   </text>
 
   <!-- Arrows: Tracks -> Core -->
-  <line x1="190" y1="168" x2="190" y2="198" stroke="#8B949E" stroke-width="1.2" marker-end="url(#arrow-solid-dark)"/>
-  <text x="198" y="187" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">reset / step / verify</text>
-  <line x1="677" y1="168" x2="677" y2="198" stroke="#8B949E" stroke-width="1.2" marker-end="url(#arrow-solid-dark)"/>
-  <text x="685" y="187" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">schedule / observe / inspect</text>
+  <line x1="230" y1="168" x2="230" y2="198" stroke="#8B949E" stroke-width="1.2" marker-end="url(#arrow-solid-dark)"/>
+  <text x="238" y="187" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">synth / reset / step / verify</text>
+  <line x1="708" y1="168" x2="708" y2="198" stroke="#8B949E" stroke-width="1.2" marker-end="url(#arrow-solid-dark)"/>
+  <text x="716" y="187" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">schedule / observe / inspect</text>
 
   <!-- ==================== MIDDLE LAYER: SHARED CORE ==================== -->
   <rect x="24" y="202" width="912" height="138" rx="4" fill="#161B22" stroke="#6E7681" stroke-width="1.4"/>
@@ -116,12 +138,12 @@
 
   <!-- Subsystem 2 -->
   <rect x="262" y="233" width="210" height="94" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1.1"/>
-  <text x="272" y="251" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600">Domain Packs &amp; Compiler</text>
+  <text x="272" y="251" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600">3 Domain Packs &amp; Compiler</text>
   <text x="272" y="267" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">domains/ · kernel/tool_compile</text>
   <line x1="272" y1="275" x2="462" y2="275" stroke="#21262D" stroke-width="1"/>
-  <text x="272" y="291" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">knowledge_collab (14 tools)</text>
-  <text x="272" y="307" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">software_eng (9 tools)</text>
-  <text x="272" y="320" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">0 kernel edits; 6-axis LHS sampler</text>
+  <text x="272" y="290" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">knowledge_collab (14 tools)</text>
+  <text x="272" y="305" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">software_eng (9) · 0 core edits</text>
+  <text x="272" y="320" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">supply_chain (7) · 30 tools</text>
 
   <!-- Subsystem 3 -->
   <rect x="486" y="233" width="210" height="94" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1.1"/>

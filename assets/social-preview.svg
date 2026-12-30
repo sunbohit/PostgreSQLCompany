@@ -26,59 +26,59 @@
     <line x1="86.5" y1="57.5" x2="91.5" y2="62.5" stroke="#DC2626" stroke-width="1.6"/>
   </g>
 
-  <text x="196" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">
+  <text x="196" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">
     <tspan fill="#1E3A8A">PostgreSQL</tspan><tspan fill="#0F172A">Company</tspan>
   </text>
-  <text x="198" y="158" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="16" font-weight="600">
-    github.com/sunbohit/PostgreSQLCompany  ·  Apache-2.0
+  <text x="198" y="156" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500">
+    Simulated Companies Inside PostgreSQL 17 — Evaluate, Diagnose &amp; RL-Train Enterprise AI Agents
   </text>
 
-  <line x1="76" y1="194" x2="1204" y2="194" stroke="#CBD5E1" stroke-width="1.2"/>
+  <line x1="76" y1="190" x2="1204" y2="190" stroke="#CBD5E1" stroke-width="1.2"/>
 
   <!-- Center Quotable Thesis -->
-  <text x="76" y="268" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.6">
+  <text x="76" y="264" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.6">
     A company is not a chat log —
   </text>
-  <text x="76" y="318" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.6">
+  <text x="76" y="314" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.6">
     it is a <tspan fill="#2563EB">bitemporal, access-controlled ACID state machine</tspan>.
   </text>
-  <text x="76" y="370" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="500">
-    Agents propose. PostgreSQL decides.
-    <tspan fill="#64748B" font-size="20">  — Organization Simulation · Black-Box Eval · Verifiable RL (RLVR)</tspan>
+  <text x="76" y="366" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23" font-weight="500">
+    Agents propose; PostgreSQL decides.
+    <tspan fill="#64748B" font-size="19">  ·  3 Industries · $0 SQL Grading · Apache-2.0</tspan>
   </text>
 
   <!-- Bottom 4 Measured Evidence Cards -->
-  <g transform="translate(76, 426)">
+  <g transform="translate(76, 422)">
     <!-- Card 1 -->
-    <rect x="0" y="0" width="266" height="142" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+    <rect x="0" y="0" width="266" height="146" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
     <rect x="0" y="0" width="266" height="5" rx="2" fill="#2563EB"/>
-    <text x="20" y="46" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">0.077 ms</text>
-    <text x="20" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">O(1) Bitemporal ACL</text>
-    <text x="20" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">Slice-then-Authorize</text>
-    <text x="20" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">0 Seq Scan · 0 fallback</text>
+    <text x="20" y="46" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">0.35 s</text>
+    <text x="20" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Zero-Key Quickstart</text>
+    <text x="20" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">Collab · SWE · Supply Chain</text>
+    <text x="20" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">20 companies in 8.86s ($0)</text>
 
     <!-- Card 2 -->
-    <rect x="288" y="0" width="266" height="142" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
-    <rect x="288" y="0" width="266" height="5" rx="2" fill="#059669"/>
-    <text x="308" y="46" fill="#065F46" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">0 B Copy</text>
-    <text x="308" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Counterfactual Fork</text>
-    <text x="308" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">10k entities + 50 MiB CAS</text>
-    <text x="308" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">6.06 ms snap · 398 ms fork</text>
+    <rect x="288" y="0" width="266" height="146" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+    <rect x="288" y="0" width="266" height="5" rx="2" fill="#2563EB"/>
+    <text x="308" y="46" fill="#1E3A8A" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">0.077 ms</text>
+    <text x="308" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Bitemporal ACL Slice</text>
+    <text x="308" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">O(1) Slice-then-Authorize</text>
+    <text x="308" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">0 Seq Scan · 0 fallback</text>
 
     <!-- Card 3 -->
-    <rect x="576" y="0" width="266" height="142" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+    <rect x="576" y="0" width="266" height="146" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
     <rect x="576" y="0" width="266" height="5" rx="2" fill="#059669"/>
     <text x="596" y="46" fill="#065F46" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">0 Drift</text>
-    <text x="596" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">BM25 Side-Channel</text>
-    <text x="596" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">Visible-set Okapi + pgvector</text>
+    <text x="596" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Visible-Set BM25</text>
+    <text x="596" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">ParadeDB + pgvector HNSW</text>
     <text x="596" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">36.0 ms hot (10k docs)</text>
 
     <!-- Card 4 -->
-    <rect x="864" y="0" width="264" height="142" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
+    <rect x="864" y="0" width="264" height="146" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"/>
     <rect x="864" y="0" width="264" height="5" rx="2" fill="#DC2626"/>
-    <text x="884" y="46" fill="#991B1B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">PG 17 ACID</text>
-    <text x="884" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">SQL Verifier &amp; Fencing</text>
-    <text x="884" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">Collateral-damage veto</text>
-    <text x="884" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">0 kernel edits / new domain</text>
+    <text x="884" y="46" fill="#991B1B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="30" font-weight="700">0 B Copy</text>
+    <text x="884" y="76" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Fork &amp; SQL Verifier</text>
+    <text x="884" y="102" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5">5-cat diagnosis · collateral veto</text>
+    <text x="884" y="122" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12">6.06 ms snap · 398 ms fork</text>
   </g>
 </svg>
