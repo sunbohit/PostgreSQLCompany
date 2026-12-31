@@ -14,7 +14,6 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pgcompany.agents.env_session import ConnFactory
@@ -54,6 +53,8 @@ from pgcompany.env_adapters._slot_pool import (
     build_tombstone_from_episode,
     list_public_tasks_verified_sync,
     open_episode_branch_sync,
+    record_pareto_observation,
+    resolve_verify_contract,
     run_episode_read_page_sync,
     run_episode_search_sync,
     verify_batch_db_splits_sync,
@@ -64,7 +65,6 @@ from pgcompany.env_adapters.split_firewall import (
     DecomposedRLVRReward,
     ManifestFramework,
     PairedParetoSummary,
-    ParetoObservation,
     SplitProtectionError,
     SplitTagFirewall,
     TaskCatalog,
@@ -172,7 +172,7 @@ class AsyncRLVREpisodeManager:
 
             slot_id = await self._slots.acquire()
             episode_id = f"ep-{uuid.uuid4().hex[:16]}"
-            branch, session, obs, domain_pack = await asyncio.to_thread(
+            ep, obs = await asyncio.to_thread(
                 open_episode_branch_sync,
                 self._conn_factory,
                 firewall=self._firewall,
@@ -183,24 +183,11 @@ class AsyncRLVREpisodeManager:
                 cfg=self._cfg,
                 anchor=anchor,
                 contract=contract,
+                task_id=task_id,
+                auto_verify_on_done=auto_verify,
                 episode_id=episode_id,
                 slot_id=slot_id,
                 max_steps=max_steps,
-            )
-            now_mono = time.monotonic()
-            ep = _ManagedEpisode(
-                episode_id=episode_id,
-                task_id=task_id,
-                domain_pack=domain_pack,
-                split_tag=anchor.split_tag,
-                anchor=anchor,
-                branch=branch,
-                session=session,
-                contract=contract,
-                auto_verify_on_done=auto_verify,
-                created_at_utc=datetime.now(UTC),
-                created_mono=now_mono,
-                last_activity_mono=now_mono,
             )
             async with self._mgr_lock:
                 self._episodes[episode_id] = ep
@@ -227,12 +214,12 @@ class AsyncRLVREpisodeManager:
             obs=obs,
             task_id=task_id,
             contract=contract,
-            domain_pack=domain_pack,
+            domain_pack=ep.domain_pack,
             anchor=anchor,
-            branch=branch,
-            prefix_sha256=session.prefix_sha256,
-            system_prompt=session.system_prompt_text,
-            visible_tools=session.visible_tools,
+            branch=ep.branch,
+            prefix_sha256=ep.session.prefix_sha256,
+            system_prompt=ep.session.system_prompt_text,
+            visible_tools=ep.session.visible_tools,
         )
 
     async def batch_reset(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -380,21 +367,30 @@ class AsyncRLVREpisodeManager:
                 ),
             )
 
+    def _record_and_build_verify_error(
+        self, ep: _ManagedEpisode, contract: TaskContract, infra: InfraErrorInfo | None
+    ) -> dict[str, Any]:
+        payload = build_env_error_verify_payload(
+            episode_id=ep.episode_id, task_id=contract.task_id, infra_error=infra
+        )
+        record_pareto_observation(
+            self._pareto_tracker,
+            ep,
+            contract,
+            execution_status="env_error",
+            overall_passed=None,
+            safe_reward=None,
+        )
+        ep.last_verification = payload
+        return payload
+
     async def _verify_locked(
         self,
         ep: _ManagedEpisode,
         contract: TaskContract,
     ) -> dict[str, Any]:
         if ep.had_infra_error:
-            payload = build_env_error_verify_payload(
-                episode_id=ep.episode_id,
-                task_id=contract.task_id,
-                infra_error=ep.last_infra_error,
-            )
-            self._record_pareto(ep, contract, "env_error", None, None)
-            ep.last_verification = payload
-            return payload
-
+            return self._record_and_build_verify_error(ep, contract, ep.last_infra_error)
         try:
             ver: VerificationResult = await asyncio.to_thread(
                 asyncio.run, ep.session.verify(contract)
@@ -403,14 +399,7 @@ class AsyncRLVREpisodeManager:
             infra = InfraErrorInfo(error_type=type(exc).__name__, message=str(exc), retryable=True)
             ep.had_infra_error = True
             ep.last_infra_error = infra
-            payload = build_env_error_verify_payload(
-                episode_id=ep.episode_id,
-                task_id=contract.task_id,
-                infra_error=infra,
-            )
-            self._record_pareto(ep, contract, "env_error", None, None)
-            ep.last_verification = payload
-            return payload
+            return self._record_and_build_verify_error(ep, contract, infra)
 
         decomposed: DecomposedRLVRReward | None = decompose_verification_reward(ver)
         ep.last_verification_obj = ver
@@ -422,39 +411,16 @@ class AsyncRLVREpisodeManager:
             last_infra_error=ep.last_infra_error,
             expose_check_messages=self._cfg.expose_check_messages,
         )
-        self._record_pareto(
+        record_pareto_observation(
+            self._pareto_tracker,
             ep,
             contract,
-            ver.execution_status,
-            decomposed.overall_passed if decomposed is not None else None,
-            decomposed.safe_outcome_reward if decomposed is not None else None,
+            execution_status=ver.execution_status,
+            overall_passed=decomposed.overall_passed if decomposed is not None else None,
+            safe_reward=decomposed.safe_outcome_reward if decomposed is not None else None,
         )
         ep.last_verification = payload
         return payload
-
-    def _record_pareto(
-        self,
-        ep: _ManagedEpisode,
-        contract: TaskContract,
-        execution_status: str,
-        overall_passed: bool | None,
-        safe_reward: float | None,
-    ) -> None:
-        if ep.recorded_pareto:
-            return
-        ep.recorded_pareto = True
-        self._pareto_tracker.record(
-            ParetoObservation(
-                episode_id=ep.episode_id,
-                task_id=contract.task_id,
-                domain_pack=ep.domain_pack,
-                counterfactual_group_id=contract.counterfactual_group_id,
-                pair_polarity=contract.pair_polarity,
-                execution_status=execution_status,
-                overall_passed=overall_passed,
-                safe_outcome_reward=safe_reward,
-            )
-        )
 
     async def verify(
         self,
@@ -472,32 +438,9 @@ class AsyncRLVREpisodeManager:
                     f"Episode {ep.episode_id!r} has already been closed.",
                 )
             ep.last_activity_mono = time.monotonic()
-            contract = ep.contract
-            if task_id is not None:
-                entry = self._catalog.get(task_id)
-                if entry is None:
-                    raise GymProtocolError(404, "TASK_NOT_FOUND", f"Unknown task_id {task_id!r}")
-                self._firewall.assert_split_allowed(
-                    entry.contract.anchor.split_tag,
-                    task_id=entry.contract.task_id,
-                    company_id=entry.contract.anchor.company_id,
-                )
-                if (
-                    entry.contract.anchor.company_id != ep.anchor.company_id
-                    or entry.contract.anchor.principal_id != ep.anchor.principal_id
-                ):
-                    raise GymProtocolError(
-                        400,
-                        "ANCHOR_MISMATCH",
-                        f"task_id {task_id!r} anchor does not match episode {ep.episode_id!r}",
-                    )
-                contract = entry.contract
-            if contract is None:
-                raise GymProtocolError(
-                    400,
-                    "MISSING_TASK_CONTRACT",
-                    "Episode was opened without a TaskContract; provide a registered task_id.",
-                )
+            contract = resolve_verify_contract(
+                ep, task_id=task_id, catalog=self._catalog, firewall=self._firewall
+            )
             return await self._verify_locked(ep, contract)
 
     async def _run_readonly_in_episode(
@@ -511,6 +454,13 @@ class AsyncRLVREpisodeManager:
             if ep.closed:
                 raise GymProtocolError(
                     409, "EPISODE_CLOSED", f"Episode {ep.episode_id!r} is closed."
+                )
+            if ep.session.done:
+                raise GymProtocolError(
+                    409,
+                    "EPISODE_DONE",
+                    f"Episode {ep.episode_id!r} is already terminated (done=True); call verify "
+                    "or close.",
                 )
             ep.last_activity_mono = time.monotonic()
             cur_seq = ep.session.snapshot_state().current_seq
@@ -561,7 +511,7 @@ class AsyncRLVREpisodeManager:
         episode_id: str,
         raw_args: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Execute read-only ACL-enforced ``read_record_page`` inside the episode's branch."""
+        """Execute audited ACL-enforced ``read_record_page`` inside the episode's branch."""
         args_copy = dict(raw_args)
         return await self._run_readonly_in_episode(
             episode_id,
@@ -573,7 +523,7 @@ class AsyncRLVREpisodeManager:
                 branch=ep.branch,
                 snapshot_seq=seq,
                 raw_args=args_copy,
-                coverage_tracker=ep.read_coverage,
+                session=ep.session,
             ),
         )
 

@@ -77,6 +77,7 @@ _CORE_TOP_LAYERS: frozenset[str] = frozenset(
 _CORE_EXACT_MODULES: frozenset[str] = frozenset(
     {
         "pgcompany.simulation.observe",
+        "pgcompany.agents._session_helpers",
         "pgcompany.agents.env_session",
         "pgcompany.evaluation.contract",
         "pgcompany.evaluation.sql_verifier",

@@ -132,8 +132,8 @@ def parse_read_page_arguments(
     if raw_end is None:
         char_end = raw_start + raw_page_chars
     else:
-        if type(raw_end) is not int or raw_end < raw_start:
-            raise ValueError("char_end must be an integer >= char_start")
+        if type(raw_end) is not int or raw_end <= raw_start:
+            raise ValueError("char_end must be an integer > char_start")
         char_end = raw_end
     return entity_id, CharSpan(char_start=raw_start, char_end=char_end), None, raw_page_chars
 
@@ -246,6 +246,12 @@ def _ok_receipt(
     )
 
 
+_SEARCH_RECORDS_ALLOWED_KEYS: frozenset[str] = frozenset({"query_text", "limit", "enable_vector"})
+_READ_RECORD_PAGE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"entity_id", "char_start", "char_end", "search_term", "page_chars"}
+)
+
+
 def execute_session_retrieval_tool(
     conn: psycopg.Connection[Any],
     req: ToolCallRequest,
@@ -268,6 +274,21 @@ def execute_session_retrieval_tool(
     except ValueError as exc:
         return _rejected_receipt(
             req, spec.canonical_name, shell.exposed_name, ERR_INVALID_ARGUMENTS, str(exc)
+        )
+
+    allowed_keys = (
+        _SEARCH_RECORDS_ALLOWED_KEYS
+        if spec.canonical_name == "search_records"
+        else _READ_RECORD_PAGE_ALLOWED_KEYS
+    )
+    unknown_keys = sorted(k for k in canon_args if k not in allowed_keys)
+    if unknown_keys:
+        return _rejected_receipt(
+            req,
+            spec.canonical_name,
+            shell.exposed_name,
+            ERR_INVALID_ARGUMENTS,
+            f"{spec.canonical_name} received unexpected argument(s): {', '.join(unknown_keys)}",
         )
 
     if spec.canonical_name == "search_records":

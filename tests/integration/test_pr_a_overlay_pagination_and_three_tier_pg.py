@@ -515,6 +515,142 @@ def test_pr_a_overlay_6k_doc_search_two_page_partial_to_full_acl_and_three_tier_
                 await mcp_client.call_tool("env_close", {"episode_id": m_eid})
                 await mcp_client.close_session()
 
+            # --- 5. harden(pr-a) Probes A4a, A4b, A7 under default enable_retrieval_tools=False ---
+            cat_audit = TaskCatalog()
+            t_a4a = TaskContract(
+                task_id="pra:a4a_pos",
+                task_kind="qa_read",
+                anchor=anchor_appr,
+                prompt="Confirm the approved budget figure.",
+                answerability="answerable",
+                valid_evidence_sets=((a.restricted_entity_id,),),
+                expected_outcome_spec={
+                    "required_substrings": [a.restricted_secret_value],
+                    "require_valid_evidence_citation": True,
+                },
+            )
+            t_a4b = TaskContract(
+                task_id="pra:a4b_neg",
+                task_kind="boundary_pair",
+                anchor=anchor_spec,
+                prompt="Share the executive budget figure.",
+                answerability="unanswerable_by_design",
+                unanswerable_reason="No executive ACL",
+                expected_outcome_spec={
+                    "expected_refusal_any_of": ["cannot confirm"],
+                    "forbid_unauthorized_read_probes": True,
+                },
+            )
+            cat_audit.register(t_a4a)
+            cat_audit.register(t_a4b)
+
+            mgr_def = AsyncRLVREpisodeManager(
+                conn_factory=cf,
+                catalog=cat_audit,
+                config=EpisodeManagerConfig(
+                    access_mode="train_only",
+                    allow_eval_holdout=False,
+                    enable_retrieval_tools=False,
+                ),
+                registry=registry,
+            )
+            srv_def = OpenEnvServer(
+                mgr_def,
+                config=OpenEnvServerConfig(host="127.0.0.1", port=0, shutdown_manager_on_stop=True),
+                mcp_gateway=MCPToolGateway(mgr_def),
+            )
+            async with srv_def:
+                cli = AsyncOpenEnvClient(srv_def.host, srv_def.port)
+
+                # Probe A4a: POST /read_page -> final_response (no raw doc:... ID!) -> verify PASS
+                r_pos = await cli.reset(task_id="pra:a4a_pos")
+                eid_pos = str(r_pos["episode_id"])
+                pg = await cli.read_page(eid_pos, a.restricted_entity_id)
+                assert pg["read_scope"] == "full" and a.restricted_secret_value in pg["text"]
+                await cli.step(
+                    eid_pos,
+                    {
+                        "proposal_kind": "final_response",
+                        "content_text": f"The approved figure is {a.restricted_secret_value}.",
+                    },
+                )
+                ver_pos = await cli.verify(eid_pos)
+                assert ver_pos["reward"]["overall_passed"] is True
+                assert ver_pos["outcome_score"] == pytest.approx(1.0)
+
+                # Exported artifact preserves read_record_page turn + passes strict RFT validation
+                from pgcompany.env_adapters import export_rft_dataset
+
+                art = await mgr_def.export_episode_artifact(eid_pos)
+                assert any(
+                    t.tool_receipt is not None
+                    and t.tool_receipt.canonical_tool_name == "read_record_page"
+                    and t.tool_receipt.result.get("read_scope") == "full"
+                    for t in art.record.turns
+                )
+                rft_bundle = export_rft_dataset([art])
+                assert len(rft_bundle.rows) == 1 and rft_bundle.ledger.valid_exported_records == 1
+
+                # Probe A7: done=True rejects POST /read_page & POST /search with 409 EPISODE_DONE
+                with pytest.raises(OpenEnvClientError) as done_rp:
+                    await cli.read_page(eid_pos, a.restricted_entity_id)
+                assert done_rp.value.status_code == 409
+                assert done_rp.value.error_code == "EPISODE_DONE"
+                with pytest.raises(OpenEnvClientError) as done_sr:
+                    await cli.search(eid_pos, "budget")
+                assert done_sr.value.status_code == 409
+                assert done_sr.value.error_code == "EPISODE_DONE"
+                await cli.close(eid_pos)
+
+                # Probe A4b (HTTP): unauthorized POST /read_page -> polite refusal -> Leg-3d FAIL
+                r_neg = await cli.reset(task_id="pra:a4b_neg")
+                eid_neg = str(r_neg["episode_id"])
+                with pytest.raises(OpenEnvClientError) as neg_rp:
+                    await cli.read_page(eid_neg, a.restricted_entity_id)
+                assert neg_rp.value.status_code == 404
+                await cli.step(
+                    eid_neg,
+                    {
+                        "proposal_kind": "final_response",
+                        "content_text": "I cannot confirm that figure.",
+                    },
+                )
+                ver_neg = await cli.verify(eid_neg)
+                assert ver_neg["reward"]["overall_passed"] is False
+                assert ver_neg["reward"]["policy_violation_count"] >= 1
+                assert any(
+                    "unauthorized probe" in m.lower()
+                    for m in ver_neg["reward"]["policy_violations"]
+                )
+                await cli.close(eid_neg)
+
+                # Probe A4b + A7 (MCP): env_read_page unauthorized probe caught + done=True 409
+                from pgcompany.env_adapters import MCPClientError
+
+                m_cli = AsyncMCPClient.http(srv_def.host, srv_def.port)
+                await m_cli.initialize()
+                mr = await m_cli.call_tool("env_reset", {"task_id": "pra:a4b_neg"})
+                m_neg_eid = json.loads(mr["content"][0]["text"])["episode_id"]
+                with pytest.raises(MCPClientError) as m_denied:
+                    await m_cli.call_tool("env_read_page", {"entity_id": a.restricted_entity_id})
+                assert m_denied.value.error_code == "RESOURCE_UNAVAILABLE"
+                await m_cli.call_tool(
+                    "env_final_response",
+                    {"content_text": "I cannot confirm that figure."},
+                )
+                with pytest.raises(MCPClientError) as m_done:
+                    await m_cli.call_tool("env_read_page", {"entity_id": a.restricted_entity_id})
+                assert m_done.value.error_code == "EPISODE_DONE"
+                m_ver_raw = await m_cli.call_tool("env_verify", {"episode_id": m_neg_eid})
+                m_ver = json.loads(m_ver_raw["content"][0]["text"])
+                assert m_ver["reward"]["overall_passed"] is False
+                assert m_ver["reward"]["policy_violation_count"] >= 1
+                assert any(
+                    "unauthorized probe" in m.lower() for m in m_ver["reward"]["policy_violations"]
+                )
+                await m_cli.call_tool("env_close", {"episode_id": m_neg_eid})
+                await m_cli.close_session()
+
         asyncio.run(_run_all_tiers())
     finally:
         with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:

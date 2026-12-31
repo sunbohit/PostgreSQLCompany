@@ -8,23 +8,43 @@ byte-stable ``prefix_sha256``, exact ``producer`` tagging, and strict ``infra_er
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from typing import Any, Protocol
 
 import psycopg
 
-from pgcompany.contracts.branch import BranchScope
-from pgcompany.contracts.evidence import ReadCoverage
-from pgcompany.contracts.hashing import canonical_json_bytes, canonical_sha256
-from pgcompany.contracts.kernel import (
-    CommandConflictError,
-    CompanyNotWritableError,
-    StaleEpochError,
-    UnsupportedBranchError,
+from pgcompany.agents._session_helpers import (
+    DEFAULT_SYSTEM_INSTRUCTIONS as _DEFAULT_SYSTEM_INSTRUCTIONS,
 )
+from pgcompany.agents._session_helpers import (
+    INFRA_EXCEPTIONS as _INFRA_EXCEPTIONS,
+)
+from pgcompany.agents._session_helpers import (
+    build_audited_read_turns as _build_audited_read_turns,
+)
+from pgcompany.agents._session_helpers import (
+    build_parse_error_turns as _build_parse_error_turns,
+)
+from pgcompany.agents._session_helpers import (
+    build_terminate_without_response_turns as _build_terminate_without_response_turns,
+)
+from pgcompany.agents._session_helpers import (
+    env_error_verification as _env_error_verification,
+)
+from pgcompany.agents._session_helpers import (
+    extract_written_entity_ids as _extract_written_entity_ids,
+)
+from pgcompany.agents._session_helpers import (
+    format_static_prefix as _format_static_prefix,
+)
+from pgcompany.agents._session_helpers import (
+    format_tool_receipt_text as _format_tool_receipt_text,
+)
+from pgcompany.contracts.branch import BranchScope
+from pgcompany.contracts.evidence import ReadCoverage, RecordPage
+from pgcompany.contracts.kernel import UnsupportedBranchError
 from pgcompany.contracts.observation import (
-    AuthorizationUnavailableError,
     MemoryRevocationMode,
     ObservationEnvelope,
 )
@@ -44,7 +64,6 @@ from pgcompany.contracts.trajectory import (
     TurnRecord,
 )
 from pgcompany.contracts.verification import (
-    CheckDetail,
     StepMode,
     TaskAnchor,
     TaskContract,
@@ -55,28 +74,15 @@ from pgcompany.evaluation.contract import DefaultSessionVerifier, SessionVerifie
 from pgcompany.kernel.acl import record_shown_visibility_receipt
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
-from pgcompany.prompts import load_prompt_template
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.retrieval.session_tools import (
     execute_session_retrieval_tool,
     list_session_retrieval_tools,
+    update_cumulative_read_coverage,
 )
 from pgcompany.simulation.observe import observe
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
-
-_DEFAULT_SYSTEM_INSTRUCTIONS: str = load_prompt_template("agents/actor_org_rules").raw_markdown
-
-_INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    psycopg.Error,
-    OSError,
-    TimeoutError,
-    StaleEpochError,
-    CompanyNotWritableError,
-    CommandConflictError,
-    AuthorizationUnavailableError,
-    UnsupportedBranchError,
-)
 
 
 class SessionStateError(RuntimeError):
@@ -98,74 +104,6 @@ class EnvSession(Protocol):
     async def verify(self, contract: TaskContract) -> VerificationResult: ...
 
     async def release(self) -> None: ...
-
-
-def _format_static_prefix(
-    instructions: str,
-    actor: ActorIdentity,
-    visible_tools: tuple[ToolShellSpec, ...],
-) -> tuple[str, str]:
-    """Build deterministic Prefix-Cache-friendly static system prompt + its SHA-256 digest."""
-    tool_names = [t.exposed_name for t in visible_tools]
-    prefix_payload = {
-        "instructions": instructions,
-        "actor_id": actor.actor_id,
-        "actor_kind": actor.actor_kind,
-        "display_name": actor.display_name,
-        "role_title": actor.role_title,
-        "tools": [
-            {
-                "name": t.exposed_name,
-                "description": t.description,
-                "parameters_schema": t.parameters_schema,
-            }
-            for t in visible_tools
-        ],
-    }
-    digest = canonical_sha256(prefix_payload)
-    text = (
-        f"{instructions}\n"
-        f"Actor: {actor.display_name} ({actor.actor_id}, {actor.role_title or actor.actor_kind})\n"
-        f"Available tools: {', '.join(tool_names)}"
-    )
-    return text, digest
-
-
-def _extract_written_entity_ids(receipt: ToolExecutionReceipt) -> set[str]:
-    written: set[str] = set()
-    if receipt.status not in ("committed", "scheduled"):
-        return written
-    raw_vers = receipt.result.get("written_versions")
-    if isinstance(raw_vers, dict):
-        written.update(str(k) for k in raw_vers)
-    for key in ("entity_id", "meeting_id", "minutes_entity_id", "request_entity_id", "group_id"):
-        val = receipt.result.get(key)
-        if isinstance(val, str) and val:
-            written.add(val)
-    return written
-
-
-def _env_error_verification(check_id: str, message: str) -> VerificationResult:
-    return VerificationResult(
-        task_validity="valid",
-        execution_status="env_error",
-        outcome_passed=None,
-        outcome_score=None,
-        checks=(CheckDetail(check_id=check_id, category="policy", passed=False, message=message),),
-    )
-
-
-def _format_tool_receipt_text(receipt: ToolExecutionReceipt) -> str:
-    """Serialize structured tool receipt into canonical JSON for lossless trajectory logs."""
-    payload: dict[str, Any] = {
-        "status": receipt.status,
-        "message": receipt.message,
-    }
-    if receipt.error_code is not None:
-        payload["error_code"] = receipt.error_code
-    if receipt.result:
-        payload["result"] = receipt.result
-    return canonical_json_bytes(payload).decode("utf-8")
 
 
 class LocalEnvSession:
@@ -296,39 +234,18 @@ class LocalEnvSession:
         Model formatting errors never set ``_had_infra_error`` (attributed to model, not env).
         """
         anchor = self._require_active()
-        agent_turn = TurnRecord(
-            turn_index=len(self._turns),
-            producer="agent_generated",
-            role="assistant",
-            content_text=raw_text or raw_arguments_json,
+        agent_turn, env_turn = _build_parse_error_turns(
+            len(self._turns),
+            raw_text=raw_text,
             tool_name=tool_name,
-            tool_arguments=None,
+            raw_arguments_json=raw_arguments_json,
+            error_message=error_message,
             snapshot_seq=self._current_seq,
             at_sim_time=anchor.as_of,
             token_ids=token_ids,
             logprobs=logprobs,
         )
-        self._turns.append(agent_turn)
-        feedback_json = canonical_json_bytes(
-            {
-                "status": "parse_error",
-                "tool_name": tool_name,
-                "error": error_message,
-                "raw_arguments_json": raw_arguments_json,
-            }
-        ).decode("utf-8")
-        env_turn = TurnRecord(
-            turn_index=len(self._turns),
-            producer="env_returned",
-            role="tool",
-            content_text=feedback_json,
-            tool_name=tool_name,
-            tool_receipt=None,
-            infra_error=None,
-            snapshot_seq=self._current_seq,
-            at_sim_time=anchor.as_of,
-        )
-        self._turns.append(env_turn)
+        self._turns.extend((agent_turn, env_turn))
         return agent_turn, env_turn
 
     def terminate_episode_without_response(
@@ -343,35 +260,79 @@ class LocalEnvSession:
         a synthetic ``final_response`` (e.g. ``parse_error_exhausted`` or ``output_truncated``).
         """
         anchor = self._require_active()
-        if stop_reason is not None:
-            self._turns.append(
-                TurnRecord(
-                    turn_index=len(self._turns),
-                    producer="agent_generated",
-                    role="assistant",
-                    content_text="",
-                    snapshot_seq=self._current_seq,
-                    at_sim_time=anchor.as_of,
-                    token_ids=token_ids,
-                    logprobs=logprobs,
-                )
-            )
-        payload: dict[str, Any] = {"status": reason}
-        if stop_reason is not None:
-            payload["stop_reason"] = stop_reason
-        env_turn = TurnRecord(
-            turn_index=len(self._turns),
-            producer="env_returned",
-            role="tool",
-            content_text=canonical_json_bytes(payload).decode("utf-8"),
-            tool_receipt=None,
-            infra_error=None,
+        emitted = _build_terminate_without_response_turns(
+            len(self._turns),
+            reason=reason,
             snapshot_seq=self._current_seq,
             at_sim_time=anchor.as_of,
+            stop_reason=stop_reason,
+            token_ids=token_ids,
+            logprobs=logprobs,
         )
-        self._turns.append(env_turn)
+        self._turns.extend(emitted)
         self._done = True
-        return env_turn
+        return emitted[-1]
+
+    def merge_read_coverage(self, page: RecordPage) -> ReadCoverage:
+        """Merge a returned ``RecordPage`` into this episode's cumulative ``ReadCoverage``."""
+        self._require_active()
+        return update_cumulative_read_coverage(self._read_coverage, page)
+
+    def _maybe_record_shown_receipt(
+        self,
+        conn: psycopg.Connection[Any],
+        anchor: TaskAnchor,
+        receipt: ToolExecutionReceipt,
+    ) -> None:
+        if (
+            self._record_shown_receipts
+            and receipt.canonical_tool_name in ("read_record", "read_record_page")
+            and receipt.status == "committed"
+            and isinstance(receipt.result.get("entity_id"), str)
+            and isinstance(receipt.result.get("version"), int)
+            and isinstance(receipt.result.get("commit_seq"), int)
+        ):
+            record_shown_visibility_receipt(
+                conn,
+                company_id=anchor.company_id,
+                principal_id=anchor.principal_id,
+                entity_id=receipt.result["entity_id"],
+                version=receipt.result["version"],
+                at_sim_time=anchor.as_of,
+                commit_seq=receipt.result["commit_seq"],
+                branch=self._branch,
+            )
+
+    def record_audited_read_tool_call(
+        self,
+        *,
+        canonical_tool_name: str,
+        canonical_arguments: Mapping[str, Any],
+        receipt: ToolExecutionReceipt,
+        conn: psycopg.Connection[Any] | None = None,
+    ) -> tuple[TurnRecord, TurnRecord]:
+        """Record an out-of-band read tool call (e.g. ``/read_page`` / ``env_read_page``) into
+        session ``turns``, ``canonical_tool_calls`` (Leg-3d), and optional visibility receipts.
+        """
+        anchor = self._require_active()
+        if self._done:
+            raise SessionStateError(
+                "EnvSession episode has already terminated (done=True); call reset() first"
+            )
+        args_dict = dict(canonical_arguments)
+        self._canonical_tool_calls.append((canonical_tool_name, args_dict))
+        if conn is not None:
+            self._maybe_record_shown_receipt(conn, anchor, receipt)
+        agent_turn, env_turn = _build_audited_read_turns(
+            len(self._turns),
+            args_dict=args_dict,
+            receipt=receipt,
+            snapshot_seq=self._current_seq,
+            at_sim_time=anchor.as_of,
+            response_formatter=self._response_formatter,
+        )
+        self._turns.extend((agent_turn, env_turn))
+        return agent_turn, env_turn
 
     @property
     def turns(self) -> tuple[TurnRecord, ...]:
@@ -633,24 +594,7 @@ class LocalEnvSession:
                         if receipt.commit_seq == self._current_seq + 1:
                             self._current_seq = receipt.commit_seq
 
-                    if (
-                        self._record_shown_receipts
-                        and receipt.canonical_tool_name in ("read_record", "read_record_page")
-                        and receipt.status == "committed"
-                        and isinstance(receipt.result.get("entity_id"), str)
-                        and isinstance(receipt.result.get("version"), int)
-                        and isinstance(receipt.result.get("commit_seq"), int)
-                    ):
-                        record_shown_visibility_receipt(
-                            conn,
-                            company_id=anchor.company_id,
-                            principal_id=anchor.principal_id,
-                            entity_id=receipt.result["entity_id"],
-                            version=receipt.result["version"],
-                            at_sim_time=anchor.as_of,
-                            commit_seq=receipt.result["commit_seq"],
-                            branch=self._branch,
-                        )
+                    self._maybe_record_shown_receipt(conn, anchor, receipt)
 
                     if (
                         self._refresh_observation_on_write

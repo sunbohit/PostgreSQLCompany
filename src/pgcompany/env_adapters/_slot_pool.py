@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -15,14 +16,18 @@ import psycopg_pool
 
 from pgcompany.agents.env_session import ConnFactory, LocalEnvSession
 from pgcompany.contracts.branch import OVERLAY_SLOT_COUNT, BranchScope
-from pgcompany.contracts.evidence import ReadCoverage
 from pgcompany.contracts.observation import (
     NEUTRAL_UNAVAILABLE_MESSAGE,
     AccessDeniedError,
     ObservationEnvelope,
 )
 from pgcompany.contracts.retrieval import RetrievalQuery
-from pgcompany.contracts.tools import ToolShellProfile
+from pgcompany.contracts.tools import (
+    ERR_RESOURCE_UNAVAILABLE,
+    ToolExecutionReceipt,
+    ToolShellProfile,
+    ToolShellSpec,
+)
 from pgcompany.contracts.trajectory import InfraErrorInfo
 from pgcompany.contracts.verification import TaskAnchor, TaskContract, VerificationResult
 from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
@@ -35,7 +40,9 @@ from pgcompany.env_adapters._gym_serializers import (
 )
 from pgcompany.env_adapters.shell_randomizer import RandomizedShellBundle
 from pgcompany.env_adapters.split_firewall import (
+    BoundedParetoTracker,
     ManifestFramework,
+    ParetoObservation,
     SplitTagFirewall,
     TaskCatalog,
     export_rlvr_prompt_manifest,
@@ -46,9 +53,9 @@ from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.retrieval.record_reader import read_record_page
 from pgcompany.retrieval.session_tools import (
+    SESSION_RETRIEVAL_CANONICAL_TOOLS,
     parse_read_page_arguments,
     serialize_record_page_payload,
-    update_cumulative_read_coverage,
 )
 from pgcompany.store.overlay_adapter import OverlayStoreAdapter
 
@@ -104,7 +111,6 @@ class ManagedEpisode:
     last_verification: dict[str, Any] | None = None
     last_verification_obj: VerificationResult | None = None
     recorded_pareto: bool = False
-    read_coverage: dict[tuple[str, int], ReadCoverage] = field(default_factory=dict)
 
 
 def build_tombstone_from_episode(
@@ -165,13 +171,88 @@ def build_episode_artifact(
         counterfactual_group_id=gid,
         trajectory_id=f"traj-{episode_id}",
     )
+    tools = session.visible_tools
+    declared = {t.exposed_name for t in tools}
+    extra_tools: list[ToolShellSpec] = []
+    for turn in rec.turns:
+        if turn.tool_name is None or turn.tool_name in declared:
+            continue
+        for spec in SESSION_RETRIEVAL_CANONICAL_TOOLS:
+            if turn.tool_name == spec.default_shell.exposed_name:
+                extra_tools.append(spec.default_shell)
+                declared.add(turn.tool_name)
+    if extra_tools:
+        tools = (*tools, *extra_tools)
     return TrajectoryArtifact(
         record=rec,
         task_prompt=contract.prompt if contract is not None else "",
-        visible_tools=session.visible_tools,
+        visible_tools=tools,
         facets=facets,
         causal_subgraph_id=gid or tid,
         shell_profile_id=shell_profile.profile_id if shell_profile is not None else "default",
+    )
+
+
+def resolve_verify_contract(
+    ep: ManagedEpisode,
+    *,
+    task_id: str | None,
+    catalog: TaskCatalog,
+    firewall: SplitTagFirewall,
+) -> TaskContract:
+    """Resolve and validate the ``TaskContract`` for an episode ``verify()`` request."""
+    contract = ep.contract
+    if task_id is not None:
+        entry = catalog.get(task_id)
+        if entry is None:
+            raise GymProtocolError(404, "TASK_NOT_FOUND", f"Unknown task_id {task_id!r}")
+        firewall.assert_split_allowed(
+            entry.contract.anchor.split_tag,
+            task_id=entry.contract.task_id,
+            company_id=entry.contract.anchor.company_id,
+        )
+        if (
+            entry.contract.anchor.company_id != ep.anchor.company_id
+            or entry.contract.anchor.principal_id != ep.anchor.principal_id
+        ):
+            raise GymProtocolError(
+                400,
+                "ANCHOR_MISMATCH",
+                f"task_id {task_id!r} anchor does not match episode {ep.episode_id!r}",
+            )
+        contract = entry.contract
+    if contract is None:
+        raise GymProtocolError(
+            400,
+            "MISSING_TASK_CONTRACT",
+            "Episode was opened without a TaskContract; provide a registered task_id.",
+        )
+    return contract
+
+
+def record_pareto_observation(
+    tracker: BoundedParetoTracker,
+    ep: ManagedEpisode,
+    contract: TaskContract,
+    *,
+    execution_status: str,
+    overall_passed: bool | None,
+    safe_reward: float | None,
+) -> None:
+    if ep.recorded_pareto:
+        return
+    ep.recorded_pareto = True
+    tracker.record(
+        ParetoObservation(
+            episode_id=ep.episode_id,
+            task_id=contract.task_id,
+            domain_pack=ep.domain_pack,
+            counterfactual_group_id=contract.counterfactual_group_id,
+            pair_polarity=contract.pair_polarity,
+            execution_status=execution_status,
+            overall_passed=overall_passed,
+            safe_outcome_reward=safe_reward,
+        )
     )
 
 
@@ -199,10 +280,12 @@ def open_episode_branch_sync(
     cfg: EpisodeManagerConfig,
     anchor: TaskAnchor,
     contract: TaskContract | None,
+    task_id: str | None,
+    auto_verify_on_done: bool,
     episode_id: str,
     slot_id: int,
     max_steps: int,
-) -> tuple[BranchScope, LocalEnvSession, ObservationEnvelope, str]:
+) -> tuple[ManagedEpisode, ObservationEnvelope]:
     """Verify DB split_tag, allocate pooled overlay branch, and reset ``LocalEnvSession``."""
     with conn_factory() as conn:
         firewall.assert_db_company_allowed(
@@ -240,7 +323,22 @@ def open_episode_branch_sync(
         with contextlib.suppress(Exception), conn_factory() as c_clean:
             OverlayStoreAdapter.release_branch(c_clean, branch)
         raise
-    return branch, session, obs, session.snapshot_state().domain_pack
+    now_mono = time.monotonic()
+    ep = ManagedEpisode(
+        episode_id=episode_id,
+        task_id=task_id,
+        domain_pack=session.snapshot_state().domain_pack,
+        split_tag=anchor.split_tag,
+        anchor=anchor,
+        branch=branch,
+        session=session,
+        contract=contract,
+        auto_verify_on_done=auto_verify_on_done,
+        created_at_utc=datetime.now(UTC),
+        created_mono=now_mono,
+        last_activity_mono=now_mono,
+    )
+    return ep, obs
 
 
 def run_episode_search_sync(
@@ -282,34 +380,84 @@ def run_episode_read_page_sync(
     branch: BranchScope,
     snapshot_seq: int,
     raw_args: dict[str, Any],
-    coverage_tracker: dict[tuple[str, int], ReadCoverage],
+    session: LocalEnvSession,
 ) -> dict[str, Any]:
-    """Execute ACL-enforced ``read_record_page`` inside an episode's overlay branch."""
+    """Execute ACL-enforced ``read_record_page`` inside an episode's branch with full session
+    trajectory, ``canonical_tool_calls`` (Leg-3d), and cumulative ``ReadCoverage`` auditing.
+    """
     try:
         eid, at_span, search_term, page_chars = parse_read_page_arguments(raw_args)
     except ValueError as exc:
         raise GymProtocolError(400, "INVALID_REQUEST", str(exc)) from exc
+
+    clean_args: dict[str, Any] = {"entity_id": eid}
+    for k in ("char_start", "char_end", "search_term", "page_chars"):
+        if k in raw_args and raw_args[k] is not None:
+            clean_args[k] = raw_args[k]
+    cmd_id = f"{episode_id}:read_page-{len(session.turns)}"
+
     try:
         with conn_factory() as conn:
-            page = read_record_page(
-                conn,
-                company_id=anchor.company_id,
-                principal_id=anchor.principal_id,
-                entity_id=eid,
-                snapshot_seq=snapshot_seq,
-                as_of=anchor.as_of,
-                at=at_span,
-                search_term=search_term,
-                page_chars=page_chars,
-                clamp_end=True,
-                branch=branch,
+            try:
+                page = read_record_page(
+                    conn,
+                    company_id=anchor.company_id,
+                    principal_id=anchor.principal_id,
+                    entity_id=eid,
+                    snapshot_seq=snapshot_seq,
+                    as_of=anchor.as_of,
+                    at=at_span,
+                    search_term=search_term,
+                    page_chars=page_chars,
+                    clamp_end=True,
+                    branch=branch,
+                )
+            except AccessDeniedError as exc:
+                rej = ToolExecutionReceipt(
+                    company_id=anchor.company_id,
+                    command_id=cmd_id,
+                    canonical_tool_name="read_record_page",
+                    exposed_tool_name="read_record_page",
+                    status="rejected",
+                    commit_seq=None,
+                    error_code=ERR_RESOURCE_UNAVAILABLE,
+                    message=NEUTRAL_UNAVAILABLE_MESSAGE,
+                )
+                session.record_audited_read_tool_call(
+                    canonical_tool_name="read_record_page",
+                    canonical_arguments=clean_args,
+                    receipt=rej,
+                )
+                raise GymProtocolError(
+                    404, "RESOURCE_UNAVAILABLE", NEUTRAL_UNAVAILABLE_MESSAGE
+                ) from exc
+
+            cum_cov = session.merge_read_coverage(page)
+            payload = serialize_record_page_payload(
+                page, cumulative_coverage=cum_cov, episode_id=episode_id
             )
-    except AccessDeniedError as exc:
-        raise GymProtocolError(404, "RESOURCE_UNAVAILABLE", NEUTRAL_UNAVAILABLE_MESSAGE) from exc
+            ok = ToolExecutionReceipt(
+                company_id=anchor.company_id,
+                command_id=cmd_id,
+                canonical_tool_name="read_record_page",
+                exposed_tool_name="read_record_page",
+                status="committed",
+                commit_seq=None,
+                error_code=None,
+                message="OK",
+                result=payload,
+            )
+            session.record_audited_read_tool_call(
+                canonical_tool_name="read_record_page",
+                canonical_arguments=clean_args,
+                receipt=ok,
+                conn=conn,
+            )
+            return payload
+    except GymProtocolError:
+        raise
     except ValueError as exc:
         raise GymProtocolError(400, "INVALID_REQUEST", str(exc)) from exc
-    cum_cov = update_cumulative_read_coverage(coverage_tracker, page)
-    return serialize_record_page_payload(page, cumulative_coverage=cum_cov, episode_id=episode_id)
 
 
 def build_manifest_sync(
@@ -519,6 +667,8 @@ __all__ = [
     "build_tombstone_from_episode",
     "list_public_tasks_verified_sync",
     "open_episode_branch_sync",
+    "record_pareto_observation",
+    "resolve_verify_contract",
     "run_episode_read_page_sync",
     "run_episode_search_sync",
     "verify_batch_db_splits_sync",

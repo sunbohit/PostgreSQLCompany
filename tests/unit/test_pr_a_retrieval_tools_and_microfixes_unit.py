@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import UTC, datetime
+from typing import Any, cast
 
 import pytest
 
 from pgcompany.contracts.evidence import ReadCoverage, RecordPage
 from pgcompany.contracts.retrieval import CharSpan
+from pgcompany.contracts.tools import ERR_INVALID_ARGUMENTS, ToolCallRequest
 from pgcompany.contracts.trajectory import SessionStateSnapshot
 from pgcompany.contracts.verification import TaskAnchor, TaskContract
 from pgcompany.domains import build_default_registry
@@ -21,7 +23,9 @@ from pgcompany.env_adapters import (
 from pgcompany.env_adapters.mcp_gateway import _LIFECYCLE_TOOL_SPECS
 from pgcompany.evaluation._verifier_guards import _extract_probe_targets
 from pgcompany.evaluation.quality_facets import run_blind_no_tool_probe
+from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.retrieval.session_tools import (
+    execute_session_retrieval_tool,
     parse_read_page_arguments,
     serialize_record_page_payload,
     update_cumulative_read_coverage,
@@ -82,12 +86,14 @@ def test_session_tools_arg_validation_cumulative_coverage_and_leg3d_probe() -> N
     )
     assert eid2 == "doc:1" and span2 == CharSpan(4000, 7000) and term2 is None and pchars2 == 3000
 
-    # Strict rejection of malformed / boolean / conflicting arguments
+    # Strict rejection of malformed / boolean / empty-span / conflicting arguments
     for bad in (
         {"entity_id": ""},
         {"entity_id": "doc:1", "char_start": True},
         {"entity_id": "doc:1", "char_start": -1},
         {"entity_id": "doc:1", "char_end": 100},
+        {"entity_id": "doc:1", "char_start": 0, "char_end": 0},
+        {"entity_id": "doc:1", "char_start": 500, "char_end": 500},
         {"entity_id": "doc:1", "char_start": 500, "char_end": 100},
         {"entity_id": "doc:1", "char_start": 0, "search_term": "foo"},
         {"entity_id": "doc:1", "page_chars": 0},
@@ -95,6 +101,32 @@ def test_session_tools_arg_validation_cumulative_coverage_and_leg3d_probe() -> N
     ):
         with pytest.raises(ValueError):
             parse_read_page_arguments(bad)
+
+    # Probe A2 (P2-2): execute_session_retrieval_tool enforces additionalProperties=False
+    t_now = datetime(2026, 10, 5, 14, 30, tzinfo=UTC)
+    dummy_cid = uuid.uuid4()
+    ret = PgHybridRetriever(allow_cache_write=False)
+    for tname, bad_args in (
+        ("search_records", {"query_text": "hello", "bogus_key": 123}),
+        ("read_record_page", {"entity_id": "doc:1", "bogus_key": True}),
+    ):
+        rec = execute_session_retrieval_tool(
+            cast(Any, object()),
+            ToolCallRequest(
+                company_id=dummy_cid,
+                command_id="cmd-unknown",
+                worker_epoch=1,
+                actor_id="actor:emp_00",
+                observed_seq=1,
+                as_of=t_now,
+                tool_name=tname,
+                arguments=bad_args,
+            ),
+            retriever=ret,
+        )
+        assert rec is not None and rec.status == "rejected"
+        assert rec.error_code == ERR_INVALID_ARGUMENTS
+        assert "bogus_key" in rec.message
 
     # Cumulative ReadCoverage merges contiguous pages -> 'full', keeps gaps partial & splits vers
     t0 = datetime(2026, 10, 5, 14, 30, tzinfo=UTC)

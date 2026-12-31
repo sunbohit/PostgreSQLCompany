@@ -151,7 +151,14 @@ def test_tcp2_acceptance_1_openenv_http_ws_and_mcp_http_stdio_full_loop(
                     assert len(r0["metadata"]["visible_tools"]) >= 5
 
                     # Execute golden write tool calls with token_ids & logprobs passthrough
+                    searched = False
                     for prop in write_case.golden_actions:
+                        if prop.proposal_kind == "final_response" and not searched:
+                            s_hits = await client.search(
+                                ep_id, comp.anchors.temporal_topic, limit=5
+                            )
+                            assert s_hits["episode_id"] == ep_id
+                            searched = True
                         act: dict[str, Any] = {
                             "proposal_kind": prop.proposal_kind,
                             "content_text": prop.content_text,
@@ -165,9 +172,7 @@ def test_tcp2_acceptance_1_openenv_http_ws_and_mcp_http_stdio_full_loop(
                         assert st_out["infra_error"] is None
                         assert st_out["metadata"]["prefix_sha256"] == prefix_0
                         assert st_out["metadata"]["token_ids_recorded"] == 3
-
-                    s_hits = await client.search(ep_id, comp.anchors.temporal_topic, limit=5)
-                    assert s_hits["episode_id"] == ep_id
+                    assert searched
 
                     ep_state = await client.state(ep_id)
                     assert ep_state["prefix_sha256"] == prefix_0
