@@ -108,8 +108,10 @@ uv run --extra llm pgcompany-llm-probe primary_reasoning --config my-llm.yaml --
 模拟时需要传入 `--llm-config`，显式确认调用，并将费用和 Token 上限**都设为正数**。若省略 `--dsn` 和 `--config`，模拟会使用 `--llm-config` 中的应用连接。
 
 ```bash
-uv run --extra llm pgcompany-create --mode simulate --days 2 --llm-config my-llm.yaml --confirm-live --max-usd 5 --max-tokens 500000 --json
+uv run --extra llm pgcompany-create --mode simulate --days 2 --llm-config my-llm.yaml --confirm-live --max-usd 5 --max-tokens 500000 --max-concurrency 12 --cached-token-weight 0.1 --json
 ```
+
+若因限流熔断或进程崩溃中断，可传 `--resume --company-id <uuid>` 断点续跑（自动同步库内 `current_epoch` 并恢复 `in_flight` 事件）。真实模型模拟还支持 `--role-routing <selector>:<value>=<llm_role>`（可重复）、`--max-barrier-retries`、`--max-read-rounds`（默认 `4`）、`--max-cooldown-wait-s` 与 `--strict-raw-tokens`。
 
 若要比较模型表现，请改用[诊断套件](../benchmarks.md#diagnostics)：
 

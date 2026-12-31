@@ -37,7 +37,7 @@ from uuid import UUID
 
 import psycopg
 
-from pgcompany.contracts.llm import LLMError
+from pgcompany.contracts.llm import LLMError, LLMRateLimitError
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.contracts.simulation import (
     PHASE_DECISION,
@@ -46,6 +46,7 @@ from pgcompany.contracts.simulation import (
     BarrierFailureDisclosure,
     BarrierOutcome,
     BarrierProposal,
+    BarrierRateLimitPolicy,
     BarrierTimeoutHaltError,
     BarrierTimeoutPolicy,
     MissingRateCircuitBreakerError,
@@ -69,12 +70,16 @@ from pgcompany.store import bootstrap_repo, sim_queue_repo
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
 
 
-def _classify_proposal_exception(exc: BaseException) -> tuple[str, str, bool]:
+def _classify_proposal_exception(
+    exc: BaseException,
+) -> tuple[str, str, bool, bool, float | None]:
+    if isinstance(exc, LLMRateLimitError):
+        return type(exc).__name__, str(exc), True, True, exc.retry_after_seconds
     if isinstance(exc, LLMError):
-        return type(exc).__name__, str(exc), exc.retryable
+        return type(exc).__name__, str(exc), exc.retryable, False, exc.retry_after_seconds
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-        return "BarrierProposalTimeoutError", str(exc) or "Proposal timed out", True
-    return type(exc).__name__, str(exc), False
+        return "BarrierProposalTimeoutError", str(exc) or "Proposal timed out", True, False, None
+    return type(exc).__name__, str(exc), False, False, None
 
 
 class DecisionBarrier:
@@ -89,7 +94,9 @@ class DecisionBarrier:
         registry: DomainPackRegistry,
         decider: BarrierDecider,
         timeout_policy: BarrierTimeoutPolicy = "halt",
+        rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
         proposal_timeout_seconds: float | None = None,
+        min_proposal_timeout_seconds: float | None = None,
         max_concurrency: int = 16,
         max_missing_rate: float = 0.25,
         min_samples_for_missing_breaker: int = 4,
@@ -102,8 +109,22 @@ class DecisionBarrier:
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("DecisionBarrier.max_concurrency must be >= 1")
+        if rate_limit_policy != "retry_then_halt":
+            raise ValueError(
+                f"Unsupported rate_limit_policy={rate_limit_policy!r}; expected 'retry_then_halt'"
+            )
         if proposal_timeout_seconds is not None and proposal_timeout_seconds <= 0.0:
             raise ValueError("DecisionBarrier.proposal_timeout_seconds must be > 0")
+        if (
+            proposal_timeout_seconds is not None
+            and min_proposal_timeout_seconds is not None
+            and proposal_timeout_seconds < min_proposal_timeout_seconds
+        ):
+            raise ValueError(
+                f"proposal_timeout_seconds ({proposal_timeout_seconds:.1f}s) is smaller than "
+                f"LLM provider total_request_timeout_seconds ({min_proposal_timeout_seconds:.1f}s) "
+                "and would prematurely kill in-flight 429 cooldown waits"
+            )
         if not (0.0 <= max_missing_rate <= 1.0):
             raise ValueError("DecisionBarrier.max_missing_rate must be in [0.0, 1.0]")
         self._conn_factory = conn_factory
@@ -112,6 +133,7 @@ class DecisionBarrier:
         self._registry = registry
         self._decider = decider
         self._timeout_policy = timeout_policy
+        self._rate_limit_policy: BarrierRateLimitPolicy = rate_limit_policy
         self._proposal_timeout_seconds = proposal_timeout_seconds
         self._max_concurrency = max_concurrency
         self._max_missing_rate = max_missing_rate
@@ -289,7 +311,9 @@ class DecisionBarrier:
             if isinstance(outcome, BaseException):
                 if isinstance(outcome, (KeyboardInterrupt, SystemExit)):
                     raise outcome
-                err_type, msg, retryable = _classify_proposal_exception(outcome)
+                err_type, msg, retryable, is_rate_limit, retry_after = _classify_proposal_exception(
+                    outcome
+                )
                 disclosures.append(
                     BarrierFailureDisclosure(
                         reserved_seq=ctx.event.reserved_seq,
@@ -299,6 +323,8 @@ class DecisionBarrier:
                         message=msg,
                         retryable=retryable,
                         at_sim_time=barrier_time,
+                        is_rate_limit=is_rate_limit,
+                        retry_after_seconds=retry_after,
                     )
                 )
             else:
@@ -474,7 +500,10 @@ class DecisionBarrier:
             barrier_time, claimed, contexts
         )
 
-        if disclosures and self._timeout_policy == "halt":
+        # TC-27: HTTP 429 rate limits ALWAYS revert & halt/retry (NEVER written as business
+        # status='missed' even when timeout_policy='skip_with_disclosure'!).
+        has_rate_limit = any(d.is_rate_limit for d in disclosures)
+        if disclosures and (has_rate_limit or self._timeout_policy == "halt"):
             self._revert_halted_barrier(claimed)
             on_reverted = getattr(self._decider, "on_barrier_reverted", None)
             if callable(on_reverted):

@@ -121,6 +121,8 @@ class BudgetConfig(_StrictModel):
     mode: Literal["stub_zero_cost", "live_llm"] = "stub_zero_cost"
     max_usd_per_company: float | None = Field(default=0.0, ge=0.0)
     max_tokens_per_company: int | None = Field(default=0, ge=0)
+    cached_token_weight: float = Field(default=0.1, ge=0.0, le=1.0)
+    strict_raw_tokens: bool = False
 
     @model_validator(mode="after")
     def _validate_live_llm_caps(self) -> BudgetConfig:

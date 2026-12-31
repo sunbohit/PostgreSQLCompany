@@ -411,6 +411,8 @@ def test_p1_4_and_p2_2_shared_deployment_cooldown_multihop_dag_hist_buckets_and_
             assert sleeps == [pytest.approx(0.375)]  # jittered 503 backoff, ZERO 4s 429 sleep!
 
             # Sibling profile hop_a_sibling shares (cloud_chat, shared-deploy-v1) cooldown!
+            # Under TC-27, tight max_cooldown_wait_s=0.0 fails fast with zero wire hit, while
+            # default wait_for_cooldown=True waits out the shared cooldown cleanly.
             assert reg.retry_middleware.cooldown_remaining("hop_a_sibling") > 0.0
             prev_len = len(seen_chat_bodies)
             with pytest.raises(LLMRateLimitError, match="cooling down"):
@@ -418,6 +420,7 @@ def test_p1_4_and_p2_2_shared_deployment_cooldown_multihop_dag_hist_buckets_and_
                     LLMRequest(
                         profile_id="hop_a_sibling",
                         company_id=co_id,
+                        max_cooldown_wait_s=0.0,
                         messages=(LLMMessage(role="user", content="blocked"),),
                     )
                 )

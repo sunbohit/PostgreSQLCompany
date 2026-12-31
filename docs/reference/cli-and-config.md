@@ -108,8 +108,10 @@ uv run --extra llm pgcompany-llm-probe primary_reasoning --config my-llm.yaml --
 For a simulation, supply `--llm-config`, explicit confirmation and positive limits for **both** spend and tokens. Without `--dsn` or `--config`, the simulation uses the pooled connection in `--llm-config`.
 
 ```bash
-uv run --extra llm pgcompany-create --mode simulate --days 2 --llm-config my-llm.yaml --confirm-live --max-usd 5 --max-tokens 500000 --json
+uv run --extra llm pgcompany-create --mode simulate --days 2 --llm-config my-llm.yaml --confirm-live --max-usd 5 --max-tokens 500000 --max-concurrency 12 --cached-token-weight 0.1 --json
 ```
+
+To resume an existing company after a rate-limit halt or crash (automatically recovering `in_flight` events and syncing the database `current_epoch`), pass `--resume --company-id <uuid>`. Live runs also support `--role-routing <selector>:<value>=<llm_role>` (repeatable), `--max-barrier-retries`, `--max-read-rounds` (default `4`), `--max-cooldown-wait-s`, and `--strict-raw-tokens`.
 
 For a model comparison, use the [diagnostic harness](../benchmarks.md#diagnostics) instead:
 

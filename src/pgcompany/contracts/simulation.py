@@ -24,6 +24,7 @@ VALID_PHASES: tuple[int, ...] = (PHASE_DELIVERY, PHASE_DECISION, PHASE_EXTERNAL)
 
 SimEventStatus = Literal["pending", "in_flight", "done", "missed"]
 BarrierTimeoutPolicy = Literal["halt", "skip_with_disclosure"]
+BarrierRateLimitPolicy = Literal["retry_then_halt"]
 SchedulerStopReason = Literal[
     "queue_empty",
     "horizon_reached",
@@ -190,6 +191,46 @@ class BarrierProposal:
 
 
 @dataclass(frozen=True)
+class RoleRoutingRule:
+    """Declarative rule mapping an actor to a configured LLM role (TC-27).
+
+    Evaluated in declaration order; matches when ANY configured selector matches the actor
+    (``actor_ids``, ``capabilities``, ``departments``, or case-insensitive ``role_titles``
+    substring/exact match).
+    """
+
+    llm_role: str
+    actor_ids: tuple[str, ...] = ()
+    capabilities: tuple[str, ...] = ()
+    departments: tuple[str, ...] = ()
+    role_titles: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.llm_role, str) or not self.llm_role.strip():
+            raise ValueError("RoleRoutingRule.llm_role must be a non-empty string")
+        if not (self.actor_ids or self.capabilities or self.departments or self.role_titles):
+            raise ValueError(
+                "RoleRoutingRule requires at least one selector "
+                "(actor_ids, capabilities, departments, or role_titles)"
+            )
+
+    def matches(self, actor: ActorIdentity) -> bool:
+        if self.actor_ids and actor.actor_id in self.actor_ids:
+            return True
+        if self.capabilities and (actor.capabilities() & set(self.capabilities)):
+            return True
+        dept = str(actor.profile.get("department") or "").strip().lower()
+        if self.departments and dept and dept in {d.strip().lower() for d in self.departments}:
+            return True
+        title = actor.role_title.strip().lower()
+        return bool(
+            self.role_titles
+            and title
+            and any(t.strip().lower() in title for t in self.role_titles if t.strip())
+        )
+
+
+@dataclass(frozen=True)
 class BarrierFailureDisclosure:
     """Explicit infrastructure/timeout disclosure (NEVER disguised as actor personality)."""
 
@@ -200,6 +241,8 @@ class BarrierFailureDisclosure:
     message: str
     retryable: bool
     at_sim_time: datetime
+    is_rate_limit: bool = False
+    retry_after_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +302,7 @@ class SchedulerRunResult:
     missing_rate: float
     stop_reason: SchedulerStopReason
     steps: tuple[StepTimestampResult, ...] = field(default_factory=tuple)
+    barrier_retries: int = 0
 
 
 __all__ = [
@@ -273,11 +317,13 @@ __all__ = [
     "BarrierOrderingError",
     "BarrierOutcome",
     "BarrierProposal",
+    "BarrierRateLimitPolicy",
     "BarrierTimeoutHaltError",
     "BarrierTimeoutPolicy",
     "ClockRegressionError",
     "MissingRateCircuitBreakerError",
     "ReservationRecord",
+    "RoleRoutingRule",
     "SchedulerRunResult",
     "SchedulerStopReason",
     "SimEvent",

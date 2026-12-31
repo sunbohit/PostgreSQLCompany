@@ -42,6 +42,10 @@ logger = logging.getLogger("pgcompany.llm")
 ClockFn = Callable[[], float]
 JitterFn = Callable[[float], float]
 
+# Independent OS-backed RNG strictly isolated from Python's global ``random`` state and
+# enterprise ``NamedRNGRegistry`` streams (network retries MUST NEVER perturb business RNG!).
+_SYSTEM_RNG = random.SystemRandom()
+
 # 12-bucket logarithmic latency bounds (ms) matching llm_usage_buckets.latency_hist_12
 LATENCY_BUCKET_BOUNDS_MS: tuple[float, ...] = (
     50.0,
@@ -59,10 +63,17 @@ LATENCY_BUCKET_BOUNDS_MS: tuple[float, ...] = (
 
 
 def default_jitter(delay_seconds: float) -> float:
-    """Equal jitter ``[0.5 * d, 1.0 * d]`` to prevent synchronized retry thundering herds."""
+    """Equal jitter ``[0.5 * d, 1.0 * d]`` via independent ``SystemRandom``."""
     if delay_seconds <= 0.0:
         return 0.0
-    return delay_seconds * (0.5 + 0.5 * random.random())  # noqa: S311
+    return delay_seconds * (0.5 + 0.5 * _SYSTEM_RNG.random())
+
+
+def system_jitter_uniform(low: float, high: float) -> float:
+    """Uniform jitter in ``[low, high]`` via independent ``SystemRandom``."""
+    if high <= low:
+        return max(0.0, low)
+    return _SYSTEM_RNG.uniform(low, high)
 
 
 def latency_bucket_index(latency_ms: float) -> int:
@@ -115,11 +126,17 @@ class CooldownTracker:
 class _CompanySpend:
     usd: float = 0.0
     tokens: int = 0
+    raw_tokens: int = 0
     calls: int = 0
 
 
 class CompanyBudgetLedger:
-    """Concurrency-safe per-company USD & token spend ledger enforcing ``OQ-03`` hard caps."""
+    """Concurrency-safe per-company USD & token spend ledger enforcing ``OQ-03`` hard caps.
+
+    By default discounts cached input tokens by ``cached_token_weight`` (default ``0.1``) so
+    high KV-Cache hit rates (85%–93%) do not prematurely trip ``max_tokens_per_company`` while
+    USD spend is still tiny; set ``strict_raw_tokens=True`` to bill raw ``total_tokens``.
+    """
 
     def __init__(
         self,
@@ -127,10 +144,18 @@ class CompanyBudgetLedger:
         max_usd_per_company: float | None = None,
         max_tokens_per_company: int | None = None,
         live_allowed: bool = True,
+        cached_token_weight: float = 0.1,
+        strict_raw_tokens: bool = False,
     ) -> None:
+        if not (0.0 <= cached_token_weight <= 1.0):
+            raise ValueError(
+                f"cached_token_weight must be in [0.0, 1.0], got {cached_token_weight!r}"
+            )
         self._max_usd = max_usd_per_company
         self._max_tokens = max_tokens_per_company
         self._live_allowed = live_allowed
+        self._cached_token_weight = float(cached_token_weight)
+        self._strict_raw_tokens = bool(strict_raw_tokens)
         self._lock = threading.Lock()
         self._spent: dict[UUID | None, _CompanySpend] = {}
 
@@ -138,26 +163,48 @@ class CompanyBudgetLedger:
     def live_allowed(self) -> bool:
         return self._live_allowed
 
+    @property
+    def cached_token_weight(self) -> float:
+        return self._cached_token_weight
+
+    @property
+    def strict_raw_tokens(self) -> bool:
+        return self._strict_raw_tokens
+
     @classmethod
     def from_budget_config(cls, cfg: BudgetConfig | None) -> CompanyBudgetLedger:
         if cfg is None:
             return cls(max_usd_per_company=None, max_tokens_per_company=None, live_allowed=True)
         if cfg.mode == "stub_zero_cost":
             # Fail-closed: stub_zero_cost MUST block all live model calls (never unlimited!).
-            return cls(max_usd_per_company=0.0, max_tokens_per_company=0, live_allowed=False)
+            return cls(
+                max_usd_per_company=0.0,
+                max_tokens_per_company=0,
+                live_allowed=False,
+                cached_token_weight=cfg.cached_token_weight,
+                strict_raw_tokens=cfg.strict_raw_tokens,
+            )
         return cls(
             max_usd_per_company=cfg.max_usd_per_company,
             max_tokens_per_company=cfg.max_tokens_per_company,
             live_allowed=True,
+            cached_token_weight=cfg.cached_token_weight,
+            strict_raw_tokens=cfg.strict_raw_tokens,
         )
 
     def get_spend(self, company_id: UUID | None) -> tuple[float, int, int]:
-        """Return ``(usd, tokens, calls)`` spent for ``company_id``."""
+        """Return ``(usd, effective_billed_tokens, calls)`` spent for ``company_id``."""
         with self._lock:
             s = self._spent.get(company_id)
             if s is None:
                 return 0.0, 0, 0
             return s.usd, s.tokens, s.calls
+
+    def get_raw_tokens(self, company_id: UUID | None) -> int:
+        """Return raw un-discounted ``total_tokens`` observed for ``company_id``."""
+        with self._lock:
+            s = self._spent.get(company_id)
+            return 0 if s is None else s.raw_tokens
 
     def check_pre_call(
         self,
@@ -207,10 +254,15 @@ class CompanyBudgetLedger:
         provider_id: str | None = None,
         profile_id: str | None = None,
     ) -> None:
+        billed_tokens = usage.effective_billed_tokens(
+            cached_token_weight=self._cached_token_weight,
+            strict_raw_tokens=self._strict_raw_tokens,
+        )
         with self._lock:
             s = self._spent.setdefault(company_id, _CompanySpend())
             s.usd = round(s.usd + usage.estimated_cost_usd, 8)
-            s.tokens += usage.total_tokens
+            s.tokens += billed_tokens
+            s.raw_tokens += usage.total_tokens
             s.calls += 1
             if self._max_usd is not None and s.usd > self._max_usd:
                 raise LLMBudgetExceededError(

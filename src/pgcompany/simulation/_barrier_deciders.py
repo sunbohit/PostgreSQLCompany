@@ -41,9 +41,10 @@ from pgcompany.contracts.simulation import (
     BarrierDecisionContext,
     BarrierProposal,
     ReservationRecord,
+    RoleRoutingRule,
     SimEvent,
 )
-from pgcompany.contracts.tools import ToolExecutionReceipt
+from pgcompany.contracts.tools import ActorIdentity, ToolExecutionReceipt
 from pgcompany.contracts.trajectory import ActionProposal, WaitReason
 from pgcompany.prompts import render_prompt
 from pgcompany.simulation.local_clock import ActorLocalClock
@@ -217,13 +218,15 @@ class LLMBarrierDecider:
         prompt_override_dir: str | Path | None = None,
         async_compactor: LLMBackedCompactor | None = None,
         max_dialog_chars: int = 16_000,
-        max_read_rounds: int = 2,
+        max_read_rounds: int = 4,
+        role_routing: Sequence[RoleRoutingRule] = (),
     ) -> None:
         if max_read_rounds < 0:
             raise ValueError("LLMBarrierDecider.max_read_rounds must be >= 0")
         self._provider = provider
         self._role = role
         self._profile_id = profile_id
+        self._role_routing: tuple[RoleRoutingRule, ...] = tuple(role_routing)
         self._caller_family = caller_family
         self._max_output_tokens = max_output_tokens
         self._temperature = temperature
@@ -237,6 +240,16 @@ class LLMBarrierDecider:
         self._histories: dict[tuple[UUID, str], list[LLMMessage]] = {}
         self._turn_counts: dict[tuple[UUID, str], int] = {}
         self._pending_turns: dict[str, _PendingActorTurn] = {}
+
+    def resolve_role_for_actor(self, actor: ActorIdentity | None) -> str | None:
+        """Select the LLM logical role for ``actor`` using ``role_routing`` rules."""
+        if self._profile_id is not None:
+            return None
+        if actor is not None:
+            for rule in self._role_routing:
+                if rule.matches(actor):
+                    return rule.llm_role
+        return self._role
 
     def _get_builder(self, ctx: BarrierDecisionContext) -> HierarchicalContextBuilder:
         key = (ctx.company_id, ctx.actor_id)
@@ -356,12 +369,13 @@ class LLMBarrierDecider:
         resp = None
         valid_calls: tuple[LLMToolCall, ...] = ()
 
+        effective_role = self.resolve_role_for_actor(ctx.actor)
         for read_round in range(self._max_read_rounds + 1):
             req = LLMRequest(
                 messages=tuple(turn_messages),
                 system_prefix=builder.static_prefix.system_text,
                 tools=builder.static_prefix.tools,
-                role=self._role if self._profile_id is None else None,
+                role=effective_role,
                 profile_id=self._profile_id,
                 company_id=ctx.company_id,
                 caller_family=self._caller_family,

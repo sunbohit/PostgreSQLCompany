@@ -38,6 +38,7 @@ from pgcompany.llm.drivers import (
     get_chat_driver,
 )
 from pgcompany.llm.middleware import (
+    AIMDConcurrencyController,
     ClockFn,
     CompanyBudgetGuardMiddleware,
     CompanyBudgetLedger,
@@ -47,9 +48,12 @@ from pgcompany.llm.middleware import (
     ProfileExecutor,
     RetryCooldownMiddleware,
     SleepFn,
+    StaggerFn,
+    SyncProfileExecutor,
     SyncSleepFn,
     UsageAndAuditMiddleware,
     UsageHistogramCollector,
+    default_cooldown_stagger,
     default_jitter,
 )
 
@@ -298,11 +302,16 @@ class LLMRegistry:
         transport: httpx.AsyncBaseTransport | None = None,
         sync_transport: httpx.BaseTransport | None = None,
         profile_executor: ProfileExecutor | None = None,
+        sync_profile_executor: SyncProfileExecutor | None = None,
         audit_hook: LLMAuditHook | None = None,
         clock: ClockFn | None = None,
         sleeper: SleepFn | None = None,
         sync_sleeper: SyncSleepFn | None = None,
         jitter_fn: JitterFn = default_jitter,
+        stagger_fn: StaggerFn = default_cooldown_stagger,
+        aimd_max_concurrency: int = 16,
+        aimd_recovery_successes: int = 3,
+        max_cooldown_wait_s: float | None = None,
         source_id: str = "local",
     ) -> None:
         # Fail-closed at construction time: verify every completion dialect is registered!
@@ -355,6 +364,11 @@ class LLMRegistry:
         self.budget_ledger = CompanyBudgetLedger.from_budget_config(budget_cfg)
         self.usage_collector = UsageHistogramCollector(source_id=source_id)
         self.cooldown_tracker = CooldownTracker(clock=eff_clock)
+        self.aimd_controller = AIMDConcurrencyController(
+            max_limit=aimd_max_concurrency,
+            recovery_successes=aimd_recovery_successes,
+            stagger_fn=stagger_fn,
+        )
 
         wire: ProfileExecutor = (
             profile_executor
@@ -367,6 +381,7 @@ class LLMRegistry:
             collector=self.usage_collector,
             audit_hook=audit_hook,
             clock=eff_clock,
+            sync_inner=sync_profile_executor,
         )
         retry_kwargs: dict[str, Any] = {
             "llm_cfg": llm_cfg,
@@ -375,6 +390,9 @@ class LLMRegistry:
             "audit_hook": audit_hook,
             "clock": eff_clock,
             "jitter_fn": jitter_fn,
+            "aimd": self.aimd_controller,
+            "max_cooldown_wait_s": max_cooldown_wait_s,
+            "sync_inner": audited if sync_profile_executor is not None else None,
         }
         if sleeper is not None:
             retry_kwargs["sleeper"] = sleeper
@@ -398,11 +416,16 @@ class LLMRegistry:
         transport: httpx.AsyncBaseTransport | None = None,
         sync_transport: httpx.BaseTransport | None = None,
         profile_executor: ProfileExecutor | None = None,
+        sync_profile_executor: SyncProfileExecutor | None = None,
         audit_hook: LLMAuditHook | None = None,
         clock: ClockFn | None = None,
         sleeper: SleepFn | None = None,
         sync_sleeper: SyncSleepFn | None = None,
         jitter_fn: JitterFn = default_jitter,
+        stagger_fn: StaggerFn = default_cooldown_stagger,
+        aimd_max_concurrency: int = 16,
+        aimd_recovery_successes: int = 3,
+        max_cooldown_wait_s: float | None = None,
     ) -> LLMRegistry:
         if app_cfg.budget.mode == "stub_zero_cost":
             raise LLMBudgetExceededError(
@@ -419,11 +442,16 @@ class LLMRegistry:
             transport=transport,
             sync_transport=sync_transport,
             profile_executor=profile_executor,
+            sync_profile_executor=sync_profile_executor,
             audit_hook=audit_hook,
             clock=clock,
             sleeper=sleeper,
             sync_sleeper=sync_sleeper,
             jitter_fn=jitter_fn,
+            stagger_fn=stagger_fn,
+            aimd_max_concurrency=aimd_max_concurrency,
+            aimd_recovery_successes=aimd_recovery_successes,
+            max_cooldown_wait_s=max_cooldown_wait_s,
         )
 
     @property

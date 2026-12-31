@@ -97,6 +97,7 @@ class LLMProviderConfig(_StrictLLMModel):
     extra_headers: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
     total_request_timeout_seconds: float = Field(default=120.0, gt=0.0, le=1_800.0)
+    max_cooldown_wait_seconds: float = Field(default=120.0, ge=0.0, le=1_800.0)
     max_retries: int = Field(default=2, ge=0, le=10)
     auth: LLMAuthConfig = Field(default_factory=LLMAuthConfig)
 

@@ -22,12 +22,16 @@ from pgcompany.llm.drivers import (
 )
 from pgcompany.llm.middleware import (
     LATENCY_BUCKET_BOUNDS_MS,
+    AIMDConcurrencyController,
+    AIMDLease,
+    AIMDStateSnapshot,
     CompanyBudgetGuardMiddleware,
     CompanyBudgetLedger,
     CooldownTracker,
     PinAndFallbackMiddleware,
     ProfileExecutor,
     RetryCooldownMiddleware,
+    SyncProfileExecutor,
     UsageAndAuditMiddleware,
     UsageBucketSnapshot,
     UsageHistogramCollector,
@@ -45,6 +49,9 @@ from pgcompany.llm.registry import (
 
 __all__ = [
     "LATENCY_BUCKET_BOUNDS_MS",
+    "AIMDConcurrencyController",
+    "AIMDLease",
+    "AIMDStateSnapshot",
     "AsyncHTTPEmbeddingProvider",
     "AsyncHTTPRerankProvider",
     "AuthProvider",
@@ -62,6 +69,7 @@ __all__ = [
     "ProfileExecutor",
     "RetryCooldownMiddleware",
     "SecretStr",
+    "SyncProfileExecutor",
     "UsageAndAuditMiddleware",
     "UsageBucketSnapshot",
     "UsageHistogramCollector",

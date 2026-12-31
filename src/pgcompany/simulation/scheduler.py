@@ -29,6 +29,8 @@ from pgcompany.contracts.simulation import (
     PHASE_EXTERNAL,
     BarrierOrderingError,
     BarrierOutcome,
+    BarrierRateLimitPolicy,
+    BarrierTimeoutHaltError,
     BarrierTimeoutPolicy,
     SchedulerRunResult,
     SchedulerStopReason,
@@ -39,6 +41,10 @@ from pgcompany.contracts.simulation import (
 )
 from pgcompany.contracts.tools import ToolShellProfile
 from pgcompany.kernel.domain_pack import DomainPackRegistry
+from pgcompany.simulation._network_backoff import (
+    network_backoff_sleep,
+    network_jitter_uniform,
+)
 from pgcompany.simulation.barrier import BarrierDecider, ConnFactory, DecisionBarrier
 from pgcompany.store import sim_queue_repo
 
@@ -46,6 +52,7 @@ PhaseEventHandler = Callable[
     [ConnFactory, SimEvent, int],
     int | None | Awaitable[int | None],
 ]
+BarrierSleepFn = Callable[[float], Awaitable[None]]
 
 _MAX_SAME_TIMESTAMP_PASSES: int = 32
 
@@ -64,10 +71,16 @@ class DiscreteEventScheduler:
         phase0_handlers: Mapping[str, PhaseEventHandler] | None = None,
         phase2_handlers: Mapping[str, PhaseEventHandler] | None = None,
         barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
+        rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
         proposal_timeout_seconds: float | None = None,
+        min_proposal_timeout_seconds: float | None = None,
         max_concurrency: int = 16,
         max_missing_rate: float = 0.25,
         min_samples_for_missing_breaker: int = 4,
+        max_barrier_retries: int = 0,
+        barrier_retry_base_delay_seconds: float = 1.0,
+        barrier_retry_max_delay_seconds: float = 30.0,
+        barrier_sleeper: BarrierSleepFn = network_backoff_sleep,
         memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
         shell_profile: ToolShellProfile | None = None,
         prompt_override_dir: str | Path | None = None,
@@ -75,12 +88,27 @@ class DiscreteEventScheduler:
         _on_proposals_gathering: Callable[[datetime, tuple[SimEvent, ...]], Awaitable[None] | None]
         | None = None,
     ) -> None:
+        if type(max_barrier_retries) is not int or max_barrier_retries < 0:
+            raise ValueError(
+                f"max_barrier_retries must be an integer >= 0, got {max_barrier_retries!r}"
+            )
+        if barrier_retry_base_delay_seconds < 0.0:
+            raise ValueError("barrier_retry_base_delay_seconds must be >= 0.0")
+        if barrier_retry_max_delay_seconds < barrier_retry_base_delay_seconds:
+            raise ValueError(
+                "barrier_retry_max_delay_seconds must be >= barrier_retry_base_delay_seconds"
+            )
         self._conn_factory = conn_factory
         self._company_id = company_id
         self._worker_epoch = worker_epoch
         self._phase0_handlers: dict[str, PhaseEventHandler] = dict(phase0_handlers or {})
         self._phase2_handlers: dict[str, PhaseEventHandler] = dict(phase2_handlers or {})
         self._allowed_states = tuple(allowed_lifecycle_states)
+        self._max_barrier_retries = max_barrier_retries
+        self._barrier_retry_base_delay = float(barrier_retry_base_delay_seconds)
+        self._barrier_retry_max_delay = float(barrier_retry_max_delay_seconds)
+        self._barrier_sleeper = barrier_sleeper
+        self._barrier_retries: int = 0
         self._barrier = DecisionBarrier(
             conn_factory=conn_factory,
             company_id=company_id,
@@ -88,7 +116,9 @@ class DiscreteEventScheduler:
             registry=registry,
             decider=decider,
             timeout_policy=barrier_timeout_policy,
+            rate_limit_policy=rate_limit_policy,
             proposal_timeout_seconds=proposal_timeout_seconds,
+            min_proposal_timeout_seconds=min_proposal_timeout_seconds,
             max_concurrency=max_concurrency,
             max_missing_rate=max_missing_rate,
             min_samples_for_missing_breaker=min_samples_for_missing_breaker,
@@ -98,6 +128,32 @@ class DiscreteEventScheduler:
             allowed_lifecycle_states=self._allowed_states,
             _on_proposals_gathering=_on_proposals_gathering,
         )
+
+    @property
+    def barrier_retries(self) -> int:
+        return self._barrier_retries
+
+    async def _execute_barrier_with_retries(self, barrier_time: datetime) -> BarrierOutcome | None:
+        """Run one Decision Barrier with bounded backoff retries on all-retryable halts (TC-27)."""
+        for attempt in range(self._max_barrier_retries + 1):
+            try:
+                return await self._barrier.execute_at(barrier_time)
+            except BarrierTimeoutHaltError as exc:
+                all_retryable = bool(exc.failures) and all(f.retryable for f in exc.failures)
+                if not all_retryable or attempt >= self._max_barrier_retries:
+                    raise
+                max_ra = max((f.retry_after_seconds or 0.0) for f in exc.failures)
+                exp_wait = min(
+                    self._barrier_retry_max_delay,
+                    self._barrier_retry_base_delay * (2**attempt),
+                )
+                base_wait = max(max_ra, exp_wait)
+                jitter = network_jitter_uniform(0.0, min(0.5, base_wait * 0.25 + 0.05))
+                wait_s = min(self._barrier_retry_max_delay, base_wait + jitter)
+                self._barrier_retries += 1
+                if wait_s > 0.0:
+                    await self._barrier_sleeper(wait_s)
+        return None  # pragma: no cover - loop always returns or raises
 
     @property
     def company_id(self) -> UUID:
@@ -264,7 +320,7 @@ class DiscreteEventScheduler:
                 )
                 delivered_all.extend(p0)
             elif earliest_phase == PHASE_DECISION:
-                p1 = await self._barrier.execute_at(next_time)
+                p1 = await self._execute_barrier_with_retries(next_time)
                 if p1 is not None:
                     decisions_all.append(p1)
             elif earliest_phase == PHASE_EXTERNAL:
@@ -350,6 +406,7 @@ class DiscreteEventScheduler:
             missing_rate=self._barrier.missing_rate,
             stop_reason=stop_reason,
             steps=tuple(steps),
+            barrier_retries=self._barrier_retries,
         )
 
 

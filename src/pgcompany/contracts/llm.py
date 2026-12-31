@@ -262,6 +262,27 @@ class LLMUsage:
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
 
+    def effective_billed_tokens(
+        self,
+        *,
+        cached_token_weight: float = 0.1,
+        strict_raw_tokens: bool = False,
+    ) -> int:
+        """Compute billed-equivalent token count discounting KV-cache hits (TC-27)."""
+        if strict_raw_tokens or self.cached_tokens == 0:
+            return self.total_tokens
+        if (
+            not math.isfinite(cached_token_weight)
+            or cached_token_weight < 0.0
+            or cached_token_weight > 1.0
+        ):
+            raise ValueError(
+                f"cached_token_weight must be in [0.0, 1.0], got {cached_token_weight!r}"
+            )
+        non_cached_input = max(0, self.input_tokens - self.cached_tokens)
+        weighted_cached = math.ceil(self.cached_tokens * cached_token_weight)
+        return non_cached_input + weighted_cached + self.output_tokens
+
 
 @dataclass(frozen=True)
 class LLMRequest:
@@ -279,6 +300,7 @@ class LLMRequest:
     temperature: float | None = None
     reasoning_effort: ReasoningEffort | None = None
     pinned: bool | None = None
+    max_cooldown_wait_s: float | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -303,6 +325,16 @@ class LLMRequest:
             and self.reasoning_effort not in _VALID_REASONING_EFFORTS
         ):
             raise ValueError(f"Unsupported reasoning_effort={self.reasoning_effort!r}")
+        if self.max_cooldown_wait_s is not None and (
+            isinstance(self.max_cooldown_wait_s, bool)
+            or not isinstance(self.max_cooldown_wait_s, (int, float))
+            or not math.isfinite(float(self.max_cooldown_wait_s))
+            or float(self.max_cooldown_wait_s) < 0.0
+        ):
+            raise ValueError(
+                "LLMRequest.max_cooldown_wait_s must be finite >= 0.0, "
+                f"got {self.max_cooldown_wait_s!r}"
+            )
 
 
 @dataclass(frozen=True)

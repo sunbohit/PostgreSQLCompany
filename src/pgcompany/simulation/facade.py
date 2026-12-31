@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +30,13 @@ from pgcompany.contracts.bootstrap_sampler import (
 from pgcompany.contracts.config import AppConfig, BudgetConfig, LLMConfig, load_config
 from pgcompany.contracts.kernel import StaleEpochError
 from pgcompany.contracts.observation import MemoryRevocationMode
-from pgcompany.contracts.simulation import BarrierDecisionContext, SchedulerRunResult
+from pgcompany.contracts.simulation import (
+    BarrierDecisionContext,
+    BarrierRateLimitPolicy,
+    BarrierTimeoutPolicy,
+    RoleRoutingRule,
+    SchedulerRunResult,
+)
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.contracts.verification import SplitTag
 from pgcompany.domains import build_default_registry
@@ -83,6 +89,8 @@ class SimulationRunResult:
     log_segments_uploaded: int = 0
     log_segments_failed: int = 0
     llm_enabled: bool = False
+    barrier_retries: int = 0
+    recovered_in_flight: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         sr = self.scheduler_result
@@ -97,6 +105,8 @@ class SimulationRunResult:
             "timestamps_processed": sr.timestamps_processed,
             "total_events_processed": sr.total_events_processed,
             "total_decisions_attempted": sr.total_decisions_attempted,
+            "barrier_retries": self.barrier_retries,
+            "recovered_in_flight": self.recovered_in_flight,
             "stop_reason": sr.stop_reason,
             "final_commit_seq": self.final_commit_seq,
             "snapshot_id": (
@@ -266,6 +276,9 @@ def validate_live_llm_guard(
     max_usd: float | None,
     max_tokens: int | None,
     llm_role: str | None = None,
+    role_routing: Sequence[RoleRoutingRule] = (),
+    cached_token_weight: float = 0.1,
+    strict_raw_tokens: bool = False,
 ) -> tuple[LLMConfig, BudgetConfig]:
     """Fail-closed live LLM confirmation, budget & role guard (runs before any DB/network I/O)."""
     if not confirm_live:
@@ -287,6 +300,15 @@ def validate_live_llm_guard(
             "Live LLM simulation requires an explicit positive integer max_tokens (> 0), "
             f"got {max_tokens!r}"
         )
+    if (
+        type(cached_token_weight) is bool
+        or not isinstance(cached_token_weight, (int, float))
+        or not math.isfinite(float(cached_token_weight))
+        or not (0.0 <= float(cached_token_weight) <= 1.0)
+    ):
+        raise ValueError(
+            f"cached_token_weight must be a float in [0.0, 1.0], got {cached_token_weight!r}"
+        )
     if isinstance(llm_config, LLMConfig):
         resolved_llm = llm_config
     elif isinstance(llm_config, AppConfig):
@@ -305,10 +327,18 @@ def validate_live_llm_guard(
             raise ValueError(
                 f"Unknown llm_role={llm_role!r}; configured roles: {sorted(resolved_llm.roles)}"
             )
+    for rule in role_routing:
+        if rule.llm_role not in resolved_llm.roles:
+            raise ValueError(
+                f"role_routing references unknown llm_role={rule.llm_role!r}; "
+                f"configured roles: {sorted(resolved_llm.roles)}"
+            )
     budget = BudgetConfig(
         mode="live_llm",
         max_usd_per_company=float(max_usd),
         max_tokens_per_company=int(max_tokens),
+        cached_token_weight=float(cached_token_weight),
+        strict_raw_tokens=bool(strict_raw_tokens),
     )
     return resolved_llm, budget
 
@@ -354,12 +384,13 @@ def _default_stub_handler(_ctx: BarrierDecisionContext) -> ActionProposal:
 
 def _fetch_company_meta(
     conn_factory: ConnFactory, company_id: UUID
-) -> tuple[str, str, SplitTag, int, str]:
+) -> tuple[str, str, SplitTag, int, str, int]:
     with conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
         cur.execute(
             """
-            SELECT org_name, domain_pack, config_json, current_commit_seq, lifecycle_state
+            SELECT org_name, domain_pack, config_json, current_commit_seq,
+                   lifecycle_state, current_epoch
               FROM companies
              WHERE company_id = %s
             """,
@@ -373,7 +404,7 @@ def _fetch_company_meta(
     split_val: SplitTag = (
         raw_split if raw_split in ("train", "val", "eval_holdout") else "eval_holdout"
     )
-    return str(row[0]), str(row[1]), split_val, int(row[3]), str(row[4])
+    return str(row[0]), str(row[1]), split_val, int(row[3]), str(row[4]), int(row[5])
 
 
 async def arun_company_simulation(
@@ -385,29 +416,40 @@ async def arun_company_simulation(
     decider: BarrierDecider | None = None,
     llm_config: LLMConfig | AppConfig | str | Path | None = None,
     llm_role: str = "actor_default",
+    role_routing: Sequence[RoleRoutingRule] = (),
     confirm_live: bool = False,
     max_usd: float | None = None,
     max_tokens: int | None = None,
+    cached_token_weight: float = 0.1,
+    strict_raw_tokens: bool = False,
+    max_concurrency: int = 16,
+    max_barrier_retries: int = 3,
+    max_read_rounds: int = 4,
+    resume: bool = False,
+    barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
+    rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
+    proposal_timeout_seconds: float | None = None,
+    max_cooldown_wait_s: float | None = None,
     log_dir: str | Path | None = None,
     freeze_snapshot: bool = False,
     snapshot_kind: SnapshotKind | None = None,
     snapshot_label: str | None = None,
     mark_finished: bool = False,
     registry: DomainPackRegistry | None = None,
-    worker_epoch: int = 1,
+    worker_epoch: int | None = None,
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
     llm_transport: Any = None,
     llm_environ: Mapping[str, str] | None = None,
+    llm_clock: Callable[[], float] | None = None,
+    llm_sleeper: Callable[[float], Awaitable[None]] | None = None,
+    barrier_sleeper: Callable[[float], Awaitable[None]] | None = None,
 ) -> SimulationRunResult:
-    """Async thin simulation runner wiring all 3 Phase Handlers, optional LLM/logs & snapshot.
+    """Async thin simulation runner wiring all 3 Phase Handlers, resilience, LLM/logs & snapshot.
 
-    Note on snapshots & lifecycle:
-    - ``company_snapshots`` persists ``snapshot_kind`` (``tick_0 | daily | pre_fork | manual``);
-      custom ``snapshot_label`` values are echoed in ``SimulationRunResult`` output metadata while
-      persisting ``snapshot_kind`` (defaulting to ``'manual'`` unless ``snapshot_kind`` or a valid
-      kind name is supplied).
-    - Companies remain in ``lifecycle_state='running'`` unless ``mark_finished=True`` is passed,
-      which atomically transitions the company to read-only terminal ``lifecycle_state='finished'``.
+    Supports ``TC-27`` AIMD concurrency control (``max_concurrency``), bounded barrier retries
+    (``max_barrier_retries``), ``max_read_rounds`` (default ``4``), ``resume=True`` (auto-reads
+    DB ``current_epoch`` when ``worker_epoch is None`` and invokes ``recover_in_flight()``),
+    and ``role_routing`` across ``actor_id / capability / department / role_title``.
     """
     if decider is not None and llm_config is not None:
         raise ValueError("Specify at most one of 'decider' or 'llm_config'")
@@ -416,8 +458,16 @@ async def arun_company_simulation(
     eff_max_ticks = 10_000 if max_ticks is None else max_ticks
     if type(eff_max_ticks) is not int or eff_max_ticks < 1:
         raise ValueError(f"max_ticks must be an integer >= 1, got {eff_max_ticks!r}")
-    if type(worker_epoch) is not int or worker_epoch < 1:
+    if worker_epoch is not None and (type(worker_epoch) is not int or worker_epoch < 1):
         raise ValueError(f"worker_epoch must be an integer >= 1, got {worker_epoch!r}")
+    if type(max_concurrency) is not int or max_concurrency < 1:
+        raise ValueError(f"max_concurrency must be an integer >= 1, got {max_concurrency!r}")
+    if type(max_barrier_retries) is not int or max_barrier_retries < 0:
+        raise ValueError(
+            f"max_barrier_retries must be an integer >= 0, got {max_barrier_retries!r}"
+        )
+    if type(max_read_rounds) is not int or max_read_rounds < 0:
+        raise ValueError(f"max_read_rounds must be an integer >= 0, got {max_read_rounds!r}")
     eff_snap_kind = _resolve_snapshot_kind(
         freeze_snapshot=freeze_snapshot,
         snapshot_kind=snapshot_kind,
@@ -426,6 +476,7 @@ async def arun_company_simulation(
 
     resolved_llm: LLMConfig | None = None
     budget_cfg: BudgetConfig | None = None
+    min_proposal_timeout: float | None = None
     if llm_config is not None:
         resolved_llm, budget_cfg = validate_live_llm_guard(
             llm_config=llm_config,
@@ -433,10 +484,23 @@ async def arun_company_simulation(
             max_usd=max_usd,
             max_tokens=max_tokens,
             llm_role=llm_role,
+            role_routing=role_routing,
+            cached_token_weight=cached_token_weight,
+            strict_raw_tokens=strict_raw_tokens,
         )
+        min_proposal_timeout = max(
+            p.total_request_timeout_seconds for p in resolved_llm.providers.values()
+        )
+        if proposal_timeout_seconds is not None and proposal_timeout_seconds < min_proposal_timeout:
+            raise ValueError(
+                f"proposal_timeout_seconds ({proposal_timeout_seconds:.1f}s) must be >= "
+                f"max provider total_request_timeout_seconds ({min_proposal_timeout:.1f}s) "
+                "to avoid aborting safe 429 cooldown waits"
+            )
 
     eff_reg = registry or build_default_registry()
-    org_name, domain_pack, split_tag, _, _ = _fetch_company_meta(conn_factory, company_id)
+    org_name, domain_pack, split_tag, _, _, db_epoch = _fetch_company_meta(conn_factory, company_id)
+    eff_epoch = db_epoch if (worker_epoch is None and resume) else (worker_epoch or 1)
 
     log_writer: LogSegmentWriter | None = None
     if log_dir is not None:
@@ -456,6 +520,19 @@ async def arun_company_simulation(
 
     uploaded = 0
     failed = 0
+    recovered_count = 0
+    sched_extra: dict[str, Any] = {
+        "barrier_timeout_policy": barrier_timeout_policy,
+        "rate_limit_policy": rate_limit_policy,
+        "proposal_timeout_seconds": proposal_timeout_seconds,
+        "min_proposal_timeout_seconds": min_proposal_timeout,
+        "max_concurrency": max_concurrency,
+        "max_barrier_retries": max_barrier_retries,
+        "memory_revocation_mode": memory_revocation_mode,
+    }
+    if barrier_sleeper is not None:
+        sched_extra["barrier_sleeper"] = barrier_sleeper
+
     try:
         if resolved_llm is not None:
             try:
@@ -477,32 +554,49 @@ async def arun_company_simulation(
                 transport=llm_transport,
                 environ=llm_environ,
                 audit_hook=audit_hook,
+                clock=llm_clock,
+                sleeper=llm_sleeper,
+                aimd_max_concurrency=max_concurrency,
+                max_cooldown_wait_s=max_cooldown_wait_s,
             ) as llm_reg:
-                eff_decider: BarrierDecider = LLMBarrierDecider(llm_reg.provider, role=llm_role)
+                eff_decider: BarrierDecider = LLMBarrierDecider(
+                    llm_reg.provider,
+                    role=llm_role,
+                    role_routing=role_routing,
+                    max_read_rounds=max_read_rounds,
+                )
                 sched = DiscreteEventScheduler(
                     conn_factory=conn_factory,
                     company_id=company_id,
-                    worker_epoch=worker_epoch,
+                    worker_epoch=eff_epoch,
                     registry=eff_reg,
                     decider=eff_decider,
                     phase0_handlers=phase0,
                     phase2_handlers=phase2,
-                    memory_revocation_mode=memory_revocation_mode,
+                    **sched_extra,
                 )
-                sched_res = await sched.run_until(until=until, max_timestamps=eff_max_ticks)
+                if resume:
+                    recovered_count = sched.recover_in_flight()
+                sched_res = await sched.run_until(
+                    until=until, max_timestamps=eff_max_ticks, recover_on_start=not resume
+                )
         else:
             eff_decider = decider or StubBarrierDecider(_default_stub_handler)
             sched = DiscreteEventScheduler(
                 conn_factory=conn_factory,
                 company_id=company_id,
-                worker_epoch=worker_epoch,
+                worker_epoch=eff_epoch,
                 registry=eff_reg,
                 decider=eff_decider,
                 phase0_handlers=phase0,
                 phase2_handlers=phase2,
-                memory_revocation_mode=memory_revocation_mode,
+                **sched_extra,
             )
-            sched_res = await sched.run_until(until=until, max_timestamps=eff_max_ticks)
+            if resume:
+                recovered_count = sched.recover_in_flight()
+            sched_res = await sched.run_until(
+                until=until, max_timestamps=eff_max_ticks, recover_on_start=not resume
+            )
     finally:
         if log_writer is not None:
             up = log_writer.flush()
@@ -514,7 +608,7 @@ async def arun_company_simulation(
             bootstrap_repo.set_company_lifecycle_state(
                 cur,
                 company_id=company_id,
-                worker_epoch=worker_epoch,
+                worker_epoch=eff_epoch,
                 new_state="finished",
             )
             if cur.rowcount != 1:
@@ -525,9 +619,9 @@ async def arun_company_simulation(
                 erow = cur.fetchone()
                 if erow is None:
                     raise CompanyNotFoundError(f"Company {company_id} does not exist")
-                raise StaleEpochError(company_id, worker_epoch, int(erow[0]))
+                raise StaleEpochError(company_id, eff_epoch, int(erow[0]))
 
-    _, _, _, final_seq, final_lifecycle = _fetch_company_meta(conn_factory, company_id)
+    _, _, _, final_seq, final_lifecycle, _ = _fetch_company_meta(conn_factory, company_id)
     frozen_snap: LogicalSnapshot | None = None
     if eff_snap_kind is not None:
         with conn_factory() as conn:
@@ -549,6 +643,8 @@ async def arun_company_simulation(
         log_segments_uploaded=uploaded,
         log_segments_failed=failed,
         llm_enabled=(resolved_llm is not None),
+        barrier_retries=sched_res.barrier_retries,
+        recovered_in_flight=recovered_count,
     )
 
 
@@ -561,19 +657,33 @@ def run_company_simulation(
     decider: BarrierDecider | None = None,
     llm_config: LLMConfig | AppConfig | str | Path | None = None,
     llm_role: str = "actor_default",
+    role_routing: Sequence[RoleRoutingRule] = (),
     confirm_live: bool = False,
     max_usd: float | None = None,
     max_tokens: int | None = None,
+    cached_token_weight: float = 0.1,
+    strict_raw_tokens: bool = False,
+    max_concurrency: int = 16,
+    max_barrier_retries: int = 3,
+    max_read_rounds: int = 4,
+    resume: bool = False,
+    barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
+    rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
+    proposal_timeout_seconds: float | None = None,
+    max_cooldown_wait_s: float | None = None,
     log_dir: str | Path | None = None,
     freeze_snapshot: bool = False,
     snapshot_kind: SnapshotKind | None = None,
     snapshot_label: str | None = None,
     mark_finished: bool = False,
     registry: DomainPackRegistry | None = None,
-    worker_epoch: int = 1,
+    worker_epoch: int | None = None,
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
     llm_transport: Any = None,
     llm_environ: Mapping[str, str] | None = None,
+    llm_clock: Callable[[], float] | None = None,
+    llm_sleeper: Callable[[float], Awaitable[None]] | None = None,
+    barrier_sleeper: Callable[[float], Awaitable[None]] | None = None,
 ) -> SimulationRunResult:
     """Sync entrypoint wrapping ``arun_company_simulation`` (safe zero-LLM default)."""
     try:
@@ -594,9 +704,20 @@ def run_company_simulation(
             decider=decider,
             llm_config=llm_config,
             llm_role=llm_role,
+            role_routing=role_routing,
             confirm_live=confirm_live,
             max_usd=max_usd,
             max_tokens=max_tokens,
+            cached_token_weight=cached_token_weight,
+            strict_raw_tokens=strict_raw_tokens,
+            max_concurrency=max_concurrency,
+            max_barrier_retries=max_barrier_retries,
+            max_read_rounds=max_read_rounds,
+            resume=resume,
+            barrier_timeout_policy=barrier_timeout_policy,
+            rate_limit_policy=rate_limit_policy,
+            proposal_timeout_seconds=proposal_timeout_seconds,
+            max_cooldown_wait_s=max_cooldown_wait_s,
             log_dir=log_dir,
             freeze_snapshot=freeze_snapshot,
             snapshot_kind=snapshot_kind,
@@ -607,6 +728,9 @@ def run_company_simulation(
             memory_revocation_mode=memory_revocation_mode,
             llm_transport=llm_transport,
             llm_environ=llm_environ,
+            llm_clock=llm_clock,
+            llm_sleeper=llm_sleeper,
+            barrier_sleeper=barrier_sleeper,
         )
     )
 

@@ -100,6 +100,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional maximum scheduler timestamps (--mode simulate)",
     )
     parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Max concurrent LLM/barrier actor proposals (--mode simulate, default: 16)",
+    )
+    parser.add_argument(
+        "--max-barrier-retries",
+        type=int,
+        default=None,
+        help="Bounded retries on retryable halted decision barriers (--mode simulate, default: 3)",
+    )
+    parser.add_argument(
+        "--max-read-rounds",
+        type=int,
+        default=None,
+        help="Max in-barrier read-only inspection rounds (--mode simulate, default: 4)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an existing halted company via recover_in_flight() (--company-id required)",
+    )
+    parser.add_argument(
+        "--company-id",
+        default=None,
+        help="Existing company UUID to resume (--mode simulate + --resume)",
+    )
+    parser.add_argument(
         "--freeze-snapshot",
         action="store_true",
         help="Freeze a logical snapshot at end of simulation (--mode simulate)",
@@ -134,6 +162,33 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Logical LLM role name when --llm-config is set (default: actor_default)",
     )
     parser.add_argument(
+        "--role-routing",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable actor-to-LLM-role rule: "
+            "'actor:<id>=<role>' | 'capability:<cap>=<role>' | "
+            "'department:<dept>=<role>' | 'role_title:<title>=<role>'"
+        ),
+    )
+    parser.add_argument(
+        "--cached-token-weight",
+        type=float,
+        default=None,
+        help="Billing weight [0.0, 1.0] for cached input tokens under --max-tokens (default: 0.1)",
+    )
+    parser.add_argument(
+        "--strict-raw-tokens",
+        action="store_true",
+        help="Count raw un-discounted total_tokens against --max-tokens",
+    )
+    parser.add_argument(
+        "--max-cooldown-wait-s",
+        type=float,
+        default=None,
+        help="Maximum cumulative 429 cooldown wait in seconds per request (--llm-config)",
+    )
+    parser.add_argument(
         "--env-file",
         default=None,
         help="Optional local .env file loaded explicitly before LLM auth resolution",
@@ -164,6 +219,46 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_role_routing_args(raw_items: list[str] | None) -> tuple[Any, ...]:
+    """Parse repeatable ``--role-routing selector:value=llm_role`` CLI flags."""
+    if not raw_items:
+        return ()
+    from pgcompany.contracts.simulation import RoleRoutingRule
+
+    rules: list[RoleRoutingRule] = []
+    for item in raw_items:
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid --role-routing value {item!r}: expected '<kind>:<value>=<llm_role>'"
+            )
+        lhs, rhs = item.split("=", 1)
+        llm_role = rhs.strip()
+        if ":" not in lhs:
+            raise ValueError(
+                f"Invalid --role-routing selector {lhs!r}: expected "
+                "'actor:<id>', 'capability:<cap>', 'department:<dept>', or 'role_title:<title>'"
+            )
+        kind, val = lhs.split(":", 1)
+        kind_l = kind.strip().lower()
+        val_s = val.strip()
+        if not val_s or not llm_role:
+            raise ValueError(f"Empty selector or role in --role-routing {item!r}")
+        if kind_l == "actor":
+            rules.append(RoleRoutingRule(llm_role=llm_role, actor_ids=(val_s,)))
+        elif kind_l == "capability":
+            rules.append(RoleRoutingRule(llm_role=llm_role, capabilities=(val_s,)))
+        elif kind_l == "department":
+            rules.append(RoleRoutingRule(llm_role=llm_role, departments=(val_s,)))
+        elif kind_l == "role_title":
+            rules.append(RoleRoutingRule(llm_role=llm_role, role_titles=(val_s,)))
+        else:
+            raise ValueError(
+                f"Unsupported --role-routing selector kind {kind!r}; "
+                "expected actor, capability, department, or role_title"
+            )
+    return tuple(rules)
+
+
 def _validate_cli_args(args: argparse.Namespace) -> None:
     """Fail-closed validation preventing cross-mode flags from being silently ignored."""
     mode = str(args.mode)
@@ -179,6 +274,11 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
 
     sim_only = (
         ("--max-ticks", args.max_ticks is not None),
+        ("--max-concurrency", args.max_concurrency is not None),
+        ("--max-barrier-retries", args.max_barrier_retries is not None),
+        ("--max-read-rounds", args.max_read_rounds is not None),
+        ("--resume", bool(args.resume)),
+        ("--company-id", args.company_id is not None),
         ("--freeze-snapshot", bool(args.freeze_snapshot)),
         ("--snapshot-kind", args.snapshot_kind is not None),
         ("--snapshot-label", args.snapshot_label is not None),
@@ -186,6 +286,10 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
         ("--log-dir", args.log_dir is not None),
         ("--llm-config", args.llm_config is not None),
         ("--llm-role", args.llm_role is not None),
+        ("--role-routing", bool(args.role_routing)),
+        ("--cached-token-weight", args.cached_token_weight is not None),
+        ("--strict-raw-tokens", bool(args.strict_raw_tokens)),
+        ("--max-cooldown-wait-s", args.max_cooldown_wait_s is not None),
         ("--env-file", args.env_file is not None),
         ("--confirm-live", bool(args.confirm_live)),
         ("--max-usd", args.max_usd is not None),
@@ -196,6 +300,10 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
             if active:
                 raise ValueError(f"{flag} is only supported with --mode simulate")
     else:
+        if args.resume and args.company_id is None:
+            raise ValueError("--resume requires --company-id")
+        if args.company_id is not None and not args.resume:
+            raise ValueError("--company-id requires --resume")
         if args.snapshot_kind is not None and not args.freeze_snapshot:
             raise ValueError("--snapshot-kind requires --freeze-snapshot")
         if args.snapshot_label is not None and not args.freeze_snapshot:
@@ -203,6 +311,10 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
         if args.llm_config is None:
             for flag, active in (
                 ("--llm-role", args.llm_role is not None),
+                ("--role-routing", bool(args.role_routing)),
+                ("--cached-token-weight", args.cached_token_weight is not None),
+                ("--strict-raw-tokens", bool(args.strict_raw_tokens)),
+                ("--max-cooldown-wait-s", args.max_cooldown_wait_s is not None),
                 ("--env-file", args.env_file is not None),
                 ("--confirm-live", bool(args.confirm_live)),
                 ("--max-usd", args.max_usd is not None),
@@ -266,6 +378,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         eff_llm_role = args.llm_role or "actor_default"
+        parsed_routing = _parse_role_routing_args(args.role_routing)
+        eff_cached_weight = (
+            0.1 if args.cached_token_weight is None else float(args.cached_token_weight)
+        )
         if args.env_file is not None:
             _load_dotenv_file(args.env_file)
 
@@ -276,9 +392,12 @@ def main(argv: list[str] | None = None) -> int:
                 max_usd=args.max_usd,
                 max_tokens=args.max_tokens,
                 llm_role=eff_llm_role,
+                role_routing=parsed_routing,
+                cached_token_weight=eff_cached_weight,
+                strict_raw_tokens=bool(args.strict_raw_tokens),
             )
 
-        if args.mode in ("bootstrap", "simulate"):
+        if args.mode in ("bootstrap", "simulate") and not args.resume:
             resolve_company_bootstrap_spec(
                 spec=args.spec,
                 domain_pack=args.domain_pack,
@@ -355,43 +474,61 @@ def main(argv: list[str] | None = None) -> int:
             _emit(payload, as_json=args.as_json)
             return 0
 
-        with _conn_factory() as conn:
-            boot = create_company(
-                conn,
-                spec=args.spec,
-                domain_pack=args.domain_pack,
-                actors=args.actors,
-                external_actors=args.external_actors,
-                days=args.days,
-                seed=args.seed,
-                visibility_posture=args.visibility_posture,
-                split_tag=args.split_tag,
-            )
+        if args.mode == "simulate" and args.resume:
+            from uuid import UUID
 
-        if args.mode == "bootstrap":
-            payload = {
-                "mode": "bootstrap",
-                "company_id": str(boot.company_id),
-                "org_name": boot.org_name,
-                "domain_pack": boot.domain_pack,
-                "split_tag": args.split_tag,
-                "internal_actor_count": boot.internal_actor_count,
-                "external_actor_count": boot.external_actor_count,
-                "tick0_snapshot_id": str(boot.tick0_snapshot_id),
-                "tick0_commit_seq": boot.tick0_commit_seq,
-            }
-            _emit(payload, as_json=args.as_json)
-            return 0
+            target_cid = UUID(str(args.company_id))
+            tick0_snap_str: str | None = None
+        else:
+            with _conn_factory() as conn:
+                boot = create_company(
+                    conn,
+                    spec=args.spec,
+                    domain_pack=args.domain_pack,
+                    actors=args.actors,
+                    external_actors=args.external_actors,
+                    days=args.days,
+                    seed=args.seed,
+                    visibility_posture=args.visibility_posture,
+                    split_tag=args.split_tag,
+                )
+
+            if args.mode == "bootstrap":
+                payload = {
+                    "mode": "bootstrap",
+                    "company_id": str(boot.company_id),
+                    "org_name": boot.org_name,
+                    "domain_pack": boot.domain_pack,
+                    "split_tag": args.split_tag,
+                    "internal_actor_count": boot.internal_actor_count,
+                    "external_actor_count": boot.external_actor_count,
+                    "tick0_snapshot_id": str(boot.tick0_snapshot_id),
+                    "tick0_commit_seq": boot.tick0_commit_seq,
+                }
+                _emit(payload, as_json=args.as_json)
+                return 0
+            target_cid = boot.company_id
+            tick0_snap_str = str(boot.tick0_snapshot_id)
 
         sim_res = run_company_simulation(
             _conn_factory,
-            company_id=boot.company_id,
+            company_id=target_cid,
             max_ticks=args.max_ticks,
             llm_config=args.llm_config,
             llm_role=eff_llm_role,
+            role_routing=parsed_routing,
             confirm_live=args.confirm_live,
             max_usd=args.max_usd,
             max_tokens=args.max_tokens,
+            cached_token_weight=eff_cached_weight,
+            strict_raw_tokens=bool(args.strict_raw_tokens),
+            max_concurrency=16 if args.max_concurrency is None else args.max_concurrency,
+            max_barrier_retries=(
+                3 if args.max_barrier_retries is None else args.max_barrier_retries
+            ),
+            max_read_rounds=4 if args.max_read_rounds is None else args.max_read_rounds,
+            resume=bool(args.resume),
+            max_cooldown_wait_s=args.max_cooldown_wait_s,
             log_dir=args.log_dir,
             freeze_snapshot=args.freeze_snapshot,
             snapshot_kind=args.snapshot_kind,
@@ -400,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         payload = {
             "mode": "simulate",
-            "tick0_snapshot_id": str(boot.tick0_snapshot_id),
+            "tick0_snapshot_id": tick0_snap_str,
             **sim_res.to_dict(),
         }
         _emit(payload, as_json=args.as_json)
