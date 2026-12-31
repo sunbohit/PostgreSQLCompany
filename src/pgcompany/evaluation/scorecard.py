@@ -564,7 +564,7 @@ def build_stratified_scorecard(
     facet_filters: Sequence[FacetSliceFilter] = (),
     reliability_ks: Sequence[int] | None = (1, 3, 5),
 ) -> StratifiedScorecardReport:
-    """Build complete dual-denominator report with optional ``QualityFacets`` slices & ``pass^k``."""
+    """Build dual-denominator scorecard with optional ``QualityFacets`` slices & ``pass^k``."""
     recs = tuple(records)
     by_kind: dict[str, list[ScorecardRecord]] = defaultdict(list)
     by_ans: dict[str, list[ScorecardRecord]] = defaultdict(list)
