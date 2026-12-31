@@ -82,19 +82,24 @@ pgcompany-create --mode light --domain-pack knowledge_collab --json
 pgcompany-create --mode bootstrap --domain-pack software_eng --actors 8 --days 5 --json
 pgcompany-create --mode bootstrap --spec path/to/company_spec.yaml --json
 
-# 3. $0 确定性虚拟时间模拟 + 冻结只读逻辑快照
-pgcompany-create --mode simulate --domain-pack supply_chain --days 2 --freeze-snapshot --json
+# 3. $0 确定性虚拟时间模拟 + 冻结逻辑快照 + 置终态只读
+pgcompany-create --mode simulate --domain-pack supply_chain --days 2 \
+  --freeze-snapshot --snapshot-kind daily --mark-finished --json
 
-# 4. 真机 LLM 模拟（需 pip install 'pgcompany[llm]'，强制 --confirm-live 与正值预算帽）
+# 4. 真机 LLM 模拟（需 pip install 'pgcompany[llm]'，强制 --confirm-live 与正值预算帽；
+#    未另传 --dsn/--config 时自动继承 --llm-config 中的 database.pooled_dsn）
 pgcompany-create --mode simulate \
   --days 2 \
   --llm-config configs/llm.example.yaml \
+  --env-file .env \
   --confirm-live \
   --max-usd 5.0 \
   --max-tokens 500000 \
   --log-dir .local-data/sim_logs \
-  --freeze-snapshot --json
+  --freeze-snapshot --mark-finished --json
 ```
+
+> **快照与终态语义说明**：`company_snapshots` 持久化的是 `snapshot_kind`（`tick_0` / `daily` / `pre_fork` / `manual`）；自定义 `--snapshot-label` 作为 CLI/Python 返回元数据回显，底层 `snapshot_kind` 默认落库为 `manual`。公司默认保持 `lifecycle_state='running'`，仅在显式传入 `--mark-finished`（`mark_finished=True`）时原子切换为只读终态 `'finished'`。
 
 ---
 

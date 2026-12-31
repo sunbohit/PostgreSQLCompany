@@ -381,7 +381,7 @@ def test_facade_acceptance_7_cli_subprocess_light_and_simulate_json_zero_residua
         light_cid = UUID(light_json["company_id"])
         created.append(light_cid)
 
-        # 2. --mode simulate --days 2 --freeze-snapshot --json
+        # 2. --mode simulate --days 2 --freeze-snapshot --snapshot-kind daily --mark-finished --json
         res_sim = subprocess.run(
             [
                 sys.executable,
@@ -394,12 +394,17 @@ def test_facade_acceptance_7_cli_subprocess_light_and_simulate_json_zero_residua
                 "--domain-pack",
                 "software_eng",
                 "--actors",
-                "4",
+                "2",
                 "--days",
                 "2",
                 "--seed",
                 "cli-sim-smoke",
                 "--freeze-snapshot",
+                "--snapshot-kind",
+                "daily",
+                "--snapshot-label",
+                "stage0-track-b",
+                "--mark-finished",
                 "--json",
             ],
             capture_output=True,
@@ -410,10 +415,24 @@ def test_facade_acceptance_7_cli_subprocess_light_and_simulate_json_zero_residua
         sim_json = json.loads(res_sim.stdout)
         assert sim_json["mode"] == "simulate"
         assert sim_json["split_tag"] == "eval_holdout"
+        assert sim_json["lifecycle_state"] == "finished"
         assert sim_json["snapshot_id"] is not None
+        assert sim_json["snapshot_kind"] == "daily"
+        assert sim_json["snapshot_label"] == "stage0-track-b"
         assert sim_json["total_events_processed"] >= 3
         sim_cid = UUID(sim_json["company_id"])
         created.append(sim_cid)
+
+        # Verify persisted lifecycle_state='finished' and 2-actor RLVR ACL extraction works!
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT lifecycle_state FROM companies WHERE company_id = %s", (sim_cid,)
+                )
+                lrow = cur.fetchone()
+                assert lrow is not None and lrow[0] == "finished"
+            batch2 = extract_rl_tasks_from_company(conn, company_id=sim_cid, max_tasks=4)
+            assert batch2.tasks and batch2.source_lifecycle_state == "finished"
     finally:
         for cid in created:
             company_purger(cid)

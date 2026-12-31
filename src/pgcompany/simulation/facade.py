@@ -28,6 +28,7 @@ from pgcompany.contracts.bootstrap_sampler import (
     sample_enterprise_structures,
 )
 from pgcompany.contracts.config import AppConfig, BudgetConfig, LLMConfig, load_config
+from pgcompany.contracts.kernel import StaleEpochError
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.contracts.simulation import BarrierDecisionContext, SchedulerRunResult
 from pgcompany.contracts.trajectory import ActionProposal
@@ -47,6 +48,7 @@ from pgcompany.simulation.barrier import ConnFactory
 from pgcompany.simulation.bootstrap import bootstrap_company
 from pgcompany.simulation.scheduler import DiscreteEventScheduler
 from pgcompany.simulation.work_supply import build_routine_phase2_handler
+from pgcompany.store import bootstrap_repo
 from pgcompany.store.log_segments import (
     LocalLogObjectStore,
     LogSegmentWriter,
@@ -72,9 +74,11 @@ class SimulationRunResult:
     org_name: str
     domain_pack: str
     split_tag: SplitTag
+    lifecycle_state: str
     scheduler_result: SchedulerRunResult
     final_commit_seq: int
     frozen_snapshot: LogicalSnapshot | None = None
+    snapshot_kind: SnapshotKind | None = None
     snapshot_label: str | None = None
     log_segments_uploaded: int = 0
     log_segments_failed: int = 0
@@ -87,6 +91,7 @@ class SimulationRunResult:
             "org_name": self.org_name,
             "domain_pack": self.domain_pack,
             "split_tag": self.split_tag,
+            "lifecycle_state": self.lifecycle_state,
             "start_clock": sr.start_clock.isoformat(),
             "end_clock": sr.end_clock.isoformat(),
             "timestamps_processed": sr.timestamps_processed,
@@ -100,6 +105,7 @@ class SimulationRunResult:
             "snapshot_seq": (
                 self.frozen_snapshot.snapshot_seq if self.frozen_snapshot is not None else None
             ),
+            "snapshot_kind": self.snapshot_kind,
             "snapshot_label": self.snapshot_label,
             "log_segments_uploaded": self.log_segments_uploaded,
             "log_segments_failed": self.log_segments_failed,
@@ -259,8 +265,9 @@ def validate_live_llm_guard(
     confirm_live: bool,
     max_usd: float | None,
     max_tokens: int | None,
+    llm_role: str | None = None,
 ) -> tuple[LLMConfig, BudgetConfig]:
-    """Fail-closed live LLM confirmation & positive budget guard (runs before any network I/O)."""
+    """Fail-closed live LLM confirmation, budget & role guard (runs before any DB/network I/O)."""
     if not confirm_live:
         raise ValueError(
             "Live LLM simulation requires explicit confirm_live=True to prevent accidental spend"
@@ -291,12 +298,51 @@ def validate_live_llm_guard(
         if app_cfg.llm is None:
             raise ValueError(f"Config file {llm_config} has no 'llm' section configured")
         resolved_llm = app_cfg.llm
+    if llm_role is not None:
+        if not isinstance(llm_role, str) or not llm_role.strip():
+            raise ValueError("llm_role must be a non-empty string")
+        if llm_role not in resolved_llm.roles:
+            raise ValueError(
+                f"Unknown llm_role={llm_role!r}; configured roles: {sorted(resolved_llm.roles)}"
+            )
     budget = BudgetConfig(
         mode="live_llm",
         max_usd_per_company=float(max_usd),
         max_tokens_per_company=int(max_tokens),
     )
     return resolved_llm, budget
+
+
+def _resolve_snapshot_kind(
+    *,
+    freeze_snapshot: bool,
+    snapshot_kind: SnapshotKind | None,
+    snapshot_label: str | None,
+) -> SnapshotKind | None:
+    if snapshot_kind is not None and snapshot_kind not in _VALID_SNAPSHOT_KINDS:
+        raise ValueError(
+            f"Unsupported snapshot_kind={snapshot_kind!r}; "
+            f"expected one of {sorted(_VALID_SNAPSHOT_KINDS)}"
+        )
+    if snapshot_label is not None and (
+        not isinstance(snapshot_label, str) or not snapshot_label.strip()
+    ):
+        raise ValueError("snapshot_label must be a non-empty string when provided")
+    if not freeze_snapshot:
+        if snapshot_kind is not None:
+            raise ValueError("snapshot_kind requires freeze_snapshot=True")
+        if snapshot_label is not None:
+            raise ValueError("snapshot_label requires freeze_snapshot=True")
+        return None
+    if snapshot_kind is not None:
+        return snapshot_kind
+    if snapshot_label == "tick_0":
+        return "tick_0"
+    if snapshot_label == "daily":
+        return "daily"
+    if snapshot_label == "pre_fork":
+        return "pre_fork"
+    return "manual"
 
 
 def _default_stub_handler(_ctx: BarrierDecisionContext) -> ActionProposal:
@@ -308,12 +354,12 @@ def _default_stub_handler(_ctx: BarrierDecisionContext) -> ActionProposal:
 
 def _fetch_company_meta(
     conn_factory: ConnFactory, company_id: UUID
-) -> tuple[str, str, SplitTag, int]:
+) -> tuple[str, str, SplitTag, int, str]:
     with conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
         cur.execute(
             """
-            SELECT org_name, domain_pack, config_json, current_commit_seq
+            SELECT org_name, domain_pack, config_json, current_commit_seq, lifecycle_state
               FROM companies
              WHERE company_id = %s
             """,
@@ -327,7 +373,7 @@ def _fetch_company_meta(
     split_val: SplitTag = (
         raw_split if raw_split in ("train", "val", "eval_holdout") else "eval_holdout"
     )
-    return str(row[0]), str(row[1]), split_val, int(row[3])
+    return str(row[0]), str(row[1]), split_val, int(row[3]), str(row[4])
 
 
 async def arun_company_simulation(
@@ -344,14 +390,25 @@ async def arun_company_simulation(
     max_tokens: int | None = None,
     log_dir: str | Path | None = None,
     freeze_snapshot: bool = False,
+    snapshot_kind: SnapshotKind | None = None,
     snapshot_label: str | None = None,
+    mark_finished: bool = False,
     registry: DomainPackRegistry | None = None,
     worker_epoch: int = 1,
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
     llm_transport: Any = None,
     llm_environ: Mapping[str, str] | None = None,
 ) -> SimulationRunResult:
-    """Async thin simulation runner wiring all 3 Phase Handlers, optional LLM/logs & snapshot."""
+    """Async thin simulation runner wiring all 3 Phase Handlers, optional LLM/logs & snapshot.
+
+    Note on snapshots & lifecycle:
+    - ``company_snapshots`` persists ``snapshot_kind`` (``tick_0 | daily | pre_fork | manual``);
+      custom ``snapshot_label`` values are echoed in ``SimulationRunResult`` output metadata while
+      persisting ``snapshot_kind`` (defaulting to ``'manual'`` unless ``snapshot_kind`` or a valid
+      kind name is supplied).
+    - Companies remain in ``lifecycle_state='running'`` unless ``mark_finished=True`` is passed,
+      which atomically transitions the company to read-only terminal ``lifecycle_state='finished'``.
+    """
     if decider is not None and llm_config is not None:
         raise ValueError("Specify at most one of 'decider' or 'llm_config'")
     if until is not None and until.tzinfo is None:
@@ -361,6 +418,11 @@ async def arun_company_simulation(
         raise ValueError(f"max_ticks must be an integer >= 1, got {eff_max_ticks!r}")
     if type(worker_epoch) is not int or worker_epoch < 1:
         raise ValueError(f"worker_epoch must be an integer >= 1, got {worker_epoch!r}")
+    eff_snap_kind = _resolve_snapshot_kind(
+        freeze_snapshot=freeze_snapshot,
+        snapshot_kind=snapshot_kind,
+        snapshot_label=snapshot_label,
+    )
 
     resolved_llm: LLMConfig | None = None
     budget_cfg: BudgetConfig | None = None
@@ -370,10 +432,11 @@ async def arun_company_simulation(
             confirm_live=confirm_live,
             max_usd=max_usd,
             max_tokens=max_tokens,
+            llm_role=llm_role,
         )
 
     eff_reg = registry or build_default_registry()
-    org_name, domain_pack, split_tag, _ = _fetch_company_meta(conn_factory, company_id)
+    org_name, domain_pack, split_tag, _, _ = _fetch_company_meta(conn_factory, company_id)
 
     log_writer: LogSegmentWriter | None = None
     if log_dir is not None:
@@ -446,21 +509,30 @@ async def arun_company_simulation(
             uploaded = up.uploaded_new
             failed = up.failed_count
 
-    _, _, _, final_seq = _fetch_company_meta(conn_factory, company_id)
+    if mark_finished:
+        with conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+            bootstrap_repo.set_company_lifecycle_state(
+                cur,
+                company_id=company_id,
+                worker_epoch=worker_epoch,
+                new_state="finished",
+            )
+            if cur.rowcount != 1:
+                cur.execute(
+                    "SELECT current_epoch FROM companies WHERE company_id = %s",
+                    (company_id,),
+                )
+                erow = cur.fetchone()
+                if erow is None:
+                    raise CompanyNotFoundError(f"Company {company_id} does not exist")
+                raise StaleEpochError(company_id, worker_epoch, int(erow[0]))
+
+    _, _, _, final_seq, final_lifecycle = _fetch_company_meta(conn_factory, company_id)
     frozen_snap: LogicalSnapshot | None = None
-    if freeze_snapshot:
-        snap_kind: SnapshotKind = (
-            "tick_0"
-            if snapshot_label == "tick_0"
-            else "daily"
-            if snapshot_label == "daily"
-            else "pre_fork"
-            if snapshot_label == "pre_fork"
-            else "manual"
-        )
+    if eff_snap_kind is not None:
         with conn_factory() as conn:
             frozen_snap = create_logical_snapshot(
-                conn, company_id=company_id, snapshot_kind=snap_kind
+                conn, company_id=company_id, snapshot_kind=eff_snap_kind
             )
 
     return SimulationRunResult(
@@ -468,9 +540,11 @@ async def arun_company_simulation(
         org_name=org_name,
         domain_pack=domain_pack,
         split_tag=split_tag,
+        lifecycle_state=final_lifecycle,
         scheduler_result=sched_res,
         final_commit_seq=final_seq,
         frozen_snapshot=frozen_snap,
+        snapshot_kind=eff_snap_kind,
         snapshot_label=snapshot_label,
         log_segments_uploaded=uploaded,
         log_segments_failed=failed,
@@ -492,7 +566,9 @@ def run_company_simulation(
     max_tokens: int | None = None,
     log_dir: str | Path | None = None,
     freeze_snapshot: bool = False,
+    snapshot_kind: SnapshotKind | None = None,
     snapshot_label: str | None = None,
+    mark_finished: bool = False,
     registry: DomainPackRegistry | None = None,
     worker_epoch: int = 1,
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
@@ -500,6 +576,15 @@ def run_company_simulation(
     llm_environ: Mapping[str, str] | None = None,
 ) -> SimulationRunResult:
     """Sync entrypoint wrapping ``arun_company_simulation`` (safe zero-LLM default)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError(
+            "run_company_simulation() cannot be called inside a running asyncio event loop; "
+            "await arun_company_simulation(...) instead"
+        )
     return asyncio.run(
         arun_company_simulation(
             conn_factory,
@@ -514,7 +599,9 @@ def run_company_simulation(
             max_tokens=max_tokens,
             log_dir=log_dir,
             freeze_snapshot=freeze_snapshot,
+            snapshot_kind=snapshot_kind,
             snapshot_label=snapshot_label,
+            mark_finished=mark_finished,
             registry=registry,
             worker_epoch=worker_epoch,
             memory_revocation_mode=memory_revocation_mode,

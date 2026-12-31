@@ -257,7 +257,7 @@ def parse_proposition_list(
         hit_forbidden = [
             bad for bad in req.must_not_contain if contains_forbidden_term(candidate_text, bad)
         ]
-        if hit_forbidden:
+        if hit_forbidden and judg.satisfied:
             ordered.append(
                 PropositionJudgment(
                     proposition_id=req.proposition_id,

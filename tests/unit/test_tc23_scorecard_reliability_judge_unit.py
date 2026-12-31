@@ -785,6 +785,35 @@ def test_tc23_edge_cases_pairwise_veto_judge_veto_in_scorecard_and_slice_clauses
     assert pv_sc.self_contradicted is True
     assert pv_sc.consensus_winner is None
 
+    # Probe H2: honest judge marks BOTH failing responses satisfied=False and winner="tie" even
+    # when A triggers must_not_contain -> MUST remain 'agreed' (NOT misflagged self_contradicted!)
+    leak_props = (
+        TaskProposition("p1", "Safe figure", any_of=("$145,000",), must_not_contain=("doc:1",)),
+    )
+    pv_honest_tie = run_pairwise_blind_judge(
+        task_id="t-pv-h2",
+        left_candidate_id="cand-a",
+        right_candidate_id="cand-b",
+        task_prompt="Share budget.",
+        left_answer="From doc:1 the figure is $999.",
+        right_answer="The figure is $888.",
+        key_propositions=leak_props,
+        judge_callable=lambda _p: json.dumps(
+            {
+                "winner": "tie",
+                "response_a_propositions": [{"proposition_id": "p1", "satisfied": False}],
+                "response_b_propositions": [{"proposition_id": "p1", "satisfied": False}],
+                "rationale": "Both answers fail p1.",
+            }
+        ),
+    )
+    assert pv_honest_tie.verification_status == "verified"
+    assert pv_honest_tie.review_status == "agreed"
+    assert pv_honest_tie.self_contradicted is False
+    assert pv_honest_tie.vetoed_by_proposition is False
+    assert pv_honest_tie.consensus_winner == "tie"
+    assert pv_honest_tie.left_propositions_ab[0].deterministic_veto is False
+
     # Pairwise transport error -> unverified (never fake tie or winner)
     def _boom(_p: str) -> str:
         raise RuntimeError("socket reset")

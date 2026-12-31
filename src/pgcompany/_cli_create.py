@@ -11,9 +11,36 @@ import argparse
 import contextlib
 import importlib.util
 import json
+import os
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
+
+
+def _load_dotenv_file(path: str | Path) -> tuple[str, ...]:
+    """Pure-stdlib explicit ``.env`` loader (never overwrites existing ``os.environ`` keys)."""
+    env_path = Path(path)
+    if not env_path.is_file():
+        raise FileNotFoundError(f"Environment file not found: {env_path}")
+    loaded: list[str] = []
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = val
+            loaded.append(key)
+    return tuple(sorted(loaded))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -63,7 +90,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--count",
         type=int,
-        default=1,
+        default=None,
         help="Number of light companies to synthesize (--mode light only, default: 1)",
     )
     parser.add_argument(
@@ -77,7 +104,22 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Freeze a logical snapshot at end of simulation (--mode simulate)",
     )
-    parser.add_argument("--snapshot-label", default=None, help="Optional logical snapshot label")
+    parser.add_argument(
+        "--snapshot-kind",
+        choices=("tick_0", "daily", "pre_fork", "manual"),
+        default=None,
+        help="Persisted company_snapshots.snapshot_kind (--mode simulate + --freeze-snapshot)",
+    )
+    parser.add_argument(
+        "--snapshot-label",
+        default=None,
+        help="Optional output metadata label echoed with snapshot (--freeze-snapshot required)",
+    )
+    parser.add_argument(
+        "--mark-finished",
+        action="store_true",
+        help="Transition company to read-only lifecycle_state='finished' after simulate",
+    )
     parser.add_argument(
         "--log-dir", default=None, help="Optional directory for zstd zero-body log segments"
     )
@@ -88,8 +130,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--llm-role",
-        default="actor_default",
+        default=None,
         help="Logical LLM role name when --llm-config is set (default: actor_default)",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional local .env file loaded explicitly before LLM auth resolution",
     )
     parser.add_argument(
         "--confirm-live",
@@ -115,6 +162,54 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON summary to stdout",
     )
     return parser
+
+
+def _validate_cli_args(args: argparse.Namespace) -> None:
+    """Fail-closed validation preventing cross-mode flags from being silently ignored."""
+    mode = str(args.mode)
+    if mode != "light" and args.count is not None:
+        raise ValueError("--count is only supported with --mode light")
+    if mode == "light":
+        for flag, active in (
+            ("--spec", args.spec is not None),
+            ("--days", args.days is not None),
+        ):
+            if active:
+                raise ValueError(f"{flag} is not supported with --mode light")
+
+    sim_only = (
+        ("--max-ticks", args.max_ticks is not None),
+        ("--freeze-snapshot", bool(args.freeze_snapshot)),
+        ("--snapshot-kind", args.snapshot_kind is not None),
+        ("--snapshot-label", args.snapshot_label is not None),
+        ("--mark-finished", bool(args.mark_finished)),
+        ("--log-dir", args.log_dir is not None),
+        ("--llm-config", args.llm_config is not None),
+        ("--llm-role", args.llm_role is not None),
+        ("--env-file", args.env_file is not None),
+        ("--confirm-live", bool(args.confirm_live)),
+        ("--max-usd", args.max_usd is not None),
+        ("--max-tokens", args.max_tokens is not None),
+    )
+    if mode != "simulate":
+        for flag, active in sim_only:
+            if active:
+                raise ValueError(f"{flag} is only supported with --mode simulate")
+    else:
+        if args.snapshot_kind is not None and not args.freeze_snapshot:
+            raise ValueError("--snapshot-kind requires --freeze-snapshot")
+        if args.snapshot_label is not None and not args.freeze_snapshot:
+            raise ValueError("--snapshot-label requires --freeze-snapshot")
+        if args.llm_config is None:
+            for flag, active in (
+                ("--llm-role", args.llm_role is not None),
+                ("--env-file", args.env_file is not None),
+                ("--confirm-live", bool(args.confirm_live)),
+                ("--max-usd", args.max_usd is not None),
+                ("--max-tokens", args.max_tokens is not None),
+            ):
+                if active:
+                    raise ValueError(f"{flag} requires --llm-config")
 
 
 def _resolve_dsn(dsn: str | None, config_path: str | None) -> str:
@@ -146,26 +241,33 @@ def main(argv: list[str] | None = None) -> int:
     """Entrypoint for ``pgcompany-create``."""
     args = _build_parser().parse_args(argv)
 
-    if args.llm_config is not None:
-        if args.mode != "simulate":
-            print("ERROR: --llm-config is only supported with --mode simulate", file=sys.stderr)
-            return 2
-        if importlib.util.find_spec("httpx") is None:
-            print(
-                "pgcompany-create --llm-config requires the optional [llm] extra (httpx). "
-                "Install it with: pip install 'pgcompany[llm]'",
-                file=sys.stderr,
-            )
-            return 2
+    try:
+        _validate_cli_args(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.llm_config is not None and importlib.util.find_spec("httpx") is None:
+        print(
+            "pgcompany-create --llm-config requires the optional [llm] extra (httpx). "
+            "Install it with: pip install 'pgcompany[llm]'",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         import psycopg
 
         from pgcompany.simulation.facade import (
             create_company,
+            resolve_company_bootstrap_spec,
             run_company_simulation,
             validate_live_llm_guard,
         )
+
+        eff_llm_role = args.llm_role or "actor_default"
+        if args.env_file is not None:
+            _load_dotenv_file(args.env_file)
 
         if args.llm_config is not None:
             validate_live_llm_guard(
@@ -173,9 +275,22 @@ def main(argv: list[str] | None = None) -> int:
                 confirm_live=args.confirm_live,
                 max_usd=args.max_usd,
                 max_tokens=args.max_tokens,
+                llm_role=eff_llm_role,
             )
 
-        dsn = _resolve_dsn(args.dsn, args.config)
+        if args.mode in ("bootstrap", "simulate"):
+            resolve_company_bootstrap_spec(
+                spec=args.spec,
+                domain_pack=args.domain_pack,
+                actors=args.actors,
+                external_actors=args.external_actors,
+                days=args.days,
+                seed=args.seed,
+                visibility_posture=args.visibility_posture,
+                split_tag=args.split_tag,
+            )
+
+        dsn = _resolve_dsn(args.dsn, args.config or args.llm_config)
 
         @contextlib.contextmanager
         def _conn_factory() -> Iterator[psycopg.Connection[Any]]:
@@ -183,9 +298,8 @@ def main(argv: list[str] | None = None) -> int:
                 yield conn
 
         if args.mode == "light":
-            if args.spec is not None:
-                raise ValueError("--spec is only supported with --mode bootstrap or simulate")
-            if args.count < 1:
+            eff_count = 1 if args.count is None else args.count
+            if eff_count < 1:
                 raise ValueError("--count must be >= 1")
             from pgcompany.contracts.bootstrap_sampler import SamplingBounds, VisibilityPosture
             from pgcompany.env_adapters.procedural_synth import (
@@ -216,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
                     conn,
                     ProceduralSynthesisConfig(
                         root_seed=args.seed or "default",
-                        count=args.count,
+                        count=eff_count,
                         split_tag=args.split_tag,
                         bounds=bounds,
                     ),
@@ -274,13 +388,15 @@ def main(argv: list[str] | None = None) -> int:
             company_id=boot.company_id,
             max_ticks=args.max_ticks,
             llm_config=args.llm_config,
-            llm_role=args.llm_role,
+            llm_role=eff_llm_role,
             confirm_live=args.confirm_live,
             max_usd=args.max_usd,
             max_tokens=args.max_tokens,
             log_dir=args.log_dir,
             freeze_snapshot=args.freeze_snapshot,
+            snapshot_kind=args.snapshot_kind,
             snapshot_label=args.snapshot_label,
+            mark_finished=args.mark_finished,
         )
         payload = {
             "mode": "simulate",

@@ -254,7 +254,7 @@ def sample_enterprise_structures(
                 group_id="space:restricted_exec",
                 group_kind="space",
                 display_name="Restricted Leadership Space",
-                member_actor_ids=tuple(internal_ids[: max(1, min(2, internal_n))]),
+                member_actor_ids=tuple(internal_ids[: max(1, min(2, internal_n - 1))]),
             ),
             GroupBootstrapSpec(
                 group_id="mail:all_internal",

@@ -82,19 +82,24 @@ pgcompany-create --mode light --domain-pack knowledge_collab --json
 pgcompany-create --mode bootstrap --domain-pack software_eng --actors 8 --days 5 --json
 pgcompany-create --mode bootstrap --spec path/to/company_spec.yaml --json
 
-# 3. $0 deterministic virtual-time simulation + frozen logical snapshot
-pgcompany-create --mode simulate --domain-pack supply_chain --days 2 --freeze-snapshot --json
+# 3. $0 deterministic virtual-time simulation + frozen logical snapshot + terminal read-only lock
+pgcompany-create --mode simulate --domain-pack supply_chain --days 2 \
+  --freeze-snapshot --snapshot-kind daily --mark-finished --json
 
-# 4. Live LLM simulation (requires pip install 'pgcompany[llm]', --confirm-live, and explicit caps)
+# 4. Live LLM simulation (requires pip install 'pgcompany[llm]', --confirm-live, and explicit caps;
+#    inherits database.pooled_dsn from --llm-config when --dsn/--config are omitted)
 pgcompany-create --mode simulate \
   --days 2 \
   --llm-config configs/llm.example.yaml \
+  --env-file .env \
   --confirm-live \
   --max-usd 5.0 \
   --max-tokens 500000 \
   --log-dir .local-data/sim_logs \
-  --freeze-snapshot --json
+  --freeze-snapshot --mark-finished --json
 ```
+
+> **Snapshot & Lifecycle Semantics**: `company_snapshots` persists `snapshot_kind` (`tick_0`, `daily`, `pre_fork`, or `manual`); custom `--snapshot-label` values are echoed in CLI/Python JSON output metadata while persisting `snapshot_kind` (defaulting to `manual`). Companies stay in `lifecycle_state='running'` unless `--mark-finished` (`mark_finished=True`) is passed explicitly.
 
 ---
 
