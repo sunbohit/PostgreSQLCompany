@@ -70,9 +70,31 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
-### `pgcompany-create` *(Upcoming)*
+### `pgcompany-create`
 
-Planned pure-stdlib thin CLI & Python facade (`create_company()` / `run_company_simulation()`) for one-command company synthesis, virtual-time simulation, and logical snapshot freezing — zero extra core dependencies and fail-closed `eval_holdout` defaults.
+Pure-stdlib thin CLI & high-level Python facade (`pgcompany.simulation.facade.create_company` / `run_company_simulation`) for one-command light synthesis, atomic `tick-0` bootstrapping, virtual-time simulation, and logical snapshot freezing — zero extra core dependencies and fail-closed `split_tag='eval_holdout'` defaults:
+
+```bash
+# 1. $0 light company synthesis (JSON output for scripting)
+pgcompany-create --mode light --domain-pack knowledge_collab --json
+
+# 2. Atomic tick-0 bootstrap (from scalar bounds or strict extra="forbid" YAML spec)
+pgcompany-create --mode bootstrap --domain-pack software_eng --actors 8 --days 5 --json
+pgcompany-create --mode bootstrap --spec path/to/company_spec.yaml --json
+
+# 3. $0 deterministic virtual-time simulation + frozen logical snapshot
+pgcompany-create --mode simulate --domain-pack supply_chain --days 2 --freeze-snapshot --json
+
+# 4. Live LLM simulation (requires pip install 'pgcompany[llm]', --confirm-live, and explicit caps)
+pgcompany-create --mode simulate \
+  --days 2 \
+  --llm-config configs/llm.example.yaml \
+  --confirm-live \
+  --max-usd 5.0 \
+  --max-tokens 500000 \
+  --log-dir .local-data/sim_logs \
+  --freeze-snapshot --json
+```
 
 ---
 

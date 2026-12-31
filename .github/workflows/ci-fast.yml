@@ -125,6 +125,7 @@ jobs:
             "$SMOKE_DIR/venv/bin/pgcompany-db-upgrade" heads
             "$SMOKE_DIR/venv/bin/pgcompany-config-migrate" --help >/dev/null
             "$SMOKE_DIR/venv/bin/pgcompany-llm-probe" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/pgcompany-create" --help >/dev/null
             cat <<'EOF' > "$SMOKE_DIR/consumer.py"
           import pgcompany
           from pgcompany.evaluation import SQLTaskVerifier
@@ -255,6 +256,16 @@ jobs:
               tpl = load_prompt_template(pname)
               assert len(tpl.template_sha256) == 64
 
+          # Verify pgcompany-create --help passes in ALL isolated extras (core, env, llm)
+          create_help = subprocess.run(
+              [".venv-isolated/bin/pgcompany-create", "--help"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          assert create_help.returncode == 0, f"pgcompany-create --help failed: {create_help.stderr}"
+          assert "--freeze-snapshot" in create_help.stdout
+
           if extra == "core":
               # Verify pgcompany.env_adapters imports cleanly WITHOUT optional pyarrow!
               import pgcompany.env_adapters as _ea
@@ -264,7 +275,12 @@ jobs:
               assert hasattr(_ea, "OpenEnvServer")
 
               # Verify ALL registered CLIs exit 0 on --help in pure [core] install (no httpx!)
-              for cli in ("pgcompany-db-upgrade", "pgcompany-config-migrate", "pgcompany-llm-probe"):
+              for cli in (
+                  "pgcompany-create",
+                  "pgcompany-db-upgrade",
+                  "pgcompany-config-migrate",
+                  "pgcompany-llm-probe",
+              ):
                   cli_res = subprocess.run(
                       [f".venv-isolated/bin/{cli}", "--help"],
                       capture_output=True,
@@ -282,6 +298,27 @@ jobs:
               assert probe_missing.returncode == 2
               assert "pgcompany[llm]" in probe_missing.stderr
               assert "Traceback" not in probe_missing.stderr
+
+              create_missing_llm = subprocess.run(
+                  [
+                      ".venv-isolated/bin/pgcompany-create",
+                      "--mode",
+                      "simulate",
+                      "--llm-config",
+                      "x.yaml",
+                      "--confirm-live",
+                      "--max-usd",
+                      "1.0",
+                      "--max-tokens",
+                      "1000",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert create_missing_llm.returncode == 2
+              assert "pgcompany[llm]" in create_missing_llm.stderr
+              assert "Traceback" not in create_missing_llm.stderr
 
           if extra == "llm":
               help_res = subprocess.run(

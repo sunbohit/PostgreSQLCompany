@@ -70,9 +70,31 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
-### `pgcompany-create` *（即将推出）*
+### `pgcompany-create`
 
-规划中的纯标准库极简 CLI 与 Python 薄门面（`create_company()` / `run_company_simulation()`），一行命令完成轻企业/长周期公司创建、虚拟时间模拟与逻辑快照冻结，零核心重依赖并默认 fail-closed 标记 `eval_holdout`。
+纯标准库极简 CLI 与高阶 Python 薄门面（`pgcompany.simulation.facade.create_company` / `run_company_simulation`），一行命令完成 `$0` 轻企业合成、原子 `tick-0` 初始化、虚拟时间模拟与逻辑快照冻结，零核心重依赖且默认 fail-closed 写入 `split_tag='eval_holdout'`：
+
+```bash
+# 1. $0 极速轻企业合成（--json 便于脚本编排）
+pgcompany-create --mode light --domain-pack knowledge_collab --json
+
+# 2. 原子 tick-0 初始化（支持标量参数采样或严格 extra="forbid" YAML Spec）
+pgcompany-create --mode bootstrap --domain-pack software_eng --actors 8 --days 5 --json
+pgcompany-create --mode bootstrap --spec path/to/company_spec.yaml --json
+
+# 3. $0 确定性虚拟时间模拟 + 冻结只读逻辑快照
+pgcompany-create --mode simulate --domain-pack supply_chain --days 2 --freeze-snapshot --json
+
+# 4. 真机 LLM 模拟（需 pip install 'pgcompany[llm]'，强制 --confirm-live 与正值预算帽）
+pgcompany-create --mode simulate \
+  --days 2 \
+  --llm-config configs/llm.example.yaml \
+  --confirm-live \
+  --max-usd 5.0 \
+  --max-tokens 500000 \
+  --log-dir .local-data/sim_logs \
+  --freeze-snapshot --json
+```
 
 ---
 

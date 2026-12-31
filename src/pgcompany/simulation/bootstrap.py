@@ -50,6 +50,7 @@ from pgcompany.contracts.kernel import (
     ObligationWrite,
 )
 from pgcompany.contracts.observation import MemoryRevocationMode
+from pgcompany.contracts.verification import SplitTag
 from pgcompany.kernel.acl import INTERNAL_TOKEN_ID, INTERNAL_TOKEN_KEY, ensure_acl_token
 from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.domain_pack import DomainPackRegistry
@@ -78,8 +79,13 @@ def bootstrap_company(
     initial_lifecycle_state: str = "running",
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
     prompt_override_dir: str | Path | None = None,
+    split_tag: SplitTag | None = None,
 ) -> BootstrapResult:
     """Execute the deterministic 5-step company initialization pipeline inside one atomic txn."""
+    if split_tag is not None and split_tag not in ("train", "val", "eval_holdout"):
+        raise ValueError(
+            f"Unsupported split_tag={split_tag!r}; expected 'train', 'val', or 'eval_holdout'"
+        )
     # Step 1: Boundary & strict fail-closed validation (ZERO DB writes if invalid!)
     val = validate_bootstrap_spec(raw_or_spec, registry=registry)
     if not val.is_valid or val.spec is None:
@@ -101,6 +107,9 @@ def bootstrap_company(
             "arrival_flows": [f.model_dump(mode="json") for f in spec.arrival_flows],
         },
     }
+    if split_tag is not None:
+        persisted_cfg["split_tag"] = split_tag
+        persisted_cfg["data_provenance"] = "synthetic_only"
 
     with conn.transaction():
         # Step 2: Org skeleton (companies, actors, groups, ACLs, bitemporal reports_to edges)

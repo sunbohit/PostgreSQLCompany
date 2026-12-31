@@ -319,6 +319,8 @@ def sample_enterprise_structures(
         seed_vis: Literal["internal", "group", "private"] = (
             "internal" if vis_posture == "open" else "group"
         )
+        budget_usd = f"${rng.randint(180, 890)},{rng.randint(100, 999)}"
+        cap_code = f"CAP-{idx + 1:02d}-{rng.randint(1000, 9999)}"
         seed_entities = (
             SeedEntitySpec(
                 entity_id="doc:project_brief",
@@ -330,6 +332,18 @@ def sample_enterprise_structures(
                 author_actor_id=internal_ids[0],
                 visibility=seed_vis,
                 shared_with_group_ids=("space:core_ops",) if seed_vis == "group" else (),
+            ),
+            SeedEntitySpec(
+                entity_id="doc:exec_budget_envelope",
+                entity_type="document",
+                title="Executive Q4 Budget Envelope",
+                body_text=(
+                    f"Restricted leadership envelope ({cap_code}): approved quarterly "
+                    f"operating cap is {budget_usd}, pending executive sign-off."
+                ),
+                author_actor_id=internal_ids[0],
+                visibility="group",
+                shared_with_group_ids=("space:restricted_exec",),
             ),
         )
 

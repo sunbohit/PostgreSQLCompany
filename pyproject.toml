@@ -93,6 +93,7 @@ Issues = "https://github.com/sunbohit/PostgreSQLCompany/issues"
 exclude-newer = "2026-12-30T23:59:59Z"
 
 [project.scripts]
+pgcompany-create = "pgcompany._cli_create:main"
 pgcompany-db-upgrade = "pgcompany.store.migrate:main"
 pgcompany-config-migrate = "pgcompany.contracts.config:main"
 pgcompany-llm-probe = "pgcompany._cli_llm_probe:main"
