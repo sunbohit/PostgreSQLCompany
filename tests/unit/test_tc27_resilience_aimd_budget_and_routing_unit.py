@@ -695,8 +695,25 @@ def test_tc27_aux_middleware_sync_async_failure_and_barrier_facade_guards_unit(
                 profile_id="actor_main",
                 messages=(LLMMessage(role="user", content="x"),),
             )
-            with pytest.raises(NotImplementedError):
-                reg.retry_middleware.execute_profile_sync("actor_main", req)
+            # Default LLMRegistry now auto-wires _SyncWireProfileExecutor out of the box (Probe 3)!
+            sync_wire_resp = reg.retry_middleware.execute_profile_sync("actor_main", req)
+            assert sync_wire_resp.text == "ok"
+
+            # Custom async-only profile_executor without sync_profile_executor raises cleanly
+            class _AsyncOnlyExec:
+                async def execute_profile(
+                    self, profile_id: str, request: LLMRequest
+                ) -> LLMResponse:
+                    raise NotImplementedError
+
+            async with LLMRegistry(
+                llm_cfg,
+                environ={"TC27_TEST_KEY": "k"},
+                profile_executor=_AsyncOnlyExec(),
+                clock=lambda: now[0],
+            ) as async_only_reg:
+                with pytest.raises(NotImplementedError):
+                    async_only_reg.retry_middleware.execute_profile_sync("actor_main", req)
 
             # Pre-arm cooldown on embed_384 and hit gate error on async & sync aux
             reg.retry_middleware.cooldowns.record("embed_p", "bge-small", 30.0)
@@ -979,3 +996,342 @@ def test_tc27_aux_middleware_sync_async_failure_and_barrier_facade_guards_unit(
             )
 
     asyncio.run(_check_facade_guards())
+
+
+def test_tc27_hardening_p0_1_lost_wakeup_relay_on_cd_budget_and_cancellation() -> None:
+    """P0 #1 (Probes 1 & 1c): W1 woken for single-probe recovery then exiting via cd_budget
+    LLMRateLimitError OR CancelledError during sleep MUST relay wakeup to W2 (zero deadlock!)."""
+    import time
+
+    from pgcompany.llm._telemetry import CooldownTracker
+
+    async def _probe_1_cd_budget_relay() -> None:
+        ctrl = AIMDConcurrencyController(max_limit=2, stagger_fn=lambda _cd, _mx: 0.0)
+        cd = CooldownTracker()
+
+        # Arm single-probe mode by taking a lease and releasing it with rate_limited=True
+        p0 = await ctrl.acquire(
+            provider_id="p",
+            profile_id="prof",
+            deployment="d",
+            deadline=time.monotonic() + 5.0,
+            wait_for_cooldown=True,
+            max_cooldown_wait_s=5.0,
+            already_waited_s=0.0,
+            cooldowns=cd,
+        )
+        await ctrl.release(p0, succeeded=False, rate_limited=True)
+
+        # Probe P acquires the single recovery probe slot
+        probe = await ctrl.acquire(
+            provider_id="p",
+            profile_id="prof",
+            deployment="d",
+            deadline=time.monotonic() + 5.0,
+            wait_for_cooldown=True,
+            max_cooldown_wait_s=5.0,
+            already_waited_s=0.0,
+            cooldowns=cd,
+        )
+        assert probe.is_probe is True
+
+        # W1 (tight Path A budget 0.01s) and W2 (healthy budget 10.0s) both block on cond.wait()
+        w1 = asyncio.create_task(
+            ctrl.acquire(
+                provider_id="p",
+                profile_id="prof",
+                deployment="d",
+                deadline=time.monotonic() + 2.0,
+                wait_for_cooldown=True,
+                max_cooldown_wait_s=0.01,
+                already_waited_s=0.0,
+                cooldowns=cd,
+            )
+        )
+        await asyncio.sleep(0.01)
+        w2 = asyncio.create_task(
+            ctrl.acquire(
+                provider_id="p",
+                profile_id="prof",
+                deployment="d",
+                deadline=time.monotonic() + 2.0,
+                wait_for_cooldown=True,
+                max_cooldown_wait_s=10.0,
+                already_waited_s=0.0,
+                cooldowns=cd,
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        # Probe P hits ANOTHER 429 with 0.05s cooldown and releases -> wakes W1 first
+        t0 = time.monotonic()
+        cd.record("p", "d", 0.05)
+        await ctrl.release(probe, succeeded=False, rate_limited=True)
+
+        with pytest.raises(LLMRateLimitError):
+            await w1
+
+        # W2 MUST NOT deadlock until 2.0s deadline; W1's relay wakes W2 within ~0.05s!
+        w2_lease = await asyncio.wait_for(w2, timeout=0.4)
+        elapsed = time.monotonic() - t0
+        assert w2_lease.is_probe is True
+        assert elapsed < 0.35
+        await ctrl.release(w2_lease, succeeded=True, rate_limited=False)
+
+    async def _probe_1c_cancel_during_sleep_relay() -> None:
+        ctrl = AIMDConcurrencyController(max_limit=2, stagger_fn=lambda _cd, _mx: 0.0)
+        cd = CooldownTracker()
+
+        p0 = await ctrl.acquire(
+            provider_id="p",
+            profile_id="prof",
+            deployment="d",
+            deadline=time.monotonic() + 5.0,
+            wait_for_cooldown=True,
+            max_cooldown_wait_s=5.0,
+            already_waited_s=0.0,
+            cooldowns=cd,
+        )
+        await ctrl.release(p0, succeeded=False, rate_limited=True)
+        probe = await ctrl.acquire(
+            provider_id="p",
+            profile_id="prof",
+            deployment="d",
+            deadline=time.monotonic() + 5.0,
+            wait_for_cooldown=True,
+            max_cooldown_wait_s=5.0,
+            already_waited_s=0.0,
+            cooldowns=cd,
+        )
+
+        w1_sleeping = asyncio.Event()
+
+        async def _w1_sleeper(secs: float) -> None:
+            w1_sleeping.set()
+            await asyncio.sleep(secs)
+
+        w1 = asyncio.create_task(
+            ctrl.acquire(
+                provider_id="p",
+                profile_id="prof",
+                deployment="d",
+                deadline=time.monotonic() + 2.0,
+                wait_for_cooldown=True,
+                max_cooldown_wait_s=10.0,
+                already_waited_s=0.0,
+                cooldowns=cd,
+                sleeper=_w1_sleeper,
+            )
+        )
+        await asyncio.sleep(0.01)
+        w2 = asyncio.create_task(
+            ctrl.acquire(
+                provider_id="p",
+                profile_id="prof",
+                deployment="d",
+                deadline=time.monotonic() + 2.0,
+                wait_for_cooldown=True,
+                max_cooldown_wait_s=10.0,
+                already_waited_s=0.0,
+                cooldowns=cd,
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        t0 = time.monotonic()
+        cd.record("p", "d", 0.08)
+        await ctrl.release(probe, succeeded=False, rate_limited=True)
+
+        # Wait until W1 enters cooldown sleep, then cancel W1!
+        await asyncio.wait_for(w1_sleeping.wait(), timeout=0.2)
+        w1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w1
+
+        # W2 MUST be woken via W1's cancellation relay and succeed promptly!
+        w2_lease = await asyncio.wait_for(w2, timeout=0.4)
+        elapsed = time.monotonic() - t0
+        assert w2_lease.is_probe is True
+        assert elapsed < 0.35
+        await ctrl.release(w2_lease, succeeded=True, rate_limited=False)
+
+    asyncio.run(_probe_1_cd_budget_relay())
+    asyncio.run(_probe_1c_cancel_during_sleep_relay())
+
+
+def test_tc27_hardening_p1_1_retry_after_zero_p2_max_retries_sync_wire_and_cli_resume() -> None:
+    """P1 #1 (Probe 2): Retry-After: 0 falls back to min jittered backoff instead of 0 retries.
+    P2 (Probe 2b): prov.max_retries=1 fires exact 2 wire attempts (not 5!).
+    P2 (Probe 3): Default LLMRegistry execute_profile_sync works across chat/responses/anthropic.
+    P2 (Probe 6): CLI --resume rejects all company-creation flags fail-closed."""
+    # 1. Probe 2: HTTP 429 with Retry-After: 0 & retry-after-ms: 0 retries and succeeds!
+    cfg_zero = LLMConfig.model_validate(_tc27_llm_dict(max_retries=2, total_timeout=30.0))
+    now = [100.0]
+    sleeps: list[float] = []
+
+    async def _asleep(s: float) -> None:
+        sleeps.append(s)
+        now[0] += s
+
+    calls = [0]
+
+    def _ra0_handler(_req: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        if calls[0] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "ra0"})
+        if calls[0] == 2:
+            return httpx.Response(429, headers={"retry-after-ms": "0"}, json={"error": "rams0"})
+        return httpx.Response(200, json=_ok_chat_json("recovered-from-ra0"))
+
+    async def _run_ra0() -> None:
+        async with LLMRegistry(
+            cfg_zero,
+            environ={"TC27_TEST_KEY": "k"},
+            transport=httpx.MockTransport(_ra0_handler),
+            clock=lambda: now[0],
+            sleeper=_asleep,
+            jitter_fn=lambda _d: 0.0,  # even with 0 jitter, min 0.05s floor prevents 0-retry abort!
+            stagger_fn=lambda _cd, _mx: 0.0,
+        ) as reg:
+            resp = await reg.provider.complete(
+                LLMRequest(
+                    role="actor_default",
+                    messages=(LLMMessage(role="user", content="ping"),),
+                )
+            )
+            assert resp.text == "recovered-from-ra0"
+            assert calls[0] == 3
+            assert sleeps == [pytest.approx(0.05), pytest.approx(0.05)]
+
+    asyncio.run(_run_ra0())
+
+    # 2. Probe 2b: prov.max_retries=1 under persistent 429 makes EXACTLY 2 attempts (not 5!)
+    cfg_r1 = LLMConfig.model_validate(_tc27_llm_dict(max_retries=1, total_timeout=30.0))
+    r1_calls = [0]
+
+    def _always_429(_req: httpx.Request) -> httpx.Response:
+        r1_calls[0] += 1
+        return httpx.Response(429, headers={"Retry-After": "0.1"}, json={"error": "429"})
+
+    async def _run_r1() -> None:
+        async with LLMRegistry(
+            cfg_r1,
+            environ={"TC27_TEST_KEY": "k"},
+            transport=httpx.MockTransport(_always_429),
+            clock=lambda: now[0],
+            sleeper=_asleep,
+            stagger_fn=lambda _cd, _mx: 0.0,
+        ) as reg:
+            with pytest.raises(LLMRateLimitError):
+                await reg.provider.complete(
+                    LLMRequest(
+                        role="actor_default",
+                        messages=(LLMMessage(role="user", content="ping"),),
+                    )
+                )
+
+    asyncio.run(_run_r1())
+    assert r1_calls[0] == 2
+
+    # 3. Probe 3: Default execute_profile_sync works across chat/responses/anthropic!
+    multi_cfg = LLMConfig.model_validate(
+        {
+            "providers": {
+                "p_chat": {
+                    "dialect": "openai_chat",
+                    "base_url": "https://chat.example.com/v1",
+                    "max_retries": 1,
+                    "auth": {"kind": "none"},
+                },
+                "p_resp": {
+                    "dialect": "openai_responses",
+                    "base_url": "https://resp.example.com/v1",
+                    "max_retries": 1,
+                    "auth": {"kind": "none"},
+                },
+                "p_anth": {
+                    "dialect": "anthropic_messages",
+                    "base_url": "https://anth.example.com",
+                    "max_retries": 1,
+                    "auth": {"kind": "none"},
+                },
+            },
+            "profiles": {
+                "chat_p": {"provider": "p_chat", "model": "m-chat"},
+                "resp_p": {"provider": "p_resp", "model": "m-resp"},
+                "anth_p": {"provider": "p_anth", "model": "m-anth"},
+            },
+            "roles": {"r1": "chat_p", "r2": "resp_p", "r3": "anth_p"},
+        }
+    )
+
+    def _multi_sync_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/responses"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp_1",
+                    "model": "m-resp",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "sync-resp-ok"}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+        if req.url.path.endswith("/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_1",
+                    "model": "m-anth",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "sync-anth-ok"}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+        return httpx.Response(200, json=_ok_chat_json("sync-chat-ok"))
+
+    async def _run_sync_dialects() -> None:
+        async with LLMRegistry(
+            multi_cfg,
+            sync_transport=httpx.MockTransport(_multi_sync_handler),
+        ) as reg:
+            for pid, expected in (
+                ("chat_p", "sync-chat-ok"),
+                ("resp_p", "sync-resp-ok"),
+                ("anth_p", "sync-anth-ok"),
+            ):
+                r = reg.retry_middleware.execute_profile_sync(
+                    pid,
+                    LLMRequest(
+                        profile_id=pid,
+                        messages=(LLMMessage(role="user", content="hello"),),
+                    ),
+                )
+                assert r.text == expected
+
+    asyncio.run(_run_sync_dialects())
+
+    # 4. Probe 6: CLI --resume rejects ALL company creation flags fail-closed!
+    parser = _build_parser()
+    cid_str = str(uuid.uuid4())
+    for extra_args in (
+        ["--actors", "8"],
+        ["--external-actors", "1"],
+        ["--days", "5"],
+        ["--spec", "spec.yaml"],
+        ["--domain-pack", "software_eng"],
+        ["--seed", "s1"],
+        ["--visibility-posture", "open"],
+        ["--split-tag", "train"],
+    ):
+        with pytest.raises(ValueError, match="cannot be combined with --resume"):
+            _validate_cli_args(
+                parser.parse_args(
+                    ["--mode", "simulate", "--resume", "--company-id", cid_str, *extra_args]
+                )
+            )

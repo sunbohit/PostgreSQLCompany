@@ -171,6 +171,15 @@ class AIMDConcurrencyController:
             retry_after_seconds=active_cd,
         )
 
+    async def _relay_wakeup(self, st: _DeploymentAIMDState, cond: asyncio.Condition) -> None:
+        """Pass wakeup baton to the next waiter if an alerted caller aborted before acquiring."""
+        async with cond:
+            if st.probe_required:
+                if st.in_flight == 0 and not st.probe_in_flight:
+                    cond.notify(1)
+            elif st.in_flight < st.limit:
+                cond.notify(1)
+
     async def acquire(
         self,
         *,
@@ -188,89 +197,101 @@ class AIMDConcurrencyController:
         """Wait out cooldown (when allowed) and acquire an AIMD / single-probe execution slot."""
         st = self._get_state(provider_id, deployment)
         waited = already_waited_s
+        woke_from_cond = False
 
-        while True:
-            active_cd = cooldowns.remaining(provider_id, deployment)
-            if active_cd > 0.0:
-                if not wait_for_cooldown:
-                    raise self._raise_cooldown_error(
-                        provider_id=provider_id,
-                        profile_id=profile_id,
-                        deployment=deployment,
-                        active_cd=active_cd,
-                    )
-                remaining = deadline - clock()
-                cd_budget = max_cooldown_wait_s - waited
-                if active_cd > cd_budget or active_cd >= remaining:
-                    raise self._raise_cooldown_error(
-                        provider_id=provider_id,
-                        profile_id=profile_id,
-                        deployment=deployment,
-                        active_cd=active_cd,
-                    )
-                max_extra = max(0.0, min(remaining - active_cd - 1e-4, cd_budget - active_cd))
-                stagger = max(0.0, min(max_extra, self._stagger_fn(active_cd, max_extra)))
-                sleep_s = active_cd + stagger
-                await sleeper(sleep_s)
-                waited += sleep_s
-                continue
-
-            cond = st.get_condition()
-            async with cond:
-                # Re-check cooldown inside the lock in case another worker just recorded a 429
-                inner_cd = cooldowns.remaining(provider_id, deployment)
-                if inner_cd > 0.0:
-                    continue
-
-                if st.probe_required:
-                    if not st.probe_in_flight and st.in_flight == 0:
-                        st.probe_in_flight = True
-                        st.in_flight += 1
-                        st.total_probes_sent += 1
-                        return AIMDLease(
-                            provider_id=provider_id,
-                            deployment=deployment,
-                            is_probe=True,
-                            cooldown_waited_seconds=waited,
-                        )
+        try:
+            while True:
+                active_cd = cooldowns.remaining(provider_id, deployment)
+                if active_cd > 0.0:
                     if not wait_for_cooldown:
                         raise self._raise_cooldown_error(
                             provider_id=provider_id,
                             profile_id=profile_id,
                             deployment=deployment,
-                            active_cd=max(inner_cd, 0.01),
-                            reason="cooling down (single recovery probe in flight)",
+                            active_cd=active_cd,
                         )
-                elif st.in_flight < st.limit:
-                    st.in_flight += 1
-                    return AIMDLease(
-                        provider_id=provider_id,
-                        deployment=deployment,
-                        is_probe=False,
-                        cooldown_waited_seconds=waited,
-                    )
+                    remaining = deadline - clock()
+                    cd_budget = max_cooldown_wait_s - waited
+                    if active_cd > cd_budget or active_cd >= remaining:
+                        raise self._raise_cooldown_error(
+                            provider_id=provider_id,
+                            profile_id=profile_id,
+                            deployment=deployment,
+                            active_cd=active_cd,
+                        )
+                    max_extra = max(0.0, min(remaining - active_cd - 1e-4, cd_budget - active_cd))
+                    stagger = max(0.0, min(max_extra, self._stagger_fn(active_cd, max_extra)))
+                    sleep_s = active_cd + stagger
+                    await sleeper(sleep_s)
+                    waited += sleep_s
+                    continue
 
-                rem = deadline - clock()
-                if rem <= 0.0:
-                    raise LLMTimeoutError(
-                        f"[{provider_id}/{profile_id}] Total request timeout exhausted while "
-                        "waiting for AIMD concurrency slot",
-                        provider_id=provider_id,
-                        profile_id=profile_id,
-                    )
-                if not wait_for_cooldown:
-                    st.fast_fail_waiters += 1
-                try:
-                    await asyncio.wait_for(cond.wait(), timeout=rem)
-                except TimeoutError as exc:
-                    raise LLMTimeoutError(
-                        f"[{provider_id}/{profile_id}] Wall-clock timeout waiting for AIMD slot",
-                        provider_id=provider_id,
-                        profile_id=profile_id,
-                    ) from exc
-                finally:
+                cond = st.get_condition()
+                async with cond:
+                    # Re-check cooldown inside the lock in case another worker just recorded a 429
+                    inner_cd = cooldowns.remaining(provider_id, deployment)
+                    if inner_cd > 0.0:
+                        continue
+
+                    if st.probe_required:
+                        if not st.probe_in_flight and st.in_flight == 0:
+                            st.probe_in_flight = True
+                            st.in_flight += 1
+                            st.total_probes_sent += 1
+                            return AIMDLease(
+                                provider_id=provider_id,
+                                deployment=deployment,
+                                is_probe=True,
+                                cooldown_waited_seconds=waited,
+                            )
+                        if not wait_for_cooldown:
+                            raise self._raise_cooldown_error(
+                                provider_id=provider_id,
+                                profile_id=profile_id,
+                                deployment=deployment,
+                                active_cd=max(inner_cd, 0.01),
+                                reason="cooling down (single recovery probe in flight)",
+                            )
+                    elif st.in_flight < st.limit:
+                        st.in_flight += 1
+                        return AIMDLease(
+                            provider_id=provider_id,
+                            deployment=deployment,
+                            is_probe=False,
+                            cooldown_waited_seconds=waited,
+                        )
+
+                    rem = deadline - clock()
+                    if rem <= 0.0:
+                        raise LLMTimeoutError(
+                            f"[{provider_id}/{profile_id}] Total request timeout exhausted while "
+                            "waiting for AIMD concurrency slot",
+                            provider_id=provider_id,
+                            profile_id=profile_id,
+                        )
                     if not wait_for_cooldown:
-                        st.fast_fail_waiters = max(0, st.fast_fail_waiters - 1)
+                        st.fast_fail_waiters += 1
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=rem)
+                        woke_from_cond = True
+                    except TimeoutError as exc:
+                        woke_from_cond = True
+                        raise LLMTimeoutError(
+                            f"[{provider_id}/{profile_id}] Wall-clock timeout waiting for "
+                            "AIMD slot",
+                            provider_id=provider_id,
+                            profile_id=profile_id,
+                        ) from exc
+                    except BaseException:
+                        woke_from_cond = True
+                        raise
+                    finally:
+                        if not wait_for_cooldown:
+                            st.fast_fail_waiters = max(0, st.fast_fail_waiters - 1)
+        except BaseException:
+            if woke_from_cond:
+                await self._relay_wakeup(st, st.get_condition())
+            raise
 
     async def release(
         self,

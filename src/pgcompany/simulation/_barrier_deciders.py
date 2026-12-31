@@ -348,86 +348,94 @@ class LLMBarrierDecider:
                 except ValueError:
                     work_window = None
 
-        assembled = await builder.aassemble(
-            obs=ctx.observation,
-            task_prompt=ctx.activation_prompt,
-            dialog_history=history,
-            obligations=ctx.active_obligations,
-            work_window=work_window,
-            append_dynamic_tail=True,
-            delta_mode=next_turn_num > 1,
-        )
-        combined_prompt_sha = canonical_sha256(
-            {
-                "static_prefix_prompt_sha256": builder.static_prefix.prompt_sha256,
-                "activation_prompt_sha256": ctx.prompt_sha256,
-            }
-        )
-
-        turn_messages: list[LLMMessage] = list(assembled.messages)
-        total_model_calls = 0
-        resp = None
-        valid_calls: tuple[LLMToolCall, ...] = ()
-
-        effective_role = self.resolve_role_for_actor(ctx.actor)
-        for read_round in range(self._max_read_rounds + 1):
-            req = LLMRequest(
-                messages=tuple(turn_messages),
-                system_prefix=builder.static_prefix.system_text,
-                tools=builder.static_prefix.tools,
-                role=effective_role,
-                profile_id=self._profile_id,
-                company_id=ctx.company_id,
-                caller_family=self._caller_family,
-                prefix_cache_key=builder.static_prefix.sha256,
-                max_output_tokens=self._max_output_tokens,
-                temperature=self._temperature,
-                reasoning_effort=self._reasoning_effort,
-                pinned=self._pinned,
+        try:
+            assembled = await builder.aassemble(
+                obs=ctx.observation,
+                task_prompt=ctx.activation_prompt,
+                dialog_history=history,
+                obligations=ctx.active_obligations,
+                work_window=work_window,
+                append_dynamic_tail=True,
+                delta_mode=next_turn_num > 1,
             )
-            resp = await self._provider.complete(req)
-            total_model_calls += 1
-
-            valid_calls = tuple(tc for tc in resp.tool_calls if tc.arguments is not None)
-            all_read_only = (
-                bool(valid_calls)
-                and len(valid_calls) == len(resp.tool_calls)
-                and all(tc.name in ctx.read_only_tool_names for tc in valid_calls)
+            combined_prompt_sha = canonical_sha256(
+                {
+                    "static_prefix_prompt_sha256": builder.static_prefix.prompt_sha256,
+                    "activation_prompt_sha256": ctx.prompt_sha256,
+                }
             )
-            if (
-                all_read_only
-                and ctx.read_tool_runner is not None
-                and read_round < self._max_read_rounds
-            ):
-                turn_messages.append(
-                    LLMMessage(role="assistant", content=resp.text, tool_calls=valid_calls)
+
+            turn_messages: list[LLMMessage] = list(assembled.messages)
+            total_model_calls = 0
+            resp = None
+            valid_calls: tuple[LLMToolCall, ...] = ()
+
+            effective_role = self.resolve_role_for_actor(ctx.actor)
+            for read_round in range(self._max_read_rounds + 1):
+                req = LLMRequest(
+                    messages=tuple(turn_messages),
+                    system_prefix=builder.static_prefix.system_text,
+                    tools=builder.static_prefix.tools,
+                    role=effective_role,
+                    profile_id=self._profile_id,
+                    company_id=ctx.company_id,
+                    caller_family=self._caller_family,
+                    prefix_cache_key=builder.static_prefix.sha256,
+                    max_output_tokens=self._max_output_tokens,
+                    temperature=self._temperature,
+                    reasoning_effort=self._reasoning_effort,
+                    pinned=self._pinned,
                 )
-                for tc in valid_calls:
-                    args = tc.arguments if tc.arguments is not None else {}
-                    rcpt = await asyncio.to_thread(ctx.read_tool_runner, tc.name, args)
+                resp = await self._provider.complete(req)
+                total_model_calls += 1
+
+                valid_calls = tuple(tc for tc in resp.tool_calls if tc.arguments is not None)
+                all_read_only = (
+                    bool(valid_calls)
+                    and len(valid_calls) == len(resp.tool_calls)
+                    and all(tc.name in ctx.read_only_tool_names for tc in valid_calls)
+                )
+                if (
+                    all_read_only
+                    and ctx.read_tool_runner is not None
+                    and read_round < self._max_read_rounds
+                ):
                     turn_messages.append(
-                        LLMMessage(
-                            role="tool",
-                            tool_call_id=tc.call_id,
-                            tool_name=tc.name,
-                            content=_format_receipt_for_history(rcpt),
-                        )
+                        LLMMessage(role="assistant", content=resp.text, tool_calls=valid_calls)
                     )
-                continue
-            break
+                    for tc in valid_calls:
+                        args = tc.arguments if tc.arguments is not None else {}
+                        rcpt = await asyncio.to_thread(ctx.read_tool_runner, tc.name, args)
+                        turn_messages.append(
+                            LLMMessage(
+                                role="tool",
+                                tool_call_id=tc.call_id,
+                                tool_name=tc.name,
+                                content=_format_receipt_for_history(rcpt),
+                            )
+                        )
+                    continue
+                break
 
-        if resp is None:  # pragma: no cover - loop always executes at least once
-            raise RuntimeError("LLMBarrierDecider produced no response")
+            if resp is None:  # pragma: no cover - loop always executes at least once
+                raise RuntimeError("LLMBarrierDecider produced no response")
 
-        # Stash tentative turn ONLY; never mutate _histories until Phase 3 commits!
-        self._pending_turns[ctx.event.dedup_token] = _PendingActorTurn(
-            actor_key=key,
-            base_messages=turn_messages,
-            final_assistant_text=resp.text,
-            phase3_tool_calls=valid_calls,
-            prev_rendered_versions=prev_versions,
-            prev_rendered_memory_ids=prev_mem_ids,
-        )
+            # Stash tentative turn ONLY; never mutate _histories until Phase 3 commits!
+            self._pending_turns[ctx.event.dedup_token] = _PendingActorTurn(
+                actor_key=key,
+                base_messages=turn_messages,
+                final_assistant_text=resp.text,
+                phase3_tool_calls=valid_calls,
+                prev_rendered_versions=prev_versions,
+                prev_rendered_memory_ids=prev_mem_ids,
+            )
+        except BaseException:
+            # Roll back delta-mode rendered-version/memory trackers immediately if proposal
+            # fails mid-turn (e.g. HTTP 429) so barrier retries never blind this actor!
+            self._pending_turns.pop(ctx.event.dedup_token, None)
+            builder._rendered_record_versions = dict(prev_versions)
+            builder._rendered_memory_ids = set(prev_mem_ids)
+            raise
 
         if resp.tool_calls:
             if not valid_calls:

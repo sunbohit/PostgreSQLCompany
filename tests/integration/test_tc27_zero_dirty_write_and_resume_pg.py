@@ -672,3 +672,277 @@ def test_tc27_a3_a4_skip_with_disclosure_429_isolation_non_retryable_halt_and_cl
     finally:
         if cid is not None:
             company_purger(cid)
+
+
+def test_tc27_hardening_p0_2_decider_delta_rollback_p1_2_skip_fatal_halt_and_recovered_count_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Live PG 17 hardening regressions for TC-27:
+    - P0 #2 (Probe 4): Turn 2 (delta_mode=True) sees new doc:urgent_t2_notice, hits HTTP 429
+      mid-propose(), barrier retries automatically -> Attempt 2 prompt MUST STILL contain
+      doc:urgent_t2_notice (zero delta-mode blinding!).
+    - P1 #2 (Probe 5): Under barrier_timeout_policy='skip_with_disclosure', non-retryable
+      401 LLMAuthError and LLMBudgetExceededError ALWAYS halt with 0 retries, 0 'missed' rows,
+      and 18-table byte-identical hashes (sibling actor NOT partially committed!).
+    - P2: arun_company_simulation(..., resume=False) truthfully reports recovered_in_flight."""
+    reg = build_default_registry()
+    cf = _conn_factory(db_cfg.pooled_dsn)
+    cid: uuid.UUID | None = None
+
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as conn:
+            boot = create_company(
+                conn,
+                domain_pack="knowledge_collab",
+                actors=3,
+                external_actors=0,
+                days=2,
+                seed="tc27-hardening-pg",
+                split_tag="train",
+                registry=reg,
+            )
+            cid = boot.company_id
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("DELETE FROM sim_event_queue WHERE company_id = %s", (cid,))
+                cur.execute("SELECT sim_clock FROM companies WHERE company_id = %s", (cid,))
+                row = cur.fetchone()
+                assert row is not None
+                t0: datetime = row[0]
+                cur.execute(
+                    "SELECT actor_id FROM actors WHERE company_id = %s AND actor_kind = 'internal' "
+                    "ORDER BY actor_id ASC",
+                    (cid,),
+                )
+                internals = [str(r[0]) for r in cur.fetchall()]
+                from pgcompany.store import sim_queue_repo
+
+                t1 = t0 + timedelta(minutes=10)
+                t2 = t0 + timedelta(minutes=20)
+                t3 = t0 + timedelta(minutes=30)
+                sim_queue_repo.enqueue_sim_event(
+                    cur,
+                    company_id=cid,
+                    worker_epoch=1,
+                    scheduled_time=t1,
+                    phase=PHASE_DECISION,
+                    event_kind="turn",
+                    actor_id=internals[0],
+                    dedup_token="tc27h:t1:a0",
+                )
+                sim_queue_repo.enqueue_sim_event(
+                    cur,
+                    company_id=cid,
+                    worker_epoch=1,
+                    scheduled_time=t2,
+                    phase=PHASE_DECISION,
+                    event_kind="turn",
+                    actor_id=internals[0],
+                    dedup_token="tc27h:t2:a0",
+                )
+
+        # --- Part A: P0 #2 (Probe 4) Turn-2 delta_mode rollback on 429 + barrier retry ---
+        llm_cfg = _build_pg_llm_cfg(total_timeout=10.0, max_retries=0)
+        from pgcompany.contracts.tools import ToolCallRequest
+        from pgcompany.kernel.tool_compile import execute_tool
+        from pgcompany.llm.registry import LLMRegistry
+        from pgcompany.simulation._barrier_deciders import LLMBarrierDecider
+        from pgcompany.simulation.scheduler import DiscreteEventScheduler
+
+        t2_attempt = [0]
+        t2_prompts_saw_notice: list[bool] = []
+        barrier_sleeps: list[float] = []
+
+        async def _fake_sleep(s: float) -> None:
+            barrier_sleeps.append(s)
+
+        def _probe4_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            all_text = json.dumps(body["messages"], ensure_ascii=False)
+            if "doc:urgent_t2_notice" in all_text or t2_attempt[0] > 0:
+                t2_attempt[0] += 1
+                t2_prompts_saw_notice.append("doc:urgent_t2_notice" in all_text)
+                if t2_attempt[0] == 1:
+                    return httpx.Response(
+                        429, headers={"Retry-After": "0.05"}, json={"error": "t2 429"}
+                    )
+            return _chat_wait_resp()
+
+        async def _run_probe4() -> None:
+            assert cid is not None
+            async with LLMRegistry(
+                llm_cfg,
+                environ={"TC27_PG_KEY": "k-pg"},
+                transport=httpx.MockTransport(_probe4_handler),
+            ) as llm_reg:
+                decider = LLMBarrierDecider(llm_reg.provider, role="actor_default")
+                sched = DiscreteEventScheduler(
+                    conn_factory=cf,
+                    company_id=cid,
+                    worker_epoch=1,
+                    registry=reg,
+                    decider=decider,
+                    max_barrier_retries=2,
+                    barrier_sleeper=_fake_sleep,
+                )
+                # Turn 1 commits cleanly so Turn 2 runs with delta_mode=True
+                s1 = await sched.step_next_timestamp()
+                assert s1 is not None and decider._turn_counts[(cid, internals[0])] == 1
+
+                # Publish urgent doc BEFORE Turn 2
+                with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as pconn:
+                    with pconn.transaction(), pconn.cursor() as pcur:
+                        pcur.execute(
+                            "SELECT current_commit_seq FROM companies WHERE company_id = %s",
+                            (cid,),
+                        )
+                        seq_row = pcur.fetchone()
+                        assert seq_row is not None
+                        cur_seq = int(seq_row[0])
+                    rcpt = execute_tool(
+                        pconn,
+                        ToolCallRequest(
+                            company_id=cid,
+                            command_id="tc27h:publish_notice",
+                            worker_epoch=1,
+                            actor_id=internals[1],
+                            observed_seq=cur_seq,
+                            as_of=t1 + timedelta(minutes=5),
+                            tool_name="publish_document",
+                            arguments={
+                                "entity_id": "doc:urgent_t2_notice",
+                                "title": "Urgent T2 Notice",
+                                "body": "Critical policy update visible in Turn 2.",
+                                "visibility": "internal",
+                            },
+                            origin_kind="actor",
+                        ),
+                        registry=reg,
+                    )
+                    assert rcpt.status == "committed"
+
+                # Turn 2: Attempt 1 gets 429 -> barrier retries -> Attempt 2 MUST still see notice!
+                s2 = await sched.step_next_timestamp()
+                assert s2 is not None
+                assert sched.barrier_retries == 1
+                assert t2_prompts_saw_notice == [True, True]
+
+        asyncio.run(_run_probe4())
+
+        # --- Part B: P1 #2 (Probe 5) skip_with_disclosure + 401/Budget MUST halt with 0 missed ---
+        with (
+            psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as conn,
+            conn.transaction(),
+            conn.cursor() as cur,
+        ):
+            from pgcompany.store import sim_queue_repo
+
+            sim_queue_repo.enqueue_sim_event(
+                cur,
+                company_id=cid,
+                worker_epoch=1,
+                scheduled_time=t3,
+                phase=PHASE_DECISION,
+                event_kind="turn",
+                actor_id=internals[0],
+                dedup_token="tc27h:t3:a0_ok",
+            )
+            sim_queue_repo.enqueue_sim_event(
+                cur,
+                company_id=cid,
+                worker_epoch=1,
+                scheduled_time=t3,
+                phase=PHASE_DECISION,
+                event_kind="turn",
+                actor_id=internals[1],
+                dedup_token="tc27h:t3:a1_fatal",
+            )
+            cur.execute("UPDATE companies SET sim_clock = %s WHERE company_id = %s", (t3, cid))
+
+        hashes_before_fatal = _snapshot_19_table_hashes(db_cfg.direct_dsn, cid)
+        fatal_mode = ["401"]
+
+        def _probe5_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            sys_txt = str(body["messages"][0]["content"])
+            if internals[0] in sys_txt:
+                # Healthy sibling tries to write a doc — MUST NOT be partially committed!
+                return _chat_tool_call_resp(
+                    "publish_document",
+                    {
+                        "entity_id": "doc:sibling_must_not_commit",
+                        "title": "Should Roll Back",
+                        "body": "Must never persist when sibling hits fatal error.",
+                        "visibility": "internal",
+                    },
+                )
+            if fatal_mode[0] == "401":
+                return httpx.Response(401, json={"error": {"message": "invalid key"}})
+            return _chat_wait_resp()
+
+        async def _run_probe5() -> None:
+            assert cid is not None
+            barrier_sleeps.clear()
+            with pytest.raises(BarrierTimeoutHaltError) as exc401:
+                await arun_company_simulation(
+                    cf,
+                    company_id=cid,
+                    max_ticks=1,
+                    llm_config=llm_cfg,
+                    confirm_live=True,
+                    max_usd=1.0,
+                    max_tokens=100_000,
+                    barrier_timeout_policy="skip_with_disclosure",
+                    max_barrier_retries=3,
+                    llm_transport=httpx.MockTransport(_probe5_handler),
+                    llm_environ={"TC27_PG_KEY": "k-pg"},
+                    barrier_sleeper=_fake_sleep,
+                )
+            assert any(f.error_type == "LLMAuthError" for f in exc401.value.failures)
+            assert barrier_sleeps == []
+            assert _snapshot_19_table_hashes(db_cfg.direct_dsn, cid) == hashes_before_fatal
+
+            # Same guarantee for LLMBudgetExceededError under skip_with_disclosure!
+            fatal_mode[0] = "budget"
+            barrier_sleeps.clear()
+            with pytest.raises(BarrierTimeoutHaltError) as exc_bud:
+                await arun_company_simulation(
+                    cf,
+                    company_id=cid,
+                    max_ticks=1,
+                    llm_config=llm_cfg,
+                    confirm_live=True,
+                    max_usd=1e-9,
+                    max_tokens=1,
+                    barrier_timeout_policy="skip_with_disclosure",
+                    max_barrier_retries=3,
+                    llm_transport=httpx.MockTransport(_probe5_handler),
+                    llm_environ={"TC27_PG_KEY": "k-pg"},
+                    barrier_sleeper=_fake_sleep,
+                )
+            assert any(f.error_type == "LLMBudgetExceededError" for f in exc_bud.value.failures)
+            assert barrier_sleeps == []
+            assert _snapshot_19_table_hashes(db_cfg.direct_dsn, cid) == hashes_before_fatal
+
+            # P2: resume=False truthfully reports recovered_in_flight when an in_flight row exists!
+            with (
+                psycopg.connect(db_cfg.direct_dsn, connect_timeout=10, autocommit=True) as dconn,
+                dconn.cursor() as dcur,
+            ):
+                dcur.execute(
+                    "UPDATE sim_event_queue SET status = 'in_flight' "
+                    "WHERE company_id = %s AND dedup_token = 'tc27h:t3:a0_ok'",
+                    (cid,),
+                )
+            res_nr = await arun_company_simulation(
+                cf,
+                company_id=cid,
+                max_ticks=1,
+                resume=False,
+            )
+            assert res_nr.recovered_in_flight == 1
+
+        asyncio.run(_run_probe5())
+    finally:
+        if cid is not None:
+            company_purger(cid)

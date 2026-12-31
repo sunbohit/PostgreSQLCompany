@@ -18,6 +18,7 @@ from pgcompany.llm.drivers._http import (
     build_usage,
     parse_tool_arguments,
     post_json,
+    post_json_sync,
     resolve_endpoint_url,
 )
 
@@ -232,6 +233,47 @@ async def call_anthropic_messages(
     }
     headers.update(await auth.get_headers())
     body, resp_headers, latency_ms = await post_json(
+        client,
+        url=url,
+        headers=headers,
+        query_params=provider_cfg.extra_query_params,
+        payload=payload,
+        timeout_seconds=provider_cfg.timeout_seconds,
+        provider_id=provider_id,
+        profile_id=profile_id,
+    )
+    return decode_anthropic_body(
+        body,
+        headers=resp_headers,
+        latency_ms=latency_ms,
+        provider_id=provider_id,
+        profile_id=profile_id,
+        profile_cfg=profile_cfg,
+    )
+
+
+def call_anthropic_messages_sync(
+    client: httpx.Client,
+    *,
+    provider_id: str,
+    profile_id: str,
+    provider_cfg: LLMProviderConfig,
+    profile_cfg: LLMProfileConfig,
+    auth: AuthProvider,
+    request: LLMRequest,
+) -> LLMResponse:
+    """Sync Anthropic ``/v1/messages`` call backed by dedicated ``httpx.Client``."""
+    url = resolve_endpoint_url(provider_cfg, profile_cfg, default_paths=_DEFAULT_PATHS)
+    payload = encode_anthropic_payload(
+        request, profile_cfg, provider_id=provider_id, profile_id=profile_id
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        **provider_cfg.extra_headers,
+    }
+    headers.update(auth.get_headers_sync())
+    body, resp_headers, latency_ms = post_json_sync(
         client,
         url=url,
         headers=headers,

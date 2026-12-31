@@ -56,7 +56,7 @@ def execute_profile_sync_impl(
         request_override=request.max_cooldown_wait_s,
         call_override=max_cooldown_wait_s,
     )
-    max_rl_retries = max(prov.max_retries, 4) if prov.max_retries > 0 else 0
+    max_rl_retries = prov.max_retries
     other_attempt = 0
     rl_attempt = 0
     waited_cd_s = 0.0
@@ -157,7 +157,7 @@ async def run_auxiliary_async_impl[T](
     budget_ledger.check_pre_call(company_id, provider_id=prof.provider, profile_id=profile_id)
     deadline = mw._clock() + prov.total_request_timeout_seconds
     eff_max_cd = mw._resolve_max_cooldown_wait(prov, call_override=max_cooldown_wait_s)
-    max_rl_retries = max(prov.max_retries, 4) if prov.max_retries > 0 else 0
+    max_rl_retries = prov.max_retries
     other_attempt = 0
     rl_attempt = 0
     waited_cd_s = 0.0
@@ -330,7 +330,7 @@ def run_auxiliary_sync_impl[T](
     budget_ledger.check_pre_call(company_id, provider_id=prof.provider, profile_id=profile_id)
     deadline = mw._clock() + prov.total_request_timeout_seconds
     eff_max_cd = mw._resolve_max_cooldown_wait(prov, call_override=max_cooldown_wait_s)
-    max_rl_retries = max(prov.max_retries, 4) if prov.max_retries > 0 else 0
+    max_rl_retries = prov.max_retries
     other_attempt = 0
     rl_attempt = 0
     waited_cd_s = 0.0

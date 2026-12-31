@@ -84,7 +84,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--split-tag",
         choices=("train", "val", "eval_holdout"),
-        default="eval_holdout",
+        default=None,
         help="Split firewall tag persisted in companies.config_json (default: eval_holdout)",
     )
     parser.add_argument(
@@ -304,6 +304,21 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
             raise ValueError("--resume requires --company-id")
         if args.company_id is not None and not args.resume:
             raise ValueError("--company-id requires --resume")
+        if args.resume:
+            for flag, active in (
+                ("--spec", args.spec is not None),
+                ("--domain-pack", args.domain_pack is not None),
+                ("--actors", args.actors is not None),
+                ("--external-actors", args.external_actors is not None),
+                ("--days", args.days is not None),
+                ("--seed", args.seed is not None),
+                ("--visibility-posture", args.visibility_posture is not None),
+                ("--split-tag", args.split_tag is not None),
+            ):
+                if active:
+                    raise ValueError(
+                        f"{flag} cannot be combined with --resume (resuming an existing company)"
+                    )
         if args.snapshot_kind is not None and not args.freeze_snapshot:
             raise ValueError("--snapshot-kind requires --freeze-snapshot")
         if args.snapshot_label is not None and not args.freeze_snapshot:
@@ -397,6 +412,12 @@ def main(argv: list[str] | None = None) -> int:
                 strict_raw_tokens=bool(args.strict_raw_tokens),
             )
 
+        from pgcompany.contracts.verification import SplitTag
+
+        raw_split = args.split_tag
+        eff_split_tag: SplitTag = (
+            "train" if raw_split == "train" else "val" if raw_split == "val" else "eval_holdout"
+        )
         if args.mode in ("bootstrap", "simulate") and not args.resume:
             resolve_company_bootstrap_spec(
                 spec=args.spec,
@@ -406,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
                 days=args.days,
                 seed=args.seed,
                 visibility_posture=args.visibility_posture,
-                split_tag=args.split_tag,
+                split_tag=eff_split_tag,
             )
 
         dsn = _resolve_dsn(args.dsn, args.config or args.llm_config)
@@ -450,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
                     ProceduralSynthesisConfig(
                         root_seed=args.seed or "default",
                         count=eff_count,
-                        split_tag=args.split_tag,
+                        split_tag=eff_split_tag,
                         bounds=bounds,
                     ),
                 )
@@ -465,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
             ]
             payload: dict[str, Any] = {
                 "mode": "light",
-                "split_tag": args.split_tag,
+                "split_tag": eff_split_tag,
                 "count": len(items),
                 "company_id": items[0]["company_id"] if len(items) == 1 else None,
                 "domain_pack": eff_pack,
@@ -490,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
                     days=args.days,
                     seed=args.seed,
                     visibility_posture=args.visibility_posture,
-                    split_tag=args.split_tag,
+                    split_tag=eff_split_tag,
                 )
 
             if args.mode == "bootstrap":
@@ -499,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
                     "company_id": str(boot.company_id),
                     "org_name": boot.org_name,
                     "domain_pack": boot.domain_pack,
-                    "split_tag": args.split_tag,
+                    "split_tag": eff_split_tag,
                     "internal_actor_count": boot.internal_actor_count,
                     "external_actor_count": boot.external_actor_count,
                     "tick0_snapshot_id": str(boot.tick0_snapshot_id),

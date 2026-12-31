@@ -278,11 +278,10 @@ class RetryCooldownMiddleware:
         prefer_fallback_on_429: bool,
     ) -> bool:
         """Record 429 cooldown and return whether caller should loop and wait via AIMD gate."""
-        cd = (
-            exc.retry_after_seconds
-            if exc.retry_after_seconds is not None
-            else self._jitter_fn(self._base_backoff * (2**rl_attempt))
-        )
+        if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0.0:
+            cd = exc.retry_after_seconds
+        else:
+            cd = max(0.05, self._jitter_fn(self._base_backoff * (2**rl_attempt)))
         self.cooldowns.record(prof.provider, prof.effective_deployment, cd)
         if prefer_fallback_on_429 or not wait_for_cooldown:
             return False
@@ -328,7 +327,7 @@ class RetryCooldownMiddleware:
             request_override=request.max_cooldown_wait_s,
             call_override=max_cooldown_wait_s,
         )
-        max_rl_retries = max(prov.max_retries, 4) if prov.max_retries > 0 else 0
+        max_rl_retries = prov.max_retries
         other_attempt = 0
         rl_attempt = 0
         waited_cd_s = 0.0

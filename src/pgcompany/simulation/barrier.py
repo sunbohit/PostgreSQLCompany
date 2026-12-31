@@ -500,10 +500,11 @@ class DecisionBarrier:
             barrier_time, claimed, contexts
         )
 
-        # TC-27: HTTP 429 rate limits ALWAYS revert & halt/retry (NEVER written as business
+        # TC-27: HTTP 429 rate limits and non-retryable fatal errors (LLMAuthError,
+        # LLMBudgetExceededError, etc.) ALWAYS revert & halt (NEVER written as business
         # status='missed' even when timeout_policy='skip_with_disclosure'!).
-        has_rate_limit = any(d.is_rate_limit for d in disclosures)
-        if disclosures and (has_rate_limit or self._timeout_policy == "halt"):
+        must_halt = any(d.is_rate_limit or (not d.retryable) for d in disclosures)
+        if disclosures and (must_halt or self._timeout_policy == "halt"):
             self._revert_halted_barrier(claimed)
             on_reverted = getattr(self._decider, "on_barrier_reverted", None)
             if callable(on_reverted):

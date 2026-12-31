@@ -35,6 +35,7 @@ from pgcompany.llm.drivers import (
     call_openai_embeddings,
     call_openai_embeddings_sync,
     dispatch_chat_call,
+    dispatch_chat_call_sync,
     get_chat_driver,
 )
 from pgcompany.llm.middleware import (
@@ -94,6 +95,34 @@ class _WireProfileExecutor:
         prov = self._cfg.providers[prof.provider]
         return await dispatch_chat_call(
             self._clients[prof.provider],
+            provider_id=prof.provider,
+            profile_id=profile_id,
+            provider_cfg=prov,
+            profile_cfg=prof,
+            auth=self._auths[prof.provider],
+            request=request,
+        )
+
+
+class _SyncWireProfileExecutor:
+    """Sync wire ``SyncProfileExecutor`` reusing ``LLMRegistry.get_sync_client``."""
+
+    def __init__(
+        self,
+        *,
+        registry: LLMRegistry,
+        llm_cfg: LLMConfig,
+        auths: dict[str, AuthProvider],
+    ) -> None:
+        self._registry = registry
+        self._cfg = llm_cfg
+        self._auths = auths
+
+    def execute_profile_sync(self, profile_id: str, request: LLMRequest) -> LLMResponse:
+        prof = self._cfg.profiles[profile_id]
+        prov = self._cfg.providers[prof.provider]
+        return dispatch_chat_call_sync(
+            self._registry.get_sync_client(prof.provider),
             provider_id=prof.provider,
             profile_id=profile_id,
             provider_cfg=prov,
@@ -375,13 +404,22 @@ class LLMRegistry:
             if profile_executor is not None
             else _WireProfileExecutor(llm_cfg=llm_cfg, clients=self._clients, auths=self._auths)
         )
+        sync_wire: SyncProfileExecutor | None = (
+            sync_profile_executor
+            if sync_profile_executor is not None
+            else (
+                _SyncWireProfileExecutor(registry=self, llm_cfg=llm_cfg, auths=self._auths)
+                if profile_executor is None
+                else None
+            )
+        )
         audited = UsageAndAuditMiddleware(
             wire,
             llm_cfg=llm_cfg,
             collector=self.usage_collector,
             audit_hook=audit_hook,
             clock=eff_clock,
-            sync_inner=sync_profile_executor,
+            sync_inner=sync_wire,
         )
         retry_kwargs: dict[str, Any] = {
             "llm_cfg": llm_cfg,
@@ -392,7 +430,7 @@ class LLMRegistry:
             "jitter_fn": jitter_fn,
             "aimd": self.aimd_controller,
             "max_cooldown_wait_s": max_cooldown_wait_s,
-            "sync_inner": audited if sync_profile_executor is not None else None,
+            "sync_inner": audited if sync_wire is not None else None,
         }
         if sleeper is not None:
             retry_kwargs["sleeper"] = sleeper

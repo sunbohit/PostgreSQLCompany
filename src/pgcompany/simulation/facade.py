@@ -575,10 +575,9 @@ async def arun_company_simulation(
                     phase2_handlers=phase2,
                     **sched_extra,
                 )
-                if resume:
-                    recovered_count = sched.recover_in_flight()
+                recovered_count = sched.recover_in_flight()
                 sched_res = await sched.run_until(
-                    until=until, max_timestamps=eff_max_ticks, recover_on_start=not resume
+                    until=until, max_timestamps=eff_max_ticks, recover_on_start=False
                 )
         else:
             eff_decider = decider or StubBarrierDecider(_default_stub_handler)
@@ -592,10 +591,9 @@ async def arun_company_simulation(
                 phase2_handlers=phase2,
                 **sched_extra,
             )
-            if resume:
-                recovered_count = sched.recover_in_flight()
+            recovered_count = sched.recover_in_flight()
             sched_res = await sched.run_until(
-                until=until, max_timestamps=eff_max_ticks, recover_on_start=not resume
+                until=until, max_timestamps=eff_max_ticks, recover_on_start=False
             )
     finally:
         if log_writer is not None:
