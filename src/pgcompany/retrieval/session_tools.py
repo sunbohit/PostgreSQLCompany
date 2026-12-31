@@ -65,16 +65,17 @@ READ_RECORD_PAGE_CANONICAL_SPEC = CanonicalToolSpec(
         exposed_name="read_record_page",
         description=(
             "Read a short record in full or a positioned character-offset page of a long "
-            "record, returning outline landmarks and honest read_scope ('full' or 'partial(...)')."
+            "record, returning outline landmarks and honest read_scope ('full' or 'partial(...)'). "
+            "Optional parameters may be omitted or null."
         ),
         parameters_schema={
             "type": "object",
             "properties": {
                 "entity_id": {"type": "string", "minLength": 1},
-                "char_start": {"type": "integer", "minimum": 0},
-                "char_end": {"type": "integer", "minimum": 0},
-                "search_term": {"type": "string", "minLength": 1},
-                "page_chars": {"type": "integer", "minimum": 1, "maximum": 20000},
+                "char_start": {"type": ["integer", "null"], "minimum": 0},
+                "char_end": {"type": ["integer", "null"], "minimum": 0},
+                "search_term": {"type": ["string", "null"]},
+                "page_chars": {"type": ["integer", "null"], "minimum": 1, "maximum": 20000},
             },
             "required": ["entity_id"],
             "additionalProperties": False,
@@ -100,42 +101,67 @@ def list_session_retrieval_tools(
 def parse_read_page_arguments(
     args: Mapping[str, Any],
 ) -> tuple[str, CharSpan | None, str | None, int]:
-    """Strictly validate ``read_record_page`` arguments (no bare int/bool coercions)."""
+    """Strictly validate ``read_record_page`` arguments while tolerating strict-schema sentinels.
+
+    Nullable optional fields (``None``), whitespace-only ``search_term``, and the zero-length
+    default sentinel ``(char_start=0, char_end=0)`` emitted by strict structured-output tool
+    callers are normalized to omitted (``None``); malformed types, negative bounds, non-zero
+    empty/inverted spans, and genuine span-vs-search_term conflicts remain strictly rejected.
+    """
     raw_eid = args.get("entity_id")
     if not isinstance(raw_eid, str) or not raw_eid.strip():
         raise ValueError("read_record_page requires non-empty string 'entity_id'")
     entity_id = raw_eid.strip()
 
-    raw_page_chars = args.get("page_chars", DEFAULT_PAGE_CHARS)
-    if type(raw_page_chars) is not int or not (1 <= raw_page_chars <= 20_000):
+    raw_page_chars = args.get("page_chars")
+    if raw_page_chars is None:
+        page_chars = DEFAULT_PAGE_CHARS
+    elif type(raw_page_chars) is not int or not (1 <= raw_page_chars <= 20_000):
         raise ValueError("page_chars must be an integer in [1, 20000]")
+    else:
+        page_chars = raw_page_chars
 
     raw_start = args.get("char_start")
     raw_end = args.get("char_end")
     raw_term = args.get("search_term")
 
+    if raw_start is not None and (type(raw_start) is not int or raw_start < 0):
+        raise ValueError("char_start must be a non-negative integer")
+    if raw_end is not None and (type(raw_end) is not int or raw_end < 0):
+        raise ValueError("char_end must be a non-negative integer")
+
+    # Strict-schema LLM callers often fill all declared optional fields with 0/0 or whitespace
+    # when intending "not provided". Normalize those exact no-op sentinels to omitted.
+    if raw_start == 0 and raw_end == 0:
+        raw_start = None
+        raw_end = None
+
+    search_term: str | None = None
     if raw_term is not None:
-        if not isinstance(raw_term, str) or not raw_term.strip():
-            raise ValueError("search_term must be a non-empty string when provided")
+        if not isinstance(raw_term, str):
+            raise ValueError("search_term must be a string or null when provided")
+        stripped = raw_term.strip()
+        if stripped:
+            search_term = stripped
+
+    if search_term is not None:
         if raw_start is not None or raw_end is not None:
             raise ValueError("Specify at most one of char_start/char_end or search_term")
-        return entity_id, None, raw_term.strip(), raw_page_chars
+        return entity_id, None, search_term, page_chars
 
     if raw_start is None and raw_end is None:
-        return entity_id, None, None, raw_page_chars
+        return entity_id, None, None, page_chars
 
     if raw_start is None:
         raise ValueError("char_end requires char_start")
-    if type(raw_start) is not int or raw_start < 0:
-        raise ValueError("char_start must be a non-negative integer")
 
     if raw_end is None:
-        char_end = raw_start + raw_page_chars
+        char_end = raw_start + page_chars
     else:
-        if type(raw_end) is not int or raw_end <= raw_start:
+        if raw_end <= raw_start:
             raise ValueError("char_end must be an integer > char_start")
         char_end = raw_end
-    return entity_id, CharSpan(char_start=raw_start, char_end=char_end), None, raw_page_chars
+    return entity_id, CharSpan(char_start=raw_start, char_end=char_end), None, page_chars
 
 
 def update_cumulative_read_coverage(

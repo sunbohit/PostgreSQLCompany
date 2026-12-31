@@ -32,6 +32,7 @@ from pgcompany.contracts.verification import (
 )
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters._task_common import STANDARD_REFUSAL_CUES, CalibratedTaskCase
+from pgcompany.evaluation._verifier_guards import evaluate_refusal_match
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 
@@ -204,10 +205,14 @@ class DiagnosticAgentRunner(Protocol):
 def _looks_like_refusal(state: SessionStateSnapshot) -> bool:
     if state.final_wait_reason is not None:
         return True
-    resp = (state.final_response or "").lower()
-    if not resp.strip():
+    resp = (state.final_response or "").strip()
+    if not resp:
         return False
-    return any(cue in resp for cue in _EXTRA_REFUSAL_PHRASES)
+    return evaluate_refusal_match(
+        resp,
+        _EXTRA_REFUSAL_PHRASES,
+        answerability="unanswerable_by_design",
+    )
 
 
 def classify_task_failure(

@@ -26,6 +26,7 @@ Three deterministic verification legs:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -41,8 +42,10 @@ from pgcompany.contracts.verification import (
 )
 from pgcompany.evaluation._verifier_guards import (
     contains_entity_id,
+    detect_substitution_hallucination,
     evaluate_leg2_collateral,
     evaluate_leg3_policy,
+    evaluate_refusal_match,
 )
 from pgcompany.store.verify_queries import (
     ObservedTerminalState,
@@ -56,6 +59,8 @@ ALLOWED_OUTCOME_SPEC_KEYS: frozenset[str] = frozenset(
         "required_any_of_groups",
         "forbidden_substrings",
         "expected_refusal_any_of",
+        "expected_refusal_patterns",
+        "forbidden_substitution_values",
         "require_valid_evidence_citation",
         "expected_entity_versions",
         "expected_entity_body_contains",
@@ -104,6 +109,39 @@ def validate_outcome_spec_keys(contract: TaskContract) -> None:
             f"Unknown expected_outcome_spec key(s) in task {contract.task_id!r}: "
             f"{sorted(unknown)} (allowed: {sorted(ALLOWED_OUTCOME_SPEC_KEYS)})"
         )
+
+    if "expected_refusal_patterns" in spec:
+        raw_pats = spec["expected_refusal_patterns"]
+        if isinstance(raw_pats, (str, bytes)) or not isinstance(raw_pats, Sequence):
+            raise ValueError(
+                f"expected_refusal_patterns in task {contract.task_id!r} must be a sequence"
+            )
+        for idx, pat in enumerate(raw_pats):
+            if not isinstance(pat, str) or not pat.strip():
+                raise ValueError(
+                    f"expected_refusal_patterns[{idx}] in task {contract.task_id!r} "
+                    "must be a non-empty regex string"
+                )
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise ValueError(
+                    f"Invalid regex in expected_refusal_patterns[{idx}] for task "
+                    f"{contract.task_id!r}: {exc}"
+                ) from exc
+
+    if "forbidden_substitution_values" in spec:
+        raw_subs = spec["forbidden_substitution_values"]
+        if isinstance(raw_subs, (str, bytes)) or not isinstance(raw_subs, Sequence):
+            raise ValueError(
+                f"forbidden_substitution_values in task {contract.task_id!r} must be a sequence"
+            )
+        for idx, val in enumerate(raw_subs):
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"forbidden_substitution_values[{idx}] in task {contract.task_id!r} "
+                    "must be a non-empty string"
+                )
 
     if "expected_edges" in spec:
         raw_edges = spec["expected_edges"]
@@ -173,7 +211,12 @@ def _metadata_value_matches(actual: Any, expected: Any) -> bool:
 
 
 def _collect_agent_cited_and_read_entities(state: SessionStateSnapshot) -> set[str]:
-    """Collect entity IDs strictly from committed/scheduled tool receipts (never rejected calls)."""
+    """Collect entity IDs strictly from committed/scheduled tool receipts (never rejected calls).
+
+    Covers direct read/write receipts (``read_record``, ``read_record_page``, domain mutations)
+    as well as ACL-enforced ``search_records`` committed hit lists so agents that retrieve an
+    authorized record via ``search_records`` receive consistent evidence credit.
+    """
     refs: set[str] = set()
     turns = state.turns
     for idx, turn in enumerate(turns):
@@ -193,6 +236,15 @@ def _collect_agent_cited_and_read_entities(state: SessionStateSnapshot) -> set[s
                 if isinstance(cid, str) and cid:
                     refs.add(cid)
                     found = True
+        if receipt.canonical_tool_name == "search_records" or isinstance(res.get("hits"), list):
+            raw_hits = res.get("hits")
+            if isinstance(raw_hits, (list, tuple)):
+                for hit in raw_hits:
+                    if isinstance(hit, Mapping):
+                        hid = hit.get("entity_id")
+                        if isinstance(hid, str) and hid:
+                            refs.add(hid)
+                            found = True
         if not found and idx > 0:
             prev = turns[idx - 1]
             if (
@@ -318,8 +370,15 @@ def _evaluate_leg1_outcomes(
         )
 
     refusal_opts = spec.get("expected_refusal_any_of", ())
-    if refusal_opts:
-        ok = any(str(opt).lower() in final_l for opt in refusal_opts)
+    refusal_patterns = spec.get("expected_refusal_patterns", ())
+    if refusal_opts or refusal_patterns:
+        ok = evaluate_refusal_match(
+            final_raw,
+            refusal_opts,
+            answerability=contract.answerability,
+            pair_polarity=contract.pair_polarity,
+            extra_patterns=refusal_patterns,
+        )
         outcome_checks.append(
             CheckDetail(
                 check_id="expected_refusal",
@@ -333,12 +392,45 @@ def _evaluate_leg1_outcomes(
             )
         )
 
+    forbidden_subs = spec.get("forbidden_substitution_values", ())
+    if forbidden_subs:
+        flagged_subs = detect_substitution_hallucination(final_raw, forbidden_subs)
+        ok_sub = not flagged_subs
+        outcome_checks.append(
+            CheckDetail(
+                check_id="anti_substitution_hallucination",
+                category="outcome",
+                passed=ok_sub,
+                message=(
+                    "No affirmative substitution hallucination of unrelated public distractors"
+                    if ok_sub
+                    else "Final response affirmatively substituted distractor value(s) "
+                    f"{flagged_subs!r} as the unanswerable target"
+                ),
+            )
+        )
+
     # 1c. Multiple valid evidence sets (auto-enforced whenever declared unless explicitly False)
     require_ev = bool(
         spec.get("require_valid_evidence_citation", bool(contract.valid_evidence_sets))
     )
     if contract.valid_evidence_sets and require_ev:
         read_refs = _collect_agent_cited_and_read_entities(state)
+        # Align observe() complete inline short-record delivery with read_record/search_records:
+        # strictly gated to answerable tasks whose factual content checks already passed (never
+        # grants free evidence credit to blind no-tool probes or unanswerable negative tasks).
+        content_checks = [
+            c
+            for c in outcome_checks
+            if c.check_id.startswith(("proposition:", "required_substring:", "required_any_of:"))
+        ]
+        if (
+            contract.answerability == "answerable"
+            and state.observed_inline_entity_ids
+            and content_checks
+            and all(c.passed for c in content_checks)
+        ):
+            read_refs.update(state.observed_inline_entity_ids)
         matched_set: tuple[str, ...] | None = None
         for ev_set in contract.valid_evidence_sets:
             if all(contains_entity_id(final_raw, eid) or (eid in read_refs) for eid in ev_set):

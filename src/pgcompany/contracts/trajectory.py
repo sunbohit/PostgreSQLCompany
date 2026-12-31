@@ -271,6 +271,7 @@ class SessionStateSnapshot:
     had_infra_error: bool
     last_infra_error: InfraErrorInfo | None
     canonical_tool_calls: tuple[tuple[str, dict[str, Any]], ...] = ()
+    observed_inline_entity_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

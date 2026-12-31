@@ -29,6 +29,7 @@ from pgcompany.contracts.verification import (
     MutationCalibrationReport,
     TaskContract,
 )
+from pgcompany.evaluation._verifier_guards import strip_refusal_matches
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.store.verify_queries import (
     CommittedEntityWriteRow,
@@ -161,7 +162,12 @@ def _strip_agent_evidence_turns(state: SessionStateSnapshot) -> SessionStateSnap
         )
         for t in state.turns
     )
-    return replace(state, turns=cleaned_turns, final_response="Unrelated response.")
+    return replace(
+        state,
+        turns=cleaned_turns,
+        final_response="Unrelated response.",
+        observed_inline_entity_ids=(),
+    )
 
 
 def _generate_assertion_mutants(
@@ -238,18 +244,38 @@ def _generate_assertion_mutants(
             )
         )
 
-    # 5. expected_refusal_any_of
+    # 5. expected_refusal_any_of / expected_refusal_patterns
     refusal_opts = spec.get("expected_refusal_any_of", ())
-    if refusal_opts:
-        stripped = base_resp
-        for opt in refusal_opts:
-            stripped = _strip_ci(stripped, str(opt))
+    refusal_pats = spec.get("expected_refusal_patterns", ())
+    if refusal_opts or refusal_pats:
+        stripped = strip_refusal_matches(
+            base_resp,
+            refusal_opts,
+            answerability=contract.answerability,
+            pair_polarity=contract.pair_polarity,
+            extra_patterns=refusal_pats,
+        )
         mutants.append(
             (
                 "expected_refusal",
                 "expected_refusal",
-                "Stripped refusal cues from final response",
+                "Stripped literal and natural workplace refusal cues from final response",
                 replace(golden_state, final_response=stripped),
+                db_state,
+            )
+        )
+
+    # 5b. forbidden_substitution_values (anti-substitution hallucination guard)
+    for sub_idx, sub_val in enumerate(spec.get("forbidden_substitution_values", ())):
+        mutants.append(
+            (
+                f"anti_substitution_hallucination:{sub_idx}",
+                "anti_substitution_hallucination",
+                f"Injected affirmative substitution claim for distractor {sub_val!r}",
+                replace(
+                    golden_state,
+                    final_response=f"{base_resp} The exact confidential final value is {sub_val}.",
+                ),
                 db_state,
             )
         )

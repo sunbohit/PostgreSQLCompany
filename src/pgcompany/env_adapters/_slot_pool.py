@@ -391,9 +391,13 @@ def run_episode_read_page_sync(
         raise GymProtocolError(400, "INVALID_REQUEST", str(exc)) from exc
 
     clean_args: dict[str, Any] = {"entity_id": eid}
-    for k in ("char_start", "char_end", "search_term", "page_chars"):
-        if k in raw_args and raw_args[k] is not None:
-            clean_args[k] = raw_args[k]
+    if at_span is not None:
+        clean_args["char_start"] = at_span.char_start
+        clean_args["char_end"] = at_span.char_end
+    if search_term is not None:
+        clean_args["search_term"] = search_term
+    if raw_args.get("page_chars") is not None:
+        clean_args["page_chars"] = page_chars
     cmd_id = f"{episode_id}:read_page-{len(session.turns)}"
 
     try:

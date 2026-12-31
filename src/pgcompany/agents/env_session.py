@@ -85,6 +85,16 @@ from pgcompany.simulation.observe import observe
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
 
 
+def _extract_full_inline_entity_ids(obs: ObservationEnvelope) -> set[str]:
+    """Return entity IDs whose complete text fits untruncated inside ``summary_snippet``."""
+    out: set[str] = set()
+    for rec in obs.records:
+        collapsed = " ".join(rec.body_text.split())
+        if collapsed and collapsed == rec.summary_snippet:
+            out.add(rec.entity_id)
+    return out
+
+
 class SessionStateError(RuntimeError):
     """Raised when ``step()`` or ``verify()`` is called on an uninitialized/released session."""
 
@@ -164,6 +174,7 @@ class LocalEnvSession:
         self._committed_write_tools: list[str] = []
         self._written_entity_ids: set[str] = set()
         self._canonical_tool_calls: list[tuple[str, dict[str, Any]]] = []
+        self._observed_inline_entity_ids: set[str] = set()
         self._read_coverage: dict[tuple[str, int], ReadCoverage] = {}
         self._final_response: str | None = None
         self._final_wait_reason: str | None = None
@@ -446,6 +457,7 @@ class LocalEnvSession:
         self._committed_write_tools = []
         self._written_entity_ids = set()
         self._canonical_tool_calls = []
+        self._observed_inline_entity_ids = _extract_full_inline_entity_ids(obs)
         self._read_coverage = {}
         reset_fn = getattr(self._fault_injector, "reset", None)
         if callable(reset_fn):
@@ -631,6 +643,8 @@ class LocalEnvSession:
             )
 
         self._last_observation = obs
+        if obs is not None:
+            self._observed_inline_entity_ids.update(_extract_full_inline_entity_ids(obs))
         formatted_text = (
             self._response_formatter(receipt)
             if self._response_formatter is not None
@@ -676,6 +690,7 @@ class LocalEnvSession:
             had_infra_error=self._had_infra_error,
             last_infra_error=self._last_infra_error,
             canonical_tool_calls=tuple(self._canonical_tool_calls),
+            observed_inline_entity_ids=tuple(sorted(self._observed_inline_entity_ids)),
         )
 
     async def verify(self, contract: TaskContract) -> VerificationResult:
@@ -740,3 +755,4 @@ class LocalEnvSession:
         self._committed_write_tools = []
         self._written_entity_ids = set()
         self._canonical_tool_calls = []
+        self._observed_inline_entity_ids = set()

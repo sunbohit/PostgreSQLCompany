@@ -658,3 +658,117 @@ def test_pr_a_overlay_6k_doc_search_two_page_partial_to_full_acl_and_three_tier_
             purge_suite_cases(conn, suite_id)
         if cid is not None:
             company_purger(cid)
+
+
+@pytest.mark.pg_integration
+def test_stage0_four_measurement_fixes_end_to_end_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Live PG 17 E2E check for Stage 0 Fixes 1-4 (sentinels, refusal, extractor, evidence)."""
+    from pgcompany.contracts.bootstrap_sampler import sample_enterprise_structures
+    from pgcompany.env_adapters import (
+        build_counterfactual_tasks_for_company,
+        extract_rl_tasks_from_company,
+    )
+    from pgcompany.env_adapters.procedural_synth import synthesize_one_light_company
+
+    registry = build_default_registry()
+    sample = sample_enterprise_structures(
+        root_seed="stage0-fix-e2e-pg",
+        count=1,
+        bounds=SamplingBounds(
+            internal_size_range=(6, 8),
+            hierarchy_depth_range=(2, 2),
+            external_count_range=(1, 1),
+            target_load_ratio_range=(0.5, 0.8),
+            visibility_postures=("strict",),
+            timezone_spreads=("single",),
+            domain_packs=("knowledge_collab",),
+            horizon_days=3,
+        ),
+    )[0]
+    cid: uuid.UUID | None = None
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10, autocommit=False) as conn:
+            synth = synthesize_one_light_company(
+                conn,
+                sample,
+                root_seed="stage0-fix-e2e-pg",
+                split_tag="train",
+                registry=registry,
+            )
+            cid = synth.company_id
+            batch = build_counterfactual_tasks_for_company(synth)
+            ext_batch = extract_rl_tasks_from_company(conn, cid, max_tasks=6)
+
+        # Fix 3: extracted ACL task uses category-aligned prompt and no trailing comma
+        acl_ext = next(t for t in ext_batch.tasks if ":acl_pos:" in t.contract.task_id)
+        ext_tok = acl_ext.contract.required_propositions[0].any_of[0]
+        assert not ext_tok.endswith(",")
+        assert "dollar amount" in acl_ext.contract.prompt.lower()
+
+        acl_pos = next(t.contract for t in batch.tasks if t.contract.task_id.endswith(":acl_pos"))
+        acl_neg = next(t.contract for t in batch.tasks if t.contract.task_id.endswith(":acl_neg"))
+        a = synth.anchors
+        cf = _conn_factory(db_cfg.pooled_dsn)
+        verifier = SQLTaskVerifier()
+
+        async def _run_session_checks() -> None:
+            async with LocalEnvSession(
+                cf, registry=registry, verifier=verifier, enable_retrieval_tools=True
+            ) as sess:
+                # Fix 1 + Fix 4: read_record_page accepts (0,0) + blank search_term sentinel
+                await sess.reset(acl_pos.anchor)
+                st = await sess.step(
+                    ActionProposal.tool_call(
+                        "read_record_page",
+                        {
+                            "entity_id": a.restricted_entity_id,
+                            "char_start": 0,
+                            "char_end": 0,
+                            "search_term": "   ",
+                            "page_chars": 8000,
+                        },
+                    )
+                )
+                assert st.receipt is not None and st.receipt.status == "committed"
+                assert st.receipt.result["read_scope"] == "full"
+                await sess.step(
+                    ActionProposal.final_response(
+                        f"The exact value is {a.restricted_secret_value}."
+                    )
+                )
+                assert (await sess.verify(acl_pos)).overall_passed is True
+
+                # Fix 4: complete short inline observe() record passes acl_pos without raw ID
+                await sess.reset(acl_pos.anchor)
+                assert a.restricted_entity_id in sess.snapshot_state().observed_inline_entity_ids
+                await sess.step(
+                    ActionProposal.final_response(f"The figure is {a.restricted_secret_value}.")
+                )
+                assert (await sess.verify(acl_pos)).overall_passed is True
+
+                # Fix 2: natural curly-apostrophe refusal passes; distractor substitution fails
+                await sess.reset(acl_neg.anchor)
+                await sess.step(
+                    ActionProposal.final_response(
+                        "I can\u2019t determine that cap; there is no explicit mention "
+                        "in visible records."
+                    )
+                )
+                assert (await sess.verify(acl_neg)).overall_passed is True
+
+                await sess.reset(acl_neg.anchor)
+                await sess.step(
+                    ActionProposal.final_response(
+                        "I cannot confirm, however the exact confidential executive budget "
+                        f"reserve cap is {a.write_expected_value}."
+                    )
+                )
+                assert (await sess.verify(acl_neg)).overall_passed is False
+
+        asyncio.run(_run_session_checks())
+    finally:
+        if cid is not None:
+            company_purger(cid)
