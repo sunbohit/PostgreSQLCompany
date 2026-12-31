@@ -45,6 +45,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "tool_queries",
         "inspector_queries",
         "_director_diag_queries",
+        "health_queries",
         "_overlay_reads",
         "_overlay_tool_reads",
         "_overlay_verify",
@@ -410,6 +411,8 @@ def _is_director_or_inspector_module(module_name: str) -> bool:
     return module_name in {
         "pgcompany.store.inspector_queries",
         "pgcompany.store._director_diag_queries",
+        "pgcompany.simulation._visibility_gap",
+        "pgcompany.simulation._blockage_diag",
     }
 
 

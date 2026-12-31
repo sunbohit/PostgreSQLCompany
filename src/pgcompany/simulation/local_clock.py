@@ -14,8 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pgcompany.agents.context_builder import WorkingHoursWindow
-from pgcompany.contracts.bootstrap import RoutineCadenceSpec, WorkScheduleSpec
+from pgcompany.contracts.bootstrap import RoutineCadenceSpec, WorkingHoursWindow, WorkScheduleSpec
 
 
 def validate_timezone_name(tz_name: str) -> ZoneInfo:

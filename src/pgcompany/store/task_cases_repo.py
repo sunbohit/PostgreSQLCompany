@@ -595,6 +595,94 @@ def update_task_case_result_json(
         return _parse_row(updated)
 
 
+@dataclass(frozen=True)
+class VerifiedTaskSupplySummary:
+    """Read-only ``T1``/``T2`` task supply and independent evidence-cluster summary."""
+
+    verified_tasks: int
+    unique_evidence_clusters: int
+    missing_cluster_id_tasks: int
+    low_shortcut_tasks: int
+    non_low_realism_tasks: int
+    paired_twin_tasks: int
+    by_task_kind: dict[str, int]
+
+
+def fetch_company_verified_task_supply_on_cursor(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+) -> VerifiedTaskSupplySummary:
+    """Read ``T1``/``T2`` verified task counts & independent evidence clusters on caller cursor."""
+    cur.execute(
+        """
+        SELECT COUNT(*)::int AS verified_tasks,
+               COUNT(
+                   DISTINCT NULLIF(
+                       btrim(
+                           result_json->'quality_facets'->'grounding_depth'->>'evidence_cluster_id'
+                       ),
+                       ''
+                   )
+               )::int AS unique_clusters,
+               COUNT(*) FILTER (
+                   WHERE NULLIF(
+                       btrim(
+                           result_json->'quality_facets'->'grounding_depth'->>'evidence_cluster_id'
+                       ),
+                       ''
+                   ) IS NULL
+               )::int AS missing_cluster_id_tasks,
+               COUNT(*) FILTER (
+                   WHERE (result_json->'quality_facets'->'shortcut_resistance'->>'shortcut_risk')
+                         = 'low'
+               )::int AS low_shortcut,
+               COUNT(*) FILTER (
+                   WHERE (result_json->'quality_facets'->'realism_audit'->>'realism_band')
+                         IN ('high', 'medium')
+               )::int AS non_low_realism,
+               COUNT(*) FILTER (
+                   WHERE COALESCE(
+                       (
+                           result_json->'quality_facets'->'discriminability_and_balance'
+                           ->>'has_counterfactual_twin'
+                       )::boolean,
+                       FALSE
+                   )
+               )::int AS paired_twins
+          FROM task_cases
+         WHERE company_id = %s
+           AND stage = 'verified'
+        """,
+        (company_id,),
+    )
+    row = cur.fetchone()
+    cur.execute(
+        """
+        SELECT COALESCE(contract_json->>'task_kind', 'unknown') AS tk,
+               COUNT(*)::int AS cnt
+          FROM task_cases
+         WHERE company_id = %s
+           AND stage = 'verified'
+         GROUP BY tk
+         ORDER BY tk ASC
+        """,
+        (company_id,),
+    )
+    by_kind = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+    if row is None:
+        return VerifiedTaskSupplySummary(0, 0, 0, 0, 0, 0, by_kind)
+    return VerifiedTaskSupplySummary(
+        verified_tasks=int(row[0]),
+        unique_evidence_clusters=int(row[1]),
+        missing_cluster_id_tasks=int(row[2]),
+        low_shortcut_tasks=int(row[3]),
+        non_low_realism_tasks=int(row[4]),
+        paired_twin_tasks=int(row[5]),
+        by_task_kind=by_kind,
+    )
+
+
 def list_suite_cases(
     conn: psycopg.Connection[Any],
     suite_id: UUID,
@@ -632,9 +720,11 @@ __all__ = [
     "TaskCaseRepositoryError",
     "TaskCaseRow",
     "TaskCaseStage",
+    "VerifiedTaskSupplySummary",
     "append_task_case_result_list_entry",
     "claim_next_task_cases",
     "enqueue_task_cases",
+    "fetch_company_verified_task_supply_on_cursor",
     "list_suite_cases",
     "purge_suite_cases",
     "release_specific_claims",

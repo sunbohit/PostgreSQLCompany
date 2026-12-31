@@ -252,6 +252,7 @@ jobs:
               "evaluation/realism_blind_audit",
               "evaluation/semantic_judge_rubric",
               "evaluation/pairwise_blind_judge",
+              "evaluation/behavior_taxonomy_classifier",
           ):
               tpl = load_prompt_template(pname)
               assert len(tpl.template_sha256) == 64

@@ -37,6 +37,7 @@ from pgcompany.agents.memory import (
     detect_belief_conflicts,
     retrieve_relevant_memories,
 )
+from pgcompany.contracts.bootstrap import WorkingHoursWindow
 from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.llm import LLMMessage
 from pgcompany.contracts.observation import (
@@ -49,23 +50,6 @@ from pgcompany.prompts import load_prompt_template
 DEFAULT_ORG_RULES: str = load_prompt_template("agents/actor_org_rules").raw_markdown
 
 ObligationsFetcher = Callable[[ObservationEnvelope], Sequence[ObservedObligation]]
-
-
-@dataclass(frozen=True)
-class WorkingHoursWindow:
-    """Actor local working-hours & remaining capacity snapshot rendered in Dynamic Tail."""
-
-    timezone_name: str
-    shift_start_local: str
-    shift_end_local: str
-    remaining_work_minutes: float
-    is_working_hours: bool = True
-
-    def __post_init__(self) -> None:
-        if not self.timezone_name.strip():
-            raise ValueError("WorkingHoursWindow.timezone_name must be non-empty")
-        if self.remaining_work_minutes < 0.0:
-            raise ValueError("WorkingHoursWindow.remaining_work_minutes must be >= 0.0")
 
 
 @dataclass(frozen=True)

@@ -460,6 +460,23 @@ class WorkSupplyRecoverySummary:
 
 
 @dataclass(frozen=True)
+class WorkingHoursWindow:
+    """Actor local working-hours & remaining capacity snapshot."""
+
+    timezone_name: str
+    shift_start_local: str
+    shift_end_local: str
+    remaining_work_minutes: float
+    is_working_hours: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.timezone_name.strip():
+            raise ValueError("WorkingHoursWindow.timezone_name must be non-empty")
+        if self.remaining_work_minutes < 0.0:
+            raise ValueError("WorkingHoursWindow.remaining_work_minutes must be >= 0.0")
+
+
+@dataclass(frozen=True)
 class ObligationLedgerEntry:
     obligation_id: str
     owner_id: str
@@ -506,4 +523,5 @@ __all__ = [
     "WorkConventionsSpec",
     "WorkScheduleSpec",
     "WorkSupplyRecoverySummary",
+    "WorkingHoursWindow",
 ]
