@@ -24,101 +24,101 @@
   <line x1="24" y1="36" x2="936" y2="36" stroke="#E2E8F0" stroke-width="1"/>
 
   <!-- ==================== TOP LAYER: DECOUPLED TRACKS ==================== -->
-  <!-- Track A Container: pgcompany[env] -->
-  <rect x="24" y="50" width="412" height="118" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.1"/>
-  <text x="36" y="69" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
+  <!-- Track A Container: pgcompany[env] (100% IMPLEMENTED) -->
+  <rect x="24" y="50" width="424" height="118" rx="4" fill="#F8FAFC" stroke="#1E293B" stroke-width="1.3"/>
+  <text x="36" y="69" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">
     Track A: <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" fill="#2563EB">pgcompany[env]</tspan>
-    <tspan fill="#64748B" font-weight="400" font-size="9.6">  (zero Track B / HTTP deps)</tspan>
+    <tspan fill="#065F46" font-weight="600" font-size="9.5">  — Complete (0 Track B / HTTP SDK)</tspan>
   </text>
 
-  <!-- Track A Left Inner Card (IMPLEMENTED: Procedural Synth & Diagnostics) -->
-  <rect x="34" y="77" width="212" height="83" rx="3" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.2"/>
-  <text x="43" y="93" fill="#065F46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
-    Live Synth &amp; Diagnostics
+  <!-- Track A Left Inner Card (IMPLEMENTED: Synth, Diagnostics & Overlay) -->
+  <rect x="34" y="77" width="198" height="83" rx="3" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.15"/>
+  <text x="42" y="93" fill="#065F46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700">
+    Synth, Diagnostics &amp; Overlay
   </text>
-  <text x="43" y="109" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+  <text x="42" y="109" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
     • 6-axis LHS · 20 cos &lt;10s ($0)
   </text>
-  <text x="43" y="123" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+  <text x="42" y="123" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
     • Counterfactual · PG extractor
   </text>
-  <text x="43" y="137" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • 5-cat diag · 36-task bench
+  <text x="42" y="137" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • 8-slot UNLOGGED (110 steps/s)
   </text>
-  <text x="43" y="151" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • quickstart_2min.py (0.35s)
+  <text x="42" y="151" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • 5-cat diag · 3-ruler transfer
   </text>
 
-  <!-- Track A Right Inner Card (PLANNED: RL Scale) -->
-  <rect x="254" y="77" width="172" height="83" rx="3" fill="#FFFFFF" stroke="#64748B" stroke-width="1.1" stroke-dasharray="4 2.5"/>
-  <text x="263" y="93" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600">
-    Planned RL Scale
+  <!-- Track A Right Inner Card (IMPLEMENTED: OpenEnv, MCP & Data Factory) -->
+  <rect x="240" y="77" width="198" height="83" rx="3" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.15"/>
+  <text x="248" y="93" fill="#065F46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700">
+    OpenEnv, MCP &amp; Data Factory
   </text>
-  <text x="263" y="109" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • Pooled UNLOGGED slots
+  <text x="248" y="109" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • OpenEnv HTTP/WS · MCP 2025-06
   </text>
-  <text x="263" y="123" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • OpenEnv / MCP adapters
+  <text x="248" y="123" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • SplitTagFirewall (0 holdout)
   </text>
-  <text x="263" y="137" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • Trajectory Parquet
+  <text x="248" y="137" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • ToolShellRandomizer · Faults
   </text>
-  <text x="263" y="151" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • ToolShellRandomizer
+  <text x="248" y="151" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • Parquet · RFT · DPO · verl/TRL
   </text>
 
   <!-- Track B -> Track A reuse connector -->
-  <line x1="478" y1="109" x2="441" y2="109" stroke="#64748B" stroke-width="1.1" stroke-dasharray="3 2" marker-end="url(#arrow-muted)"/>
-  <text x="458" y="101" text-anchor="middle" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6">frozen</text>
-  <text x="458" y="123" text-anchor="middle" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6">(c,seq)</text>
+  <line x1="484" y1="109" x2="453" y2="109" stroke="#64748B" stroke-width="1.1" stroke-dasharray="3 2" marker-end="url(#arrow-muted)"/>
+  <text x="468" y="101" text-anchor="middle" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">frozen</text>
+  <text x="468" y="123" text-anchor="middle" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">(c,seq)</text>
 
   <!-- Track B Container: pgcompany[llm] + pgcompany[platform] -->
-  <rect x="480" y="50" width="456" height="118" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.1"/>
-  <text x="492" y="69" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
+  <rect x="486" y="50" width="450" height="118" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.1"/>
+  <text x="498" y="69" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
     Track B: <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" fill="#2563EB">pgcompany[llm]</tspan> &amp; <tspan font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" fill="#2563EB">pgcompany[platform]</tspan>
   </text>
 
-  <!-- Track B Left Inner Card (IMPLEMENTED: Simulation, Control & LLM Runtime) -->
-  <rect x="490" y="77" width="264" height="83" rx="3" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.2"/>
-  <text x="499" y="93" fill="#065F46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
-    Live Simulation, Control &amp; LLM
+  <!-- Track B Left Inner Card (IMPLEMENTED: Simulation, Ops & 4-Path Authoring) -->
+  <rect x="496" y="77" width="262" height="83" rx="3" fill="#FFFFFF" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="505" y="93" fill="#065F46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700">
+    Live Sim, Control &amp; 4-Path Authoring
   </text>
-  <text x="499" y="109" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • [llm] httpx · pgcompany-llm-probe
+  <text x="505" y="109" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • [llm] httpx · 3-tier mem · zstd logs
   </text>
-  <text x="499" y="123" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • 3-tier memory · zstd log_segments
-  </text>
-  <text x="499" y="137" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+  <text x="505" y="123" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
     • DecisionBarrier · continue_company
   </text>
-  <text x="499" y="151" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+  <text x="505" y="137" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
     • Restricted Director · Dual Inspector
+  </text>
+  <text x="505" y="151" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • 4-path gen · Facets · pass^k
   </text>
 
   <!-- Track B Right Inner Card (PLANNED: Platform Scale) -->
-  <rect x="762" y="77" width="164" height="83" rx="3" fill="#FFFFFF" stroke="#64748B" stroke-width="1.1" stroke-dasharray="4 2.5"/>
-  <text x="771" y="93" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600">
+  <rect x="766" y="77" width="160" height="83" rx="3" fill="#FFFFFF" stroke="#64748B" stroke-width="1.1" stroke-dasharray="4 2.5"/>
+  <text x="775" y="93" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600">
     Planned Scale
   </text>
-  <text x="771" y="109" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • 4-path task gen
+  <text x="775" y="109" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • pgcompany-create CLI
   </text>
-  <text x="771" y="123" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • pass^k · health report
+  <text x="775" y="123" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • 5-dim health report
   </text>
-  <text x="771" y="137" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
-    • COPY · SKIP LOCKED
+  <text x="775" y="137" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
+    • COPY ETL · Archive Zoo
   </text>
-  <text x="771" y="151" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">
+  <text x="775" y="151" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.8">
     • Prefix GW · Pilot DR
   </text>
 
   <!-- Arrows: Tracks -> Core -->
-  <line x1="230" y1="168" x2="230" y2="198" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow-solid)"/>
-  <text x="238" y="187" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">synth / reset / step / verify</text>
-  <line x1="708" y1="168" x2="708" y2="198" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow-solid)"/>
-  <text x="716" y="187" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">schedule / observe / inspect</text>
+  <line x1="236" y1="168" x2="236" y2="198" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow-solid)"/>
+  <text x="244" y="187" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">reset / step / read_page / verify</text>
+  <line x1="712" y1="168" x2="712" y2="198" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow-solid)"/>
+  <text x="720" y="187" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">schedule / author / inspect</text>
 
   <!-- ==================== MIDDLE LAYER: SHARED CORE (SEALED) ==================== -->
   <rect x="24" y="202" width="912" height="138" rx="4" fill="#F8FAFC" stroke="#1E293B" stroke-width="1.4"/>
@@ -132,9 +132,9 @@
   <text x="48" y="251" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600">Observation &amp; Session</text>
   <text x="48" y="267" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">simulation/ · agents/ · prompts/</text>
   <line x1="48" y1="275" x2="238" y2="275" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="48" y="291" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">observe(c, p, S, T, &#960;)</text>
-  <text x="48" y="307" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">LocalEnvSession (0 DB/LLM)</text>
-  <text x="48" y="320" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">packaged .md prompts · BranchScope</text>
+  <text x="48" y="290" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">observe(c, p, S, T, &#960;)</text>
+  <text x="48" y="305" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">LocalEnvSession (0 DB/LLM)</text>
+  <text x="48" y="320" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.9">opt-in search/read_page · 12 .md</text>
 
   <!-- Subsystem 2: Domain Packs & Compiler -->
   <rect x="262" y="233" width="210" height="94" rx="3" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.1"/>
@@ -150,18 +150,18 @@
   <text x="496" y="251" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600">Hybrid Search &amp; Evidence</text>
   <text x="496" y="267" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">retrieval/ (ParadeDB + pgvec)</text>
   <line x1="496" y1="275" x2="686" y2="275" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="496" y="291" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">Visible-set BM25 + HNSW</text>
-  <text x="496" y="307" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">record_reader · EvidenceBundle</text>
-  <text x="496" y="320" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">WITH RECURSIVE absence proofs</text>
+  <text x="496" y="290" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">Visible-set BM25 + HNSW</text>
+  <text x="496" y="305" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">overlay read_record_page</text>
+  <text x="496" y="320" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.9">EvidenceBundle · absence proofs</text>
 
   <!-- Subsystem 4: Verification & Fork -->
   <rect x="710" y="233" width="212" height="94" rx="3" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.1"/>
   <text x="720" y="251" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600">Verification &amp; Fork</text>
   <text x="720" y="267" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.2">evaluation/ · snapshot_fork</text>
   <line x1="720" y1="275" x2="912" y2="275" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="720" y="291" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">Triple SQLTaskVerifier</text>
-  <text x="720" y="307" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.7">5-table collateral · 19x calib</text>
-  <text x="720" y="320" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9">Snapshot · fork_company (0 B)</text>
+  <text x="720" y="290" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">Triple SQLTaskVerifier</text>
+  <text x="720" y="305" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.4">5-table collateral · 100% kill</text>
+  <text x="720" y="320" fill="#64748B" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.9">Snapshot · fork_company (0 B)</text>
 
   <!-- Arrows: Core -> Storage -->
   <line x1="180" y1="340" x2="180" y2="370" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow-solid)"/>
@@ -180,13 +180,13 @@
     PostgreSQL 17.12 + PgBouncer (Transaction Pooling)
     <tspan fill="#2563EB" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">  [btree_gist · intarray · pgvector · pg_search]</tspan>
   </text>
-  <text x="38" y="415" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.1">
-    • 28 core tables (Alembic migrations) · 8-way hash &amp; daily range partitions · DB triggers
+  <text x="38" y="415" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.9">
+    • 28 core + 12 UNLOGGED overlay tables (96 leaf parts) · packaged Alembic CLI
   </text>
-  <text x="38" y="433" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.1">
-    • Invariants: current_epoch fencing · command_receipts · tstzrange GiST · INT4[] GIN · Outbox
+  <text x="38" y="433" fill="#334155" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.9">
+    • Invariants: current_epoch fencing · command_receipts · tstzrange GiST · INT4[] GIN
   </text>
-  <text x="38" y="451" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">
+  <text x="38" y="451" fill="#475569" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.9">
     • Role guardrails: idle_in_transaction_session_timeout = 5s · statement_timeout = 15s
   </text>
 

@@ -70,6 +70,10 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
+### `pgcompany-create` *（即将推出）*
+
+规划中的纯标准库极简 CLI 与 Python 薄门面（`create_company()` / `run_company_simulation()`），一行命令完成轻企业/长周期公司创建、虚拟时间模拟与逻辑快照冻结，零核心重依赖并默认 fail-closed 标记 `eval_holdout`。
+
 ---
 
 ## 3. 本地开发与 CI 验证命令
@@ -105,8 +109,8 @@ uv run mkdocs serve
 | **路径 A：合成、诊断与池化 Overlay** | **已实现** | `quickstart_2min.py`、6 轴 LHS 程序化合成（`8.86 s` / 20 家公司）、`extract_rl_tasks_from_company()`、三行业 36 题五类诊断、8 槽 `UNLOGGED` Overlay（64 并发 `110.4 steps/s`） |
 | **路径 B：多模型、虚拟时间、Director 与 Inspector** | **已实现** | `pgcompany[llm]`（纯 `httpx` 5 方言）、`LLMDecisionAdapter`、三层记忆、库外 zstd `log_segments`、`DiscreteEventScheduler`、三段式 `DecisionBarrier`、`bootstrap_company()`、`continue_company()`、受限 `Director`、双透镜 `Inspector` |
 | **路径 A：OpenEnv / MCP 与轨迹数据工厂** | **已实现** | 纯标准库 OpenEnv HTTP/WS（`POST /read_page`、`WS read_page`）与 MCP `2025-06-18`（`env_read_page`）Gym 服务（含 `SplitTagFirewall` 防火墙）、`ToolShellRandomizer`、懒加载 `pyarrow` Parquet + 严格 RFT / 单 Prompt 反事实 DPO / `verl`・`TRL`・`OpenRLHF` Manifest 数据工厂与三尺跨域迁移基准 |
-| **路径 B：证据扎根出题与 `QualityFacets`** | **已实现** | 双透镜 `EvidenceAuthoringSession`（`AskerLens` / `SolverEvidenceLens`）、`BoundedUserSimulator`、四条生成路径（目标、边际+成对联合 TV 分布、UTF-8 字节级槽位改写、证据图挖掘）、非阻断四维 `QualityFacets` 与成对盲答重评、`FOR UPDATE SKIP LOCKED` 并发分片 |
-| **路径 B：成绩单、高速 ETL 与分布式扩容** | **规划中** | 五维分层成绩单（`pass^k` 与裁判校准）、五维体检报告、`COPY BINARY` 高速 ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关、Pilot Light 灾备 |
+| **路径 B：证据扎根出题、成绩单与裁判校准** | **已实现** | 双透镜 `EvidenceAuthoringSession`（`AskerLens` / `SolverEvidenceLens`）、`BoundedUserSimulator`、四条生成路径（目标、边际+成对联合 TV 分布、UTF-8 字节级槽位改写、证据图挖掘）、非阻断四维 `QualityFacets` 与成对盲答重评、`FOR UPDATE SKIP LOCKED` 并发分片，以及五维分层 `pass^k`/`pass@k` 成绩单与防偏置语义裁判校准 |
+| **路径 B：CLI 门面、体检与分布式扩容** | **规划中** | `pgcompany-create` 极简 CLI 与 Python 薄门面（`create_company` / `run_company_simulation`）、五维体检报告、`COPY BINARY` 高速 ETL 与企业归档 Zoo、双队列 `SKIP LOCKED`、Prefix-Cache 网关、Pilot Light 灾备 |
 
 ---
 

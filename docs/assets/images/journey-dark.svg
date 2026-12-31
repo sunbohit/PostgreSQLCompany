@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 166" width="960" height="166" role="img" aria-label="Three-step workflow: 10-second Maya revocation trap to pip install pgcompany to verl, TRL, OpenEnv, and MCP">
+  <defs>
+    <marker id="j-arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8B949E"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="165" rx="4" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+
+  <!-- Step 1: 10s Maya Revocation Trap -->
+  <rect x="16" y="14" width="290" height="138" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <rect x="16" y="14" width="290" height="4" rx="2" fill="#F87171"/>
+  <rect x="28" y="28" width="20" height="18" rx="3" fill="#2A1215" stroke="#F87171" stroke-width="1"/>
+  <text x="38" y="40.5" text-anchor="middle" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">1</text>
+  <text x="56" y="41" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">The 10-Second Revocation Trap</text>
+  <line x1="28" y1="53" x2="294" y2="53" stroke="#21262D" stroke-width="1"/>
+  <text x="28" y="72" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">13:00  Maya reads $145k cap (v1)</text>
+  <text x="28" y="89" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6" font-weight="600">14:00  Revoked from Finance (v2)</text>
+  <text x="28" y="106" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">14:30  Agent acts in Maya's seat</text>
+  <rect x="28" y="118" width="266" height="24" rx="3" fill="#2A1215" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="38" y="133.5" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.1" font-weight="600">Naive leaks v1 / BM25 · PG blocks in SQL</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="308" y1="83" x2="331" y2="83" stroke="#8B949E" stroke-width="1.5" marker-end="url(#j-arr-dark)"/>
+
+  <!-- Step 2: Install & Boot on PG 17 -->
+  <rect x="335" y="14" width="290" height="138" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <rect x="335" y="14" width="290" height="4" rx="2" fill="#58A6FF"/>
+  <rect x="347" y="28" width="20" height="18" rx="3" fill="#0F1F38" stroke="#58A6FF" stroke-width="1"/>
+  <text x="357" y="40.5" text-anchor="middle" fill="#93C5FD" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">2</text>
+  <text x="375" y="41" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Install &amp; Boot PG 17 ($0)</text>
+  <line x1="347" y1="53" x2="613" y2="53" stroke="#21262D" stroke-width="1"/>
+  <rect x="347" y="61" width="266" height="48" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="357" y="79" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.2" font-weight="600">$ <tspan fill="#E6EDF3">pip install pgcompany</tspan></text>
+  <text x="357" y="98" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.2" font-weight="600">$ <tspan fill="#79C0FF">pgcompany-db-upgrade</tspan></text>
+  <rect x="347" y="118" width="266" height="24" rx="3" fill="#0F1F38" stroke="#1F6FEB" stroke-width="1"/>
+  <text x="357" y="133.5" fill="#93C5FD" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.1" font-weight="600">0.35s demo · 3 industries · 30 tools</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="627" y1="83" x2="650" y2="83" stroke="#8B949E" stroke-width="1.5" marker-end="url(#j-arr-dark)"/>
+
+  <!-- Step 3: Plug Into Any Agent or RL Stack -->
+  <rect x="654" y="14" width="290" height="138" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <rect x="654" y="14" width="290" height="4" rx="2" fill="#34D399"/>
+  <rect x="666" y="28" width="20" height="18" rx="3" fill="#0D281E" stroke="#34D399" stroke-width="1"/>
+  <text x="676" y="40.5" text-anchor="middle" fill="#6EE7B7" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">3</text>
+  <text x="694" y="41" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Evaluate, Diagnose &amp; RL-Train</text>
+  <line x1="666" y1="53" x2="932" y2="53" stroke="#21262D" stroke-width="1"/>
+  <text x="666" y="72" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">• OpenEnv (HTTP/WS) · MCP 2025-06</text>
+  <text x="666" y="89" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">• verl · TRL · OpenRLHF · Claude Code</text>
+  <text x="666" y="106" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.6">• Parquet RFT / DPO · 4-path authoring</text>
+  <rect x="666" y="118" width="266" height="24" rx="3" fill="#0D281E" stroke="#065F46" stroke-width="1"/>
+  <text x="676" y="133.5" fill="#6EE7B7" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.1" font-weight="600">64-slot Overlay · $0 SQL Verifier</text>
+</svg>

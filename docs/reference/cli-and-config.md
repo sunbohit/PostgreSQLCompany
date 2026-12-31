@@ -70,6 +70,10 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
+### `pgcompany-create` *(Upcoming)*
+
+Planned pure-stdlib thin CLI & Python facade (`create_company()` / `run_company_simulation()`) for one-command company synthesis, virtual-time simulation, and logical snapshot freezing — zero extra core dependencies and fail-closed `eval_holdout` defaults.
+
 ---
 
 ## 3. Local Development & CI Verification
@@ -105,8 +109,8 @@ uv run mkdocs serve
 | **Track A: Synthesis, Diagnostics & Pooled Overlay** | **Implemented** | `quickstart_2min.py`, 6-axis LHS procedural synth (`20` companies in `8.86 s`), `extract_rl_tasks_from_company()`, 5-category 36-task diagnostics, 8-slot `UNLOGGED` Overlay (`110.4 steps/s` @ 64 concurrency) |
 | **Track B: LLM Layer, Virtual Time, Director & Inspector** | **Implemented** | `pgcompany[llm]` (`httpx`-only 5 dialects), `LLMDecisionAdapter`, 3-tier memory, off-PG zstd `log_segments`, `DiscreteEventScheduler`, 3-phase `DecisionBarrier`, `bootstrap_company()`, `continue_company()`, restricted `Director`, Dual-Lens `Inspector` |
 | **Track A: OpenEnv / MCP & Trajectory Factory** | **Implemented** | Pure-stdlib OpenEnv HTTP/WS (`POST /read_page`, `WS read_page`) & MCP `2025-06-18` (`env_read_page`) Gym servers over pooled Overlay with `SplitTagFirewall`, `ToolShellRandomizer`, lazy-`pyarrow` Parquet + strict RFT / single-prompt Counterfactual DPO / `verl`・`TRL`・`OpenRLHF` manifest factory, and 3-ruler transfer benchmark |
-| **Track B: Grounded Task Authoring & `QualityFacets`** | **Implemented** | Dual-Lens `EvidenceAuthoringSession` (`AskerLens` / `SolverEvidenceLens`), `BoundedUserSimulator`, 4 generation paths (goal, marginal + pairwise joint TV distribution, UTF-8 byte-level slot rewrite, evidence-graph mining), non-blocking 4-dim `QualityFacets` + paired blind probe, `FOR UPDATE SKIP LOCKED` worker sharding |
-| **Track B: Scorecards, ETL & Distributed Scale** | **Planned** | 5-dim stratified scorecards (`pass^k` & judge calibration), 5-dim health reports, `COPY BINARY` ETL, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
+| **Track B: Grounded Task Authoring, Scorecards & Calibration** | **Implemented** | Dual-Lens `EvidenceAuthoringSession` (`AskerLens` / `SolverEvidenceLens`), `BoundedUserSimulator`, 4 generation paths (goal, marginal + pairwise joint TV distribution, UTF-8 byte-level slot rewrite, evidence-graph mining), non-blocking 4-dim `QualityFacets` + paired blind probe, `FOR UPDATE SKIP LOCKED` worker sharding, plus 5-field stratified `pass^k`/`pass@k` scorecards & anti-bias judge calibration |
+| **Track B: CLI Facade, Health & Distributed Scale** | **Planned** | `pgcompany-create` thin CLI & Python facade (`create_company` / `run_company_simulation`), 5-dim health reports, `COPY BINARY` ETL & Enterprise Archive Zoo, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
 
 ---
 
