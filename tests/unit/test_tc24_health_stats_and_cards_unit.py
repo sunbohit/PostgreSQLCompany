@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 import subprocess
 import sys
+import time
 import warnings
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,13 +16,23 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from pgcompany.contracts.llm import LLMRequest, LLMResponse, LLMUsage
+from pgcompany.contracts.llm import (
+    LLMBudgetExceededError,
+    LLMRequest,
+    LLMResponse,
+    LLMTimeoutError,
+    LLMUsage,
+)
 from pgcompany.evaluation._health_behavior import (
     BEHAVIOR_CLASSIFIER_PROMPT,
     DEFAULT_BEHAVIOR_CATEGORIES,
     arun_behavior_taxonomy_audit,
     build_health_instrument_version,
     run_behavior_taxonomy_audit,
+)
+from pgcompany.evaluation._health_cards import (
+    COMMUNICATION_ENTITY_TYPES,
+    COMMUNICATION_TOOL_NAMES,
 )
 from pgcompany.evaluation._health_pathologies import (
     assert_no_composite_score_keys,
@@ -31,6 +43,7 @@ from pgcompany.evaluation._health_stats import (
     allocate_stratified_sample_sizes,
     compute_stratified_proportion_estimate,
     exact_hypergeom_zero_upper_95,
+    exact_stratified_hypergeom_zero_upper_95,
     fpc_sample_size,
     mean_pairwise_jsd,
     normalized_gini,
@@ -249,7 +262,9 @@ def test_deterministic_stratified_sampling_invariant_to_input_order() -> None:
 def test_gini_jsd_and_normalized_entropy_math() -> None:
     assert normalized_gini([]) is None
     assert normalized_gini([5, 5, 5, 5]) == pytest.approx(0.0)
-    assert normalized_gini([0, 0, 0, 10]) == pytest.approx(0.75)
+    assert normalized_gini([0, 10]) == pytest.approx(1.0)
+    assert normalized_gini([0, 0, 0, 10]) == pytest.approx(1.0)
+    assert normalized_gini([0] * 49 + [10]) == pytest.approx(1.0)
 
     assert mean_pairwise_jsd([{"a": 5, "b": 5}, {"a": 10, "b": 10}]) == pytest.approx(0.0)
     assert mean_pairwise_jsd([{"a": 5}, {"b": 5}]) == pytest.approx(1.0)
@@ -483,3 +498,223 @@ def test_health_report_runtime_imports_zero_kernel_operations_or_agents() -> Non
         check=False,
     )
     assert proc.returncode == 0, f"Isolation check failed: {proc.stderr}"
+
+
+def test_p0_stratified_korn_graubard_no_variance_collapse_and_monte_carlo_coverage() -> None:
+    """P0: Boundary unsampled strata inject Jeffreys floor + cap -> >= 93% 95% MC coverage."""
+    # Exact counterexample: large stratum hits k=0 while small stratum has interior variance
+    est = compute_stratified_proportion_estimate(
+        (
+            StratumCategoryInput("exec", 10, 4, 4, 0, 2),
+            StratumCategoryInput("staff", 1000, 20, 20, 0, 0),
+        )
+    )
+    assert est.sampling_ci_95 is not None
+    lo, hi = est.sampling_ci_95
+    assert lo <= 0.0545 <= hi, f"Variance collapsed! CI={(lo, hi)} missed true p=0.0545"
+
+    # Fixed-seed 1,000-trial exact finite-population Monte Carlo coverage check
+    rng = random.Random(20261231)  # noqa: S311
+    scenarios = (
+        ("sparse_5pct", ((10, 4, 5), (1000, 20, 50))),
+        ("ultra_sparse_1pct", ((10, 4, 5), (1000, 20, 10))),
+        ("balanced_mid", ((200, 30, 60), (200, 30, 140))),
+        ("huge_census_tiny_unsampled", ((1000, 1000, 0), (10, 2, 5))),
+    )
+    for label, spec in scenarios:
+        true_p = sum(big_k for _n, _s, big_k in spec) / sum(n for n, _s, _k in spec)
+        covered_cnt = 0
+        trials = 1_000
+        for _ in range(trials):
+            inputs: list[StratumCategoryInput] = []
+            for idx, (pop_n, samp_n, big_k) in enumerate(spec):
+                rem_k, rem_n, hits = big_k, pop_n, 0
+                for _j in range(samp_n):
+                    if rng.randrange(rem_n) < rem_k:
+                        hits += 1
+                        rem_k -= 1
+                    rem_n -= 1
+                inputs.append(StratumCategoryInput(f"s{idx}", pop_n, samp_n, samp_n, 0, hits))
+            ci = compute_stratified_proportion_estimate(inputs).sampling_ci_95
+            assert ci is not None
+            if ci[0] <= true_p <= ci[1]:
+                covered_cnt += 1
+        cov = covered_cnt / trials
+        assert cov >= 0.93, f"Scenario {label} undercovered: {cov:.4f} < 0.93"
+
+
+def test_p1_stratified_hypergeom_zero_upper_exact_and_fast() -> None:
+    """P1: Unequal-weight stratified zero-event upper bound is exact (0.70) & fast (< 5 ms)."""
+    est = compute_stratified_proportion_estimate(
+        (
+            StratumCategoryInput("census_small", 10, 10, 10, 0, 0),
+            StratumCategoryInput("under_sampled_big", 100, 2, 2, 0, 0),
+        )
+    )
+    assert est.zero_event_hypergeom_upper_95 == pytest.approx(77 / 110)
+    assert exact_stratified_hypergeom_zero_upper_95([(10, 10), (100, 2)]) == pytest.approx(0.70)
+
+    t0 = time.perf_counter()
+    u_big = exact_hypergeom_zero_upper_95(50_000, 5)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert 0.44 < u_big < 0.46
+    assert elapsed_ms < 5.0, f"N=50_000, n=5 took {elapsed_ms:.2f} ms (>= 5 ms)"
+
+
+def test_p1_joint_95_bounds_encloses_sampling_ci_and_manski() -> None:
+    """P1: joint_95_bounds strictly encloses both sampling_ci_95 and sample manski_bounds."""
+    est = compute_stratified_proportion_estimate((StratumCategoryInput("all", 100, 20, 16, 4, 8),))
+    assert est.sampling_ci_95 is not None
+    assert est.manski_bounds is not None
+    assert est.manski_bounds == pytest.approx((0.40, 0.60))
+    assert est.joint_95_bounds is not None
+    j_lo, j_hi = est.joint_95_bounds
+    assert j_lo < est.sampling_ci_95[0] < est.manski_bounds[0]
+    assert j_hi > est.sampling_ci_95[1] > est.manski_bounds[1]
+
+    # Zero missingness -> joint_95_bounds equals sampling_ci_95
+    clean = compute_stratified_proportion_estimate(
+        (StratumCategoryInput("all", 100, 20, 20, 0, 8),)
+    )
+    assert clean.joint_95_bounds == clean.sampling_ci_95
+
+    # Full census with missingness -> joint_95_bounds equals manski_bounds
+    census = compute_stratified_proportion_estimate(
+        (StratumCategoryInput("all", 20, 20, 16, 4, 8),)
+    )
+    assert census.joint_95_bounds == census.manski_bounds
+
+
+def test_p1_b4_budget_error_propagates_and_p2_concurrency_and_categories_version() -> None:
+    """P1/P2: LLMBudgetExceededError propagates; provider vs schema errors split; cats hashed."""
+    cid = uuid4()
+    rows = _make_pop_rows(8)
+
+    # 1. Sync callable raising LLMBudgetExceededError MUST propagate (never swallowed!)
+    def _boom_budget(_p: str) -> str:
+        raise LLMBudgetExceededError("hard cap hit", company_id=cid, spent_usd=5.0)
+
+    with pytest.raises(LLMBudgetExceededError, match="hard cap hit"):
+        run_behavior_taxonomy_audit(rows, company_id=cid, behavior_classifier=_boom_budget)
+
+    # 2. Programming error (TypeError) MUST propagate loudly
+    def _boom_bug(_p: str) -> str:
+        raise TypeError("unexpected programmer bug")
+
+    with pytest.raises(TypeError, match="unexpected programmer bug"):
+        run_behavior_taxonomy_audit(rows, company_id=cid, behavior_classifier=_boom_bug)
+
+    # 3. Non-budget LLMTimeoutError is recorded cleanly under provider_error_count
+    calls = 0
+
+    def _mixed(_p: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise LLMTimeoutError("timeout")
+        if calls == 2:
+            return "not-json"
+        return '{"category": "artifact_delivery"}'
+
+    mixed_audit = run_behavior_taxonomy_audit(rows, company_id=cid, behavior_classifier=_mixed)
+    assert mixed_audit.provider_error_count == 1
+    assert mixed_audit.schema_parse_error_count == 1
+    assert mixed_audit.parse_failure_count == 2
+    assert mixed_audit.valid_classified_count == 6
+
+    # 4. Changing behavior_categories mutates instrument_version -> blocks trend concatenation
+    alt_audit = run_behavior_taxonomy_audit(
+        rows,
+        company_id=cid,
+        behavior_classifier=lambda _p: '{"category": "cat_alpha"}',
+        behavior_categories=("cat_alpha", "cat_beta"),
+    )
+    assert alt_audit.instrument_version != mixed_audit.instrument_version
+    assert ":cats=" in alt_audit.instrument_version
+
+    # 5. Async Semaphore concurrency & LLMBudgetExceededError propagation
+    class _ConcurrentLLM:
+        def __init__(self, *, fail_budget_at: int | None = None) -> None:
+            self.in_flight = 0
+            self.peak_in_flight = 0
+            self.calls = 0
+            self._fail_budget_at = fail_budget_at
+
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            self.calls += 1
+            if self._fail_budget_at is not None and self.calls == self._fail_budget_at:
+                raise LLMBudgetExceededError("async budget cap", company_id=cid)
+            self.in_flight += 1
+            self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+            await asyncio.sleep(0.02)
+            self.in_flight -= 1
+            return LLMResponse(
+                text='{"category": "artifact_delivery"}',
+                tool_calls=(),
+                stop_reason="stop",
+                requested_model="m",
+                served_model="m",
+                provider_id="stub",
+                profile_id="p",
+                dialect="stub",
+                latency_ms=1.0,
+                usage=LLMUsage(input_tokens=10, output_tokens=5),
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run_async() -> None:
+        llm_ok = _ConcurrentLLM()
+        res = await arun_behavior_taxonomy_audit(
+            rows, company_id=cid, behavior_llm_provider=llm_ok, max_concurrency=4
+        )
+        assert res.valid_classified_count == 8
+        assert 2 <= llm_ok.peak_in_flight <= 4
+
+        llm_fail = _ConcurrentLLM(fail_budget_at=3)
+        with pytest.raises(LLMBudgetExceededError, match="async budget cap"):
+            await arun_behavior_taxonomy_audit(
+                rows, company_id=cid, behavior_llm_provider=llm_fail, max_concurrency=4
+            )
+
+    asyncio.run(_run_async())
+
+
+def test_p2_cross_domain_comm_sets_and_silent_roster_patho06() -> None:
+    """P2: delete_document_comment excluded; cross-domain comms included; silent org -> PATHO-06."""
+    assert "delete_document_comment" not in COMMUNICATION_TOOL_NAMES
+    assert {"send_message", "comment_on_document", "submit_code_review", "issue_rfq"} <= (
+        COMMUNICATION_TOOL_NAMES
+    )
+    assert {"message", "doc_comment", "code_review", "rfq", "vendor_quote"} <= (
+        COMMUNICATION_ENTITY_TYPES
+    )
+
+    flags = detect_pathological_flags(
+        lifecycle_state="finished",
+        s1_cycles=0,
+        s2_acl_violations=0,
+        s3_version_violations=0,
+        s4_ref_violations=0,
+        s5_bm25_lag=0,
+        p1_true_blockage_rate=0.0,
+        p1_reasonable_wait_count=2,
+        p3_zero_delay_ratio=0.1,
+        b1b_people_acts_total=30,
+        b2_mean_pairwise_jsd=1.0,  # 2 active actors using disjoint tools -> JSD=1.0!
+        b2_active_participation_ratio=2 / 20,  # 18/20 employees silent!
+        active_internal_actors=20,
+        b3_spin_rate=0.0,
+        m1_substantive_rate=0.95,
+        m2_multiversion_ratio=0.30,
+        m3_shown_receipt_rate=0.60,
+        t1_verified_tasks=10,
+        t1_unique_clusters=8,
+        r1_long_doc_count=2,
+        r3_revocation_count=1,
+        r5_live_entity_count=40,
+        system_seed_live_cnt=5,
+        all_live_entity_cnt=40,
+    )
+    assert "PATHO-06" in {f.flag_id for f in flags}

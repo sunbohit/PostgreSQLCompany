@@ -298,8 +298,9 @@ class _HealthSnapshotRaw:
     header: health_queries.CompanyHealthHeader
     eff_seq: int
     eff_time: datetime
+    suite_id: UUID | None
     s1: tuple[int, int]
-    s2: tuple[int, int]
+    s2: health_queries.S2AclIntegrityCounts
     s3: tuple[int, int]
     s4: tuple[int, int, int, int]
     s5: tuple[str, int, int, int]
@@ -327,6 +328,7 @@ def _collect_readonly_health_snapshot(
     company_id: UUID,
     snapshot_seq: int | None,
     as_of: datetime | None,
+    suite_id: UUID | None,
     blockage_report: FiveStepDiagnosisReport | None,
     diagnosis_thresholds: DiagnosisThresholds | None,
     long_doc_char_threshold: int,
@@ -352,12 +354,29 @@ def _collect_readonly_health_snapshot(
                 f"{header.current_commit_seq}; TC-24 SQL cards evaluate the live/frozen "
                 "company snapshot and refuse mixed-watermark historical sequences"
             )
-        if blockage_report is not None and blockage_report.snapshot_seq != eff_seq:
-            raise ValueError(
-                f"Injected blockage_report.snapshot_seq={blockage_report.snapshot_seq} "
-                f"!= current_commit_seq={eff_seq}"
-            )
-        eff_time = (header.sim_clock if as_of is None else as_of).astimezone(UTC)
+        header_clock_utc = header.sim_clock.astimezone(UTC)
+        if as_of is not None:
+            req_as_of_utc = as_of.astimezone(UTC)
+            if abs((req_as_of_utc - header_clock_utc).total_seconds()) > 1e-6:
+                raise ValueError(
+                    f"as_of={req_as_of_utc.isoformat()} does not match company sim_clock="
+                    f"{header_clock_utc.isoformat()}; TC-24 SQL cards evaluate the live/frozen "
+                    "company snapshot and refuse mixed-timestamp historical as_of queries"
+                )
+            eff_time = req_as_of_utc
+        else:
+            eff_time = header_clock_utc
+        if blockage_report is not None:
+            if blockage_report.snapshot_seq != eff_seq:
+                raise ValueError(
+                    f"Injected blockage_report.snapshot_seq={blockage_report.snapshot_seq} "
+                    f"!= current_commit_seq={eff_seq}"
+                )
+            if abs((blockage_report.sim_clock.astimezone(UTC) - eff_time).total_seconds()) > 1e-6:
+                raise ValueError(
+                    f"Injected blockage_report.sim_clock={blockage_report.sim_clock.isoformat()} "
+                    f"!= company sim_clock={eff_time.isoformat()}"
+                )
 
         s1 = health_queries.fetch_s1_reporting_tree_cycles(cur, company_id=company_id)
         s2 = health_queries.fetch_s2_acl_internal_integrity(cur, company_id=company_id)
@@ -387,7 +406,9 @@ def _collect_readonly_health_snapshot(
         m2 = health_queries.fetch_m2_multi_version_evolution(cur, company_id=company_id)
         m3 = health_queries.fetch_m3_binary_and_shown_coverage(cur, company_id=company_id)
         m4 = health_queries.fetch_m4_carrier_diversity(cur, company_id=company_id)
-        task_supply = fetch_company_verified_task_supply_on_cursor(cur, company_id=company_id)
+        task_supply = fetch_company_verified_task_supply_on_cursor(
+            cur, company_id=company_id, suite_id=suite_id
+        )
         rlvr = health_queries.fetch_r1_r5_rlvr_readiness(
             cur, company_id=company_id, long_doc_char_threshold=long_doc_char_threshold
         )
@@ -397,6 +418,7 @@ def _collect_readonly_health_snapshot(
         header=header,
         eff_seq=eff_seq,
         eff_time=eff_time,
+        suite_id=suite_id,
         s1=s1,
         s2=s2,
         s3=s3,
@@ -445,7 +467,7 @@ def _assemble_report(
         card_cls=MetricDefinitionCard,
         reading_cls=HealthMetricReading,
     )
-    behavioral, b1b_tot, b2_jsd, b3_rate = build_behavioral_readings(
+    behavioral, b1b_tot, b2_jsd, b2_part, b3_rate = build_behavioral_readings(
         raw,
         b4_audit=b4_audit,
         win=win,
@@ -467,7 +489,7 @@ def _assemble_report(
     flags = detect_pathological_flags(
         lifecycle_state=raw.header.lifecycle_state,
         s1_cycles=raw.s1[0],
-        s2_acl_violations=raw.s2[0],
+        s2_acl_violations=raw.s2.total_violations,
         s3_version_violations=raw.s3[0],
         s4_ref_violations=s4_num,
         s5_bm25_lag=raw.s5[3],
@@ -476,6 +498,7 @@ def _assemble_report(
         p3_zero_delay_ratio=p3_zero,
         b1b_people_acts_total=b1b_tot,
         b2_mean_pairwise_jsd=b2_jsd,
+        b2_active_participation_ratio=b2_part,
         active_internal_actors=rv.active_internal_actors,
         b3_spin_rate=b3_rate,
         m1_substantive_rate=m1_rate,
@@ -523,6 +546,7 @@ def generate_company_health_report(
     company_id: UUID,
     snapshot_seq: int | None = None,
     as_of: datetime | None = None,
+    suite_id: UUID | None = None,
     blockage_report: FiveStepDiagnosisReport | None = None,
     diagnosis_thresholds: DiagnosisThresholds | None = None,
     behavior_classifier: BehaviorClassifierCallable | None = None,
@@ -548,6 +572,7 @@ def generate_company_health_report(
         company_id=company_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
+        suite_id=suite_id,
         blockage_report=blockage_report,
         diagnosis_thresholds=diagnosis_thresholds,
         long_doc_char_threshold=long_doc_char_threshold,
@@ -583,6 +608,7 @@ async def agenerate_company_health_report(
     behavior_llm_provider: LLMProvider,
     snapshot_seq: int | None = None,
     as_of: datetime | None = None,
+    suite_id: UUID | None = None,
     blockage_report: FiveStepDiagnosisReport | None = None,
     diagnosis_thresholds: DiagnosisThresholds | None = None,
     behavior_classifier_id: str | None = None,
@@ -592,6 +618,7 @@ async def agenerate_company_health_report(
     sample_n0: int = DEFAULT_SAMPLE_N0,
     small_n_threshold: int = DEFAULT_SMALL_N_THRESHOLD,
     max_behavior_sample_budget: int | None = None,
+    max_behavior_concurrency: int = 8,
     long_doc_char_threshold: int = DEFAULT_SHORT_RECORD_THRESHOLD,
     base_instrument_version: str = "pgcompany-health-v1",
     prompt_override_dir: str | Path | None = None,
@@ -603,6 +630,7 @@ async def agenerate_company_health_report(
         company_id=company_id,
         snapshot_seq=snapshot_seq,
         as_of=as_of,
+        suite_id=suite_id,
         blockage_report=blockage_report,
         diagnosis_thresholds=diagnosis_thresholds,
         long_doc_char_threshold=long_doc_char_threshold,
@@ -619,6 +647,7 @@ async def agenerate_company_health_report(
         sample_n0=sample_n0,
         small_n_threshold=small_n_threshold,
         max_budget=max_behavior_sample_budget,
+        max_concurrency=max_behavior_concurrency,
         prompt_override_dir=prompt_override_dir,
     )
     return _assemble_report(

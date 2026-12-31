@@ -19,7 +19,6 @@ import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import Any, Literal
 from uuid import UUID
 
@@ -215,22 +214,136 @@ def manski_bounds(sampled_n: int, k: int, m_fail: int) -> tuple[float, float] | 
     return (k / sampled_n, (k + m_fail) / sampled_n)
 
 
+def _log_p_zero_hypergeom(pop_n: int, n_eff: int, big_k: int) -> float:
+    if big_k <= 0:
+        return 0.0
+    if big_k > pop_n - n_eff:
+        return -math.inf
+    return (math.lgamma(pop_n - big_k + 1) - math.lgamma(pop_n - big_k - n_eff + 1)) - (
+        math.lgamma(pop_n + 1) - math.lgamma(pop_n - n_eff + 1)
+    )
+
+
+def _stratified_zero_feasible_95(pairs: Sequence[tuple[int, int]], ks: Sequence[int]) -> bool:
+    """Exact ``20 * prod C(N_h - K_h, n_h) >= prod C(N_h, n_h)`` feasibility check."""
+    for (pop_n, n_eff), big_k in zip(pairs, ks, strict=True):
+        if big_k < 0 or big_k > pop_n - n_eff:
+            return False
+    if max((min(n_eff, pop_n - n_eff) for pop_n, n_eff in pairs), default=0) <= 5_000:
+        num = 20
+        den = 1
+        for (pop_n, n_eff), big_k in zip(pairs, ks, strict=True):
+            if big_k > 0:
+                num *= math.comb(pop_n - big_k, n_eff)
+                den *= math.comb(pop_n, n_eff)
+        return num >= den
+    total_log = sum(
+        _log_p_zero_hypergeom(pop_n, n_eff, big_k)
+        for (pop_n, n_eff), big_k in zip(pairs, ks, strict=True)
+    )
+    return total_log >= math.log(0.05) - 1e-12
+
+
+def _count_steps_below_lambda(pop_n: int, n_eff: int, lam: float) -> int:
+    """Closed-form count of ``j in [0, N-n-1]`` with ``ln((N-j)/(N-j-n)) <= lam``."""
+    max_k = pop_n - n_eff
+    if lam <= 0.0 or max_k <= 0:
+        return 0
+    if lam > 700.0:
+        return max_k
+    expm1 = math.expm1(lam)
+    if expm1 <= 0.0:
+        return 0
+    max_j = max_k - (n_eff / expm1)
+    if max_j < 0.0:
+        return 0
+    return max(0, min(max_k, int(math.floor(max_j)) + 1))
+
+
+def exact_stratified_hypergeom_zero_upper_95(
+    strata_nn: Sequence[tuple[int, int]],
+) -> float:
+    """Exact ``O(H log N)`` stratified 95% one-sided upper bound when total hits ``k == 0``.
+
+    Exploits strict log-concavity of ``C(N_h - K_h, n_h) / C(N_h, n_h)`` (strictly increasing
+    marginal log-cost ``ln((N_h - j) / (N_h - j - n_h))``) via closed-form ``lambda`` bisection
+    and exact bigint ``math.comb`` boundary verification. Census strata (``n_h >= N_h``) lock
+    ``K_h = 0``.
+    """
+    valid = [(pop_n, n_eff) for pop_n, n_eff in strata_nn if pop_n > 0]
+    total_n = sum(pop_n for pop_n, _ in valid)
+    if total_n <= 0:
+        return 1.0
+    if any(n_eff <= 0 for _, n_eff in valid):
+        return 1.0
+    unsampled = [(pop_n, n_eff) for pop_n, n_eff in valid if n_eff < pop_n]
+    if not unsampled:
+        return 0.0
+
+    budget = -math.log(0.05)
+    if len(unsampled) == 1:
+        pop_n, n_eff = unsampled[0]
+        lo, hi = 0, pop_n - n_eff
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if -_log_p_zero_hypergeom(pop_n, n_eff, mid) <= budget + 1e-12:
+                lo = mid
+            else:
+                hi = mid - 1
+        while lo < pop_n - n_eff and _stratified_zero_feasible_95([(pop_n, n_eff)], [lo + 1]):
+            lo += 1
+        while lo > 0 and not _stratified_zero_feasible_95([(pop_n, n_eff)], [lo]):
+            lo -= 1
+        return lo / total_n
+
+    lo_l, hi_l = 0.0, budget + 1e-9
+    for _ in range(70):
+        mid_l = 0.5 * (lo_l + hi_l)
+        cost = sum(
+            -_log_p_zero_hypergeom(pop_n, n_eff, _count_steps_below_lambda(pop_n, n_eff, mid_l))
+            for pop_n, n_eff in unsampled
+        )
+        if cost <= budget:
+            lo_l = mid_l
+        else:
+            hi_l = mid_l
+
+    ks = [max(0, _count_steps_below_lambda(pop_n, n_eff, lo_l) - 1) for pop_n, n_eff in unsampled]
+    while not _stratified_zero_feasible_95(unsampled, ks):
+        drop_i = max(
+            (i for i, k in enumerate(ks) if k > 0),
+            key=lambda i: math.log(
+                (unsampled[i][0] - (ks[i] - 1)) / (unsampled[i][0] - (ks[i] - 1) - unsampled[i][1])
+            ),
+        )
+        ks[drop_i] -= 1
+
+    while True:
+        cands = [
+            (math.log((pop_n - big_k) / (pop_n - big_k - n_eff)), idx)
+            for idx, ((pop_n, n_eff), big_k) in enumerate(zip(unsampled, ks, strict=True))
+            if big_k < pop_n - n_eff
+        ]
+        if not cands:
+            break
+        cands.sort()
+        added = False
+        for _delta, idx in cands:
+            ks[idx] += 1
+            if _stratified_zero_feasible_95(unsampled, ks):
+                added = True
+                break
+            ks[idx] -= 1
+        if not added:
+            break
+    return sum(ks) / total_n
+
+
 def exact_hypergeom_zero_upper_95(pop_n: int, n_eff: int) -> float:
-    """Exact finite-population hypergeometric 95% one-sided upper bound when ``k == 0``."""
+    """Exact ``O(log N)`` finite-population hypergeometric 95% one-sided upper bound (``k==0``)."""
     if pop_n <= 0 or n_eff <= 0:
         return 1.0
-    if n_eff >= pop_n:
-        return 0.0
-    denom = math.comb(pop_n, n_eff)
-    threshold = Fraction(1, 20)
-    k_max = 0
-    for big_k in range(1, pop_n - n_eff + 1):
-        prob_zero = Fraction(math.comb(pop_n - big_k, n_eff), denom)
-        if prob_zero >= threshold:
-            k_max = big_k
-        else:
-            break
-    return k_max / pop_n
+    return exact_stratified_hypergeom_zero_upper_95([(pop_n, n_eff)])
 
 
 @dataclass(frozen=True)
@@ -259,7 +372,18 @@ class StratumCategoryInput:
 
 @dataclass(frozen=True)
 class StratifiedProportionEstimate:
-    """Horvitz–Thompson estimate with 4-branch Korn–Graubard 95% CI & global Manski bounds."""
+    """Horvitz–Thompson estimate, boundary-safe Korn–Graubard 95% CI, Manski & joint 95% bounds.
+
+    Field semantics:
+    - ``sampling_ci_95``: 95% finite-population stratified sampling interval over covered valid
+      observations (random sampling error only, conditional on non-missing items).
+    - ``manski_bounds``: sample non-response point-estimate sensitivity bounds
+      ``[p_low, p_high]`` (imputing parse failures / uncovered strata as 0 vs 1; excludes sampling
+      variance).
+    - ``joint_95_bounds``: Imbens–Manski joint 95% worst-case confidence bounds combining BOTH
+      finite-population sampling error and non-random parse-failure / uncovered-stratum missingness
+      (always encloses both ``manski_bounds`` and, when all strata are covered, ``sampling_ci_95``).
+    """
 
     total_population_n: int
     covered_population_n: int
@@ -275,6 +399,7 @@ class StratifiedProportionEstimate:
     sampling_ci_95: tuple[float, float] | None
     manski_bounds: tuple[float, float] | None
     zero_event_hypergeom_upper_95: float | None
+    joint_95_bounds: tuple[float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -293,19 +418,119 @@ class StratifiedProportionEstimate:
             if self.sampling_ci_95 is not None
             else None,
             "manski_bounds": list(self.manski_bounds) if self.manski_bounds is not None else None,
+            "joint_95_bounds": list(self.joint_95_bounds)
+            if self.joint_95_bounds is not None
+            else None,
             "zero_event_hypergeom_upper_95": self.zero_event_hypergeom_upper_95,
         }
+
+
+def _compute_stratified_ci_95(
+    strata_nnk: Sequence[tuple[int, int, int]],
+) -> tuple[float, float] | None:
+    """Boundary-safe stratified Korn–Graubard 95% CI with Jeffreys pseudo-variance floor.
+
+    Guards against large-stratum zero-hit variance collapse:
+    1. Any unsampled stratum (``n_h < N_h``) at a degenerate boundary (``k_h in {0, n_h}`` or
+       ``n_h == 1``) injects a Jeffreys conservative pseudo-variance floor
+       ``p_tilde = (k_h + 0.5) / (n_h + 1)``, ``v_h = p_tilde * (1 - p_tilde) / n_h``.
+    2. Whenever a boundary unsampled stratum exists (or ``p_st in {0, 1}``), ``n_eq`` is capped
+       by ``min(covered_n, 1 / max_boundary(W_h * fpc_h / n_h))`` so small weights never inflate
+       ``n_eq`` beyond the worst-case stratum's effective information.
+    """
+    valid = [(pop_n, n_h, k_h) for pop_n, n_h, k_h in strata_nnk if pop_n > 0 and n_h > 0]
+    if not valid:
+        return None
+    covered_n = sum(pop_n for pop_n, _, _ in valid)
+    p_st = sum((pop_n / covered_n) * (k_h / n_h) for pop_n, n_h, k_h in valid)
+
+    if len(valid) == 1:
+        pop_n, n_h, k_h = valid[0]
+        return wilson_fpc_ci(pop_n, n_h, k_h)
+    if all(n_h >= pop_n for pop_n, n_h, _ in valid):
+        return (p_st, p_st)
+
+    var_fpc = 0.0
+    max_wf_over_n = 0.0
+    max_boundary_wf_over_n = 0.0
+    for pop_n, n_h, k_h in valid:
+        w = pop_n / covered_n
+        if n_h >= pop_n:
+            continue
+        fpc = (pop_n - n_h) / pop_n
+        wf_n = (w * fpc) / n_h
+        max_wf_over_n = max(max_wf_over_n, wf_n)
+        if k_h == 0 or k_h == n_h or n_h == 1:
+            max_boundary_wf_over_n = max(max_boundary_wf_over_n, wf_n)
+            p_tilde = (k_h + 0.5) / (n_h + 1.0)
+            inner = (p_tilde * (1.0 - p_tilde)) / n_h
+        else:
+            ph = k_h / n_h
+            inner = (ph * (1.0 - ph)) / (n_h - 1.0)
+        var_fpc += (w * w) * fpc * inner
+
+    cap = float(covered_n)
+    if max_boundary_wf_over_n > 0.0:
+        cap = min(cap, 1.0 / max_boundary_wf_over_n)
+
+    if 0.0 < p_st < 1.0 and var_fpc > 0.0:
+        n_eq = min(cap, (p_st * (1.0 - p_st)) / var_fpc)
+    else:
+        n_eq = min(float(covered_n), 1.0 / max(1e-12, max_wf_over_n))
+    lo, hi = _wilson_from_n_eq(p_st, n_eq)
+    return (min(lo, p_st), max(hi, p_st))
+
+
+def _compute_joint_95_bounds(
+    non_empty: Sequence[StratumCategoryInput],
+    *,
+    total_n: int,
+    global_manski: tuple[float, float],
+    sampling_ci_95: tuple[float, float] | None,
+    has_uncovered_strata: bool,
+) -> tuple[float, float]:
+    """Imbens–Manski joint 95% bounds combining sampling variance & non-response missingness."""
+    if all(s.sampled_n >= s.population_n for s in non_empty):
+        # Full census: zero random sampling variance -> exact deterministic Manski bounds
+        return global_manski
+    sampled_strata = [s for s in non_empty if s.sampled_n > 0]
+    if not sampled_strata:
+        return (0.0, 1.0)
+    sampled_pop = sum(s.population_n for s in sampled_strata)
+    unsampled_pop = total_n - sampled_pop
+    ci_lo = _compute_stratified_ci_95(
+        [(s.population_n, s.sampled_n, s.category_hits_k) for s in sampled_strata]
+    )
+    ci_hi = _compute_stratified_ci_95(
+        [
+            (s.population_n, s.sampled_n, s.category_hits_k + s.parse_failure_n)
+            for s in sampled_strata
+        ]
+    )
+    lo_raw = (sampled_pop / total_n) * (ci_lo[0] if ci_lo is not None else 0.0)
+    hi_raw = (sampled_pop / total_n) * (ci_hi[1] if ci_hi is not None else 1.0) + (
+        unsampled_pop / total_n
+    )
+    j_lo = min(lo_raw, global_manski[0])
+    j_hi = max(hi_raw, global_manski[1])
+    if not has_uncovered_strata and sampling_ci_95 is not None:
+        j_lo = min(j_lo, sampling_ci_95[0])
+        j_hi = max(j_hi, sampling_ci_95[1])
+    # Never extend beyond hard deterministic counts already observed in the finite population
+    det_lo = sum(s.category_hits_k for s in non_empty) / total_n
+    det_hi = 1.0 - (sum(s.valid_classified_n - s.category_hits_k for s in non_empty) / total_n)
+    return (max(det_lo, min(1.0, j_lo)), min(det_hi, max(0.0, j_hi)))
 
 
 def compute_stratified_proportion_estimate(
     strata: Sequence[StratumCategoryInput],
 ) -> StratifiedProportionEstimate:
-    """Compute stratified proportion, 4-branch Korn–Graubard 95% CI, and full-population Manski.
+    """Compute stratified proportion, boundary-safe Korn–Graubard 95% CI, Manski & joint bounds.
 
     Crucial extreme-missingness guard: if a non-empty stratum has 100% parse failures
     (``valid_classified_n == 0``), it is NEVER silently dropped from ``total_population_n``;
     it is listed in ``uncovered_strata`` and contributes its full weight ``N_h / N`` to the
-    global Manski worst-case bound width.
+    global Manski and joint 95% worst-case bound widths.
     """
     non_empty = [s for s in strata if s.population_n > 0]
     total_n = sum(s.population_n for s in non_empty)
@@ -330,6 +555,7 @@ def compute_stratified_proportion_estimate(
             sampling_ci_95=None,
             manski_bounds=None,
             zero_event_hypergeom_upper_95=None,
+            joint_95_bounds=None,
         )
 
     covered = [s for s in non_empty if s.valid_classified_n > 0]
@@ -337,13 +563,12 @@ def compute_stratified_proportion_estimate(
     covered_n = sum(s.population_n for s in covered)
     uncovered_n = total_n - covered_n
 
-    # Global stratified Manski worst-case bounds across ALL N_h (including uncovered strata!)
+    # Global stratified Manski non-response point-estimate bounds across ALL N_h
     m_lo = 0.0
     m_hi = 0.0
     for s in non_empty:
         w = s.population_n / total_n
         if s.valid_classified_n == 0 or s.sampled_n == 0:
-            # 100% failed / unsampled stratum contributes [0, 1] -> full N_h / N to upper bound!
             m_hi += w
         else:
             m_lo += w * (s.category_hits_k / s.sampled_n)
@@ -351,6 +576,13 @@ def compute_stratified_proportion_estimate(
     global_manski = (max(0.0, min(1.0, m_lo)), max(0.0, min(1.0, m_hi)))
 
     if not covered:
+        joint_uncov = _compute_joint_95_bounds(
+            non_empty,
+            total_n=total_n,
+            global_manski=global_manski,
+            sampling_ci_95=None,
+            has_uncovered_strata=True,
+        )
         return StratifiedProportionEstimate(
             total_population_n=total_n,
             covered_population_n=0,
@@ -366,50 +598,30 @@ def compute_stratified_proportion_estimate(
             sampling_ci_95=None,
             manski_bounds=global_manski,
             zero_event_hypergeom_upper_95=None,
+            joint_95_bounds=joint_uncov,
         )
 
-    # Horvitz-Thompson point estimate & 4-branch Korn-Graubard CI on covered population
     p_st = sum(
         (s.population_n / covered_n) * (s.category_hits_k / s.valid_classified_n) for s in covered
     )
-    cov_eff = sum(s.valid_classified_n for s in covered)
     total_hits = sum(s.category_hits_k for s in covered)
-
-    if len(covered) == 1:
-        s0 = covered[0]
-        ci = wilson_fpc_ci(s0.population_n, s0.valid_classified_n, s0.category_hits_k)
-    elif all(s.valid_classified_n >= s.population_n for s in covered):
-        # Branch 1: full census across all covered strata
-        ci = (p_st, p_st)
-    else:
-        var_fpc = 0.0
-        for s in covered:
-            w = s.population_n / covered_n
-            ph = s.category_hits_k / s.valid_classified_n
-            if s.valid_classified_n >= s.population_n:
-                continue
-            fpc = (s.population_n - s.valid_classified_n) / s.population_n
-            inner = (
-                (ph * (1.0 - ph)) / (s.valid_classified_n - 1.0)
-                if s.valid_classified_n >= 2
-                else 0.25
-            )
-            var_fpc += (w * w) * fpc * inner
-
-        if 0.0 < p_st < 1.0 and var_fpc > 0.0:
-            # Branch 2: interior p_st with positive stratified variance
-            n_eq = (p_st * (1.0 - p_st)) / var_fpc
-            lo, hi = _wilson_from_n_eq(p_st, n_eq)
-            ci = (min(lo, p_st), max(hi, p_st))
-        else:
-            # Branch 3 (endpoint p_st in {0, 1}) & Branch 4 (0 < p_st < 1 with var_fpc == 0
-            # despite unsampled units): conservative pooled FPC Wilson (never ZeroDivisionError!)
-            f_tot = (cov_eff - 1.0) / (covered_n - 1.0) if covered_n > 1 else 1.0
-            n_eq_0 = cov_eff / max(1e-12, 1.0 - f_tot)
-            lo, hi = _wilson_from_n_eq(p_st, n_eq_0)
-            ci = (min(lo, p_st), max(hi, p_st))
-
-    zero_upper = exact_hypergeom_zero_upper_95(covered_n, cov_eff) if total_hits == 0 else None
+    ci = _compute_stratified_ci_95(
+        [(s.population_n, s.valid_classified_n, s.category_hits_k) for s in covered]
+    )
+    joint_bounds = _compute_joint_95_bounds(
+        non_empty,
+        total_n=total_n,
+        global_manski=global_manski,
+        sampling_ci_95=ci,
+        has_uncovered_strata=bool(uncovered),
+    )
+    zero_upper = (
+        exact_stratified_hypergeom_zero_upper_95(
+            [(s.population_n, s.valid_classified_n) for s in covered]
+        )
+        if total_hits == 0
+        else None
+    )
 
     return StratifiedProportionEstimate(
         total_population_n=total_n,
@@ -426,11 +638,15 @@ def compute_stratified_proportion_estimate(
         sampling_ci_95=ci,
         manski_bounds=global_manski,
         zero_event_hypergeom_upper_95=zero_upper,
+        joint_95_bounds=joint_bounds,
     )
 
 
 def normalized_gini(counts: Sequence[int]) -> float | None:
-    """Exact Gini inequality coefficient in ``[0.0, 1.0]`` over non-negative actor counts."""
+    """Small-sample normalized Gini coefficient ``(n / (n - 1)) * G`` in ``[0.0, 1.0]``.
+
+    Comparable across company sizes: ``[0, ..., 0, X]`` yields ``1.0`` for every ``n >= 2``.
+    """
     n = len(counts)
     if n == 0:
         return None
@@ -443,7 +659,7 @@ def normalized_gini(counts: Sequence[int]) -> float | None:
         return 0.0
     ordered = sorted(counts)
     weighted = sum((2 * (i + 1) - n - 1) * val for i, val in enumerate(ordered))
-    return max(0.0, min(1.0, weighted / (n * total)))
+    return max(0.0, min(1.0, weighted / ((n - 1) * total)))
 
 
 def _jsd_base2(p_map: Mapping[str, float], q_map: Mapping[str, float]) -> float:
@@ -503,6 +719,7 @@ __all__ = [
     "compute_stratified_proportion_estimate",
     "deterministic_sample_rank_key",
     "exact_hypergeom_zero_upper_95",
+    "exact_stratified_hypergeom_zero_upper_95",
     "fpc_sample_size",
     "manski_bounds",
     "mean_pairwise_jsd",

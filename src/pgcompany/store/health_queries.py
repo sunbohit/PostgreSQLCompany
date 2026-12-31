@@ -15,6 +15,16 @@ from uuid import UUID
 
 import psycopg
 
+from pgcompany.store._health_material_queries import (
+    RLVRReadinessCounts,
+    fetch_m1_substantive_body_rate,
+    fetch_m2_multi_version_evolution,
+    fetch_m3_binary_and_shown_coverage,
+    fetch_m4_carrier_diversity,
+    fetch_r1_r5_rlvr_readiness,
+    fetch_system_seed_entity_share,
+)
+
 
 @dataclass(frozen=True)
 class CompanyHealthHeader:
@@ -40,17 +50,21 @@ class BehaviorPopulationRow:
 
 
 @dataclass(frozen=True)
-class RLVRReadinessCounts:
-    r1_long_doc_cnt: int
-    r5_live_entity_cnt: int
-    r2_bitemporal_entity_cnt: int
-    r2_distinct_entity_cnt: int
-    r3_group_revocations: int
-    r3_departed_actors: int
-    r3_invalidated_memories: int
-    r4_pending_write_obligations: int
-    r4_total_oneshot_obligations: int
-    active_internal_actors: int
+class S2AclIntegrityCounts:
+    """S2 ``@internal`` & offboarding ACL token integrity breakdown."""
+
+    active_violations: int
+    departed_with_active_tokens: int
+    active_non_system_actors: int
+    departed_non_system_actors: int
+
+    @property
+    def total_violations(self) -> int:
+        return self.active_violations + self.departed_with_active_tokens
+
+    @property
+    def total_non_system_actors(self) -> int:
+        return self.active_non_system_actors + self.departed_non_system_actors
 
 
 def fetch_company_health_header(
@@ -84,42 +98,50 @@ def fetch_s1_reporting_tree_cycles(
     *,
     company_id: UUID,
 ) -> tuple[int, int]:
-    """S1: active ``reports_to`` reporting-tree cycles / active internal actors."""
+    """S1: active internal actors lying strictly ON a ``reports_to`` cycle / active internals."""
     cur.execute(
         """
-        WITH RECURSIVE walk(src, dst, path, is_cycle) AS (
+        WITH RECURSIVE active_internal AS (
+            SELECT actor_id
+              FROM actors
+             WHERE company_id = %s
+               AND actor_kind = 'internal'
+               AND is_active = TRUE
+        ),
+        active_edges AS (
+            SELECT e.src_entity_id, e.dst_entity_id
+              FROM entity_edges e
+              JOIN active_internal s ON s.actor_id = e.src_entity_id
+              JOIN active_internal d ON d.actor_id = e.dst_entity_id
+             WHERE e.company_id = %s
+               AND e.edge_kind = 'reports_to'
+               AND e.is_active = TRUE
+               AND e.superseded_seq IS NULL
+        ),
+        walk(src, dst, path, is_cycle) AS (
             SELECT src_entity_id,
                    dst_entity_id,
                    ARRAY[src_entity_id, dst_entity_id],
                    src_entity_id = dst_entity_id
-              FROM entity_edges
-             WHERE company_id = %s
-               AND edge_kind = 'reports_to'
-               AND is_active = TRUE
-               AND superseded_seq IS NULL
+              FROM active_edges
             UNION ALL
             SELECT w.src,
                    e.dst_entity_id,
                    w.path || e.dst_entity_id,
                    e.dst_entity_id = ANY(w.path)
               FROM walk w
-              JOIN entity_edges e
-                ON e.company_id = %s
-               AND e.edge_kind = 'reports_to'
-               AND e.is_active = TRUE
-               AND e.superseded_seq IS NULL
-               AND e.src_entity_id = w.dst
+              JOIN active_edges e
+                ON e.src_entity_id = w.dst
              WHERE NOT w.is_cycle
                AND array_length(w.path, 1) <= 128
         )
-        SELECT (SELECT COUNT(DISTINCT src)::int FROM walk WHERE is_cycle) AS cycle_actors,
-               (SELECT COUNT(*)::int
-                  FROM actors
-                 WHERE company_id = %s
-                   AND actor_kind = 'internal'
-                   AND is_active = TRUE) AS denom
+        SELECT (SELECT COUNT(DISTINCT src)::int
+                  FROM walk
+                 WHERE is_cycle
+                   AND dst = src) AS cycle_actors,
+               (SELECT COUNT(*)::int FROM active_internal) AS denom
         """,
-        (company_id, company_id, company_id),
+        (company_id, company_id),
     )
     row = cur.fetchone()
     return (int(row[0]), int(row[1])) if row is not None else (0, 0)
@@ -129,8 +151,8 @@ def fetch_s2_acl_internal_integrity(
     cur: psycopg.Cursor[Any],
     *,
     company_id: UUID,
-) -> tuple[int, int]:
-    """S2: ``@internal`` & non-empty ``token_ids`` violations via NULL-safe ``= ANY(...)``."""
+) -> S2AclIntegrityCounts:
+    """S2: active ``@internal`` integrity + departed actors with lingering live ACL tokens."""
     cur.execute(
         """
         WITH itok AS (
@@ -140,37 +162,51 @@ def fetch_s2_acl_internal_integrity(
                AND token_key = '@internal'
         )
         SELECT COUNT(*) FILTER (
-                   WHERE COALESCE(array_length(pts.token_ids, 1), 0) = 0
-                      OR (
-                          a.actor_kind = 'internal'
-                          AND NOT (
-                              (SELECT token_id FROM itok) IS NOT NULL
-                              AND (SELECT token_id FROM itok)
-                                  = ANY(COALESCE(pts.token_ids, ARRAY[]::int4[]))
-                          )
-                      )
-                      OR (
-                          a.actor_kind = 'external'
-                          AND (
-                              (SELECT token_id FROM itok) IS NOT NULL
-                              AND (SELECT token_id FROM itok)
-                                  = ANY(COALESCE(pts.token_ids, ARRAY[]::int4[]))
-                          )
-                      )
-               )::int AS violations,
-               COUNT(*)::int AS denom
+                   WHERE a.is_active = TRUE
+                     AND (
+                         COALESCE(array_length(pts.token_ids, 1), 0) = 0
+                         OR (
+                             a.actor_kind = 'internal'
+                             AND NOT (
+                                 (SELECT token_id FROM itok) IS NOT NULL
+                                 AND (SELECT token_id FROM itok)
+                                     = ANY(COALESCE(pts.token_ids, ARRAY[]::int4[]))
+                             )
+                         )
+                         OR (
+                             a.actor_kind = 'external'
+                             AND (
+                                 (SELECT token_id FROM itok) IS NOT NULL
+                                 AND (SELECT token_id FROM itok)
+                                     = ANY(COALESCE(pts.token_ids, ARRAY[]::int4[]))
+                             )
+                         )
+                     )
+               )::int AS active_violations,
+               COUNT(*) FILTER (
+                   WHERE a.is_active = FALSE
+                     AND COALESCE(array_length(pts.token_ids, 1), 0) > 0
+               )::int AS departed_with_active_tokens,
+               COUNT(*) FILTER (WHERE a.is_active = TRUE)::int AS active_denom,
+               COUNT(*) FILTER (WHERE a.is_active = FALSE)::int AS departed_denom
           FROM actors a
           LEFT JOIN principal_token_sets pts
             ON pts.company_id = a.company_id
            AND pts.principal_id = a.actor_id
          WHERE a.company_id = %s
-           AND a.is_active = TRUE
            AND a.actor_kind <> 'system'
         """,
         (company_id, company_id),
     )
     row = cur.fetchone()
-    return (int(row[0]), int(row[1])) if row is not None else (0, 0)
+    if row is None:
+        return S2AclIntegrityCounts(0, 0, 0, 0)
+    return S2AclIntegrityCounts(
+        active_violations=int(row[0]),
+        departed_with_active_tokens=int(row[1]),
+        active_non_system_actors=int(row[2]),
+        departed_non_system_actors=int(row[3]),
+    )
 
 
 def fetch_s3_version_monotonicity(
@@ -486,7 +522,7 @@ def fetch_b3_no_progress_spin_rate(
     *,
     company_id: UUID,
 ) -> tuple[int, int]:
-    """B3: rejected/failed or consecutive identical ``(tool_name, args_digest)`` acts / denom."""
+    """B3: rejected/failed acts or short-window (<=30m) identical committed repeats / denom."""
     cur.execute(
         """
         WITH ordered AS (
@@ -494,12 +530,19 @@ def fetch_b3_no_progress_spin_rate(
                    tool_name,
                    action_status,
                    args_digest,
+                   at_sim_time,
                    LAG(tool_name) OVER (
                        PARTITION BY actor_id ORDER BY at_sim_time ASC, action_id ASC
                    ) AS prev_tool,
                    LAG(args_digest) OVER (
                        PARTITION BY actor_id ORDER BY at_sim_time ASC, action_id ASC
-                   ) AS prev_digest
+                   ) AS prev_digest,
+                   LAG(action_status) OVER (
+                       PARTITION BY actor_id ORDER BY at_sim_time ASC, action_id ASC
+                   ) AS prev_status,
+                   LAG(at_sim_time) OVER (
+                       PARTITION BY actor_id ORDER BY at_sim_time ASC, action_id ASC
+                   ) AS prev_time
               FROM action_ledger
              WHERE company_id = %s
                AND actor_kind <> 'system'
@@ -507,7 +550,14 @@ def fetch_b3_no_progress_spin_rate(
         )
         SELECT COUNT(*) FILTER (
                    WHERE action_status IN ('rejected', 'failed')
-                      OR (tool_name = prev_tool AND args_digest = prev_digest)
+                      OR (
+                          action_status IN ('committed', 'scheduled')
+                          AND prev_status IN ('committed', 'scheduled')
+                          AND tool_name = prev_tool
+                          AND args_digest = prev_digest
+                          AND prev_time IS NOT NULL
+                          AND (at_sim_time - prev_time) <= INTERVAL '30 minutes'
+                      )
                )::int AS spin_acts,
                COUNT(*)::int AS denom
           FROM ordered
@@ -567,202 +617,11 @@ def fetch_b4_behavior_population_items(
     )
 
 
-def fetch_m1_substantive_body_rate(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-) -> tuple[int, int]:
-    """M1: substantive non-placeholder live entities using PostgreSQL POSIX ``\\y`` boundaries."""
-    cur.execute(
-        r"""
-        SELECT COUNT(*) FILTER (
-                   WHERE char_length(btrim(body_text)) >= 80
-                     AND body_text !~* '(?:\yTBD\y|lorem ipsum|\yTODO:|\[insert )'
-               )::int AS substantive_cnt,
-               COUNT(*)::int AS denom
-          FROM entity_versions
-         WHERE company_id = %s
-           AND superseded_seq IS NULL
-           AND is_deleted = FALSE
-           AND origin_kind NOT IN ('system', 'control_plane')
-        """,
-        (company_id,),
-    )
-    row = cur.fetchone()
-    return (int(row[0]), int(row[1])) if row is not None else (0, 0)
-
-
-def fetch_m2_multi_version_evolution(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-) -> tuple[int, int, float | None]:
-    """M2: entities with ``MAX(version) >= 2`` / distinct non-system entities + median versions."""
-    cur.execute(
-        """
-        WITH ent AS (
-            SELECT entity_id, MAX(version)::int AS max_v
-              FROM entity_versions
-             WHERE company_id = %s
-               AND origin_kind NOT IN ('system', 'control_plane')
-             GROUP BY entity_id
-        )
-        SELECT COUNT(*) FILTER (WHERE max_v >= 2)::int AS evolved_cnt,
-               COUNT(*)::int AS denom,
-               PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY max_v) AS median_max_v
-          FROM ent
-        """,
-        (company_id,),
-    )
-    row = cur.fetchone()
-    if row is None:
-        return 0, 0, None
-    med = float(row[2]) if row[2] is not None else None
-    return int(row[0]), int(row[1]), med
-
-
-def fetch_m3_binary_and_shown_coverage(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-) -> tuple[int, int, int]:
-    """M3: valid CAS binary entities and non-author ``shown`` receipt entities / live entities."""
-    cur.execute(
-        """
-        SELECT COUNT(*) FILTER (
-                   WHERE EXISTS (
-                       SELECT 1
-                         FROM blob_objects b
-                        WHERE b.binary_sha256 = ev.binary_sha256
-                          AND b.byte_size > 0
-                   )
-               )::int AS with_blob,
-               COUNT(*) FILTER (
-                   WHERE EXISTS (
-                       SELECT 1
-                         FROM visibility_receipts vr
-                        WHERE vr.company_id = ev.company_id
-                          AND vr.entity_id = ev.entity_id
-                          AND vr.receipt_kind = 'shown'
-                          AND vr.principal_id <> ev.actor_id
-                   )
-               )::int AS shown_by_other,
-               COUNT(*)::int AS denom
-          FROM entity_versions ev
-         WHERE ev.company_id = %s
-           AND ev.superseded_seq IS NULL
-           AND ev.is_deleted = FALSE
-           AND ev.origin_kind NOT IN ('system', 'control_plane')
-        """,
-        (company_id,),
-    )
-    row = cur.fetchone()
-    return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
-
-
-def fetch_m4_carrier_diversity(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-) -> dict[str, int]:
-    """M4: live non-system entity counts by ``entity_type``."""
-    cur.execute(
-        """
-        SELECT entity_type, COUNT(*)::int AS cnt
-          FROM entity_versions
-         WHERE company_id = %s
-           AND superseded_seq IS NULL
-           AND is_deleted = FALSE
-           AND origin_kind NOT IN ('system', 'control_plane')
-         GROUP BY entity_type
-         ORDER BY entity_type ASC
-        """,
-        (company_id,),
-    )
-    return {str(r[0]): int(r[1]) for r in cur.fetchall()}
-
-
-def fetch_r1_r5_rlvr_readiness(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    long_doc_char_threshold: int = 4_000,
-) -> RLVRReadinessCounts:
-    """R1–R5: pure read-only SQL RLVR readiness counts (``R3`` counts ``is_active=FALSE`` only)."""
-    cur.execute(
-        """
-        SELECT (SELECT COUNT(*) FILTER (WHERE char_length(body_text) > %s)::int
-                  FROM entity_versions WHERE company_id = %s AND superseded_seq IS NULL
-                   AND is_deleted = FALSE AND origin_kind NOT IN ('system', 'control_plane')),
-               (SELECT COUNT(*)::int FROM entity_versions WHERE company_id = %s
-                   AND superseded_seq IS NULL AND is_deleted = FALSE
-                   AND origin_kind NOT IN ('system', 'control_plane')),
-               (SELECT COUNT(*)::int FROM (
-                    SELECT entity_id FROM entity_versions
-                     WHERE company_id = %s AND origin_kind NOT IN ('system', 'control_plane')
-                     GROUP BY entity_id
-                    HAVING MAX(version) >= 2 OR BOOL_OR(available_at > occurred_at)
-                ) t),
-               (SELECT COUNT(DISTINCT entity_id)::int FROM entity_versions
-                 WHERE company_id = %s AND origin_kind NOT IN ('system', 'control_plane')),
-               (SELECT COUNT(*)::int FROM group_memberships
-                 WHERE company_id = %s AND is_active = FALSE),
-               (SELECT COUNT(*)::int FROM actors
-                 WHERE company_id = %s AND actor_kind = 'internal' AND is_active = FALSE),
-               (SELECT COUNT(*)::int FROM actor_memories
-                 WHERE company_id = %s AND invalidated_at_seq IS NOT NULL),
-               (SELECT COUNT(*)::int FROM obligations
-                 WHERE company_id = %s AND obligation_kind <> 'routine'
-                   AND state IN ('open', 'waiting')),
-               (SELECT COUNT(*)::int FROM obligations
-                 WHERE company_id = %s AND obligation_kind <> 'routine'),
-               (SELECT COUNT(*)::int FROM actors
-                 WHERE company_id = %s AND actor_kind = 'internal' AND is_active = TRUE)
-        """,
-        (long_doc_char_threshold, *([company_id] * 10)),
-    )
-    row = cur.fetchone()
-    if row is None:
-        return RLVRReadinessCounts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    return RLVRReadinessCounts(
-        r1_long_doc_cnt=int(row[0]),
-        r5_live_entity_cnt=int(row[1]),
-        r2_bitemporal_entity_cnt=int(row[2]),
-        r2_distinct_entity_cnt=int(row[3]),
-        r3_group_revocations=int(row[4]),
-        r3_departed_actors=int(row[5]),
-        r3_invalidated_memories=int(row[6]),
-        r4_pending_write_obligations=int(row[7]),
-        r4_total_oneshot_obligations=int(row[8]),
-        active_internal_actors=int(row[9]),
-    )
-
-
-def fetch_system_seed_entity_share(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-) -> tuple[int, int]:
-    """Count live ``origin_kind IN ('system', 'seed')`` entities vs all live entities."""
-    cur.execute(
-        """
-        SELECT COUNT(*) FILTER (WHERE origin_kind IN ('system', 'seed'))::int,
-               COUNT(*)::int
-          FROM entity_versions
-         WHERE company_id = %s
-           AND superseded_seq IS NULL
-           AND is_deleted = FALSE
-        """,
-        (company_id,),
-    )
-    row = cur.fetchone()
-    return (int(row[0]), int(row[1])) if row is not None else (0, 0)
-
-
 __all__ = [
     "BehaviorPopulationRow",
     "CompanyHealthHeader",
     "RLVRReadinessCounts",
+    "S2AclIntegrityCounts",
     "fetch_b1a_people_created_entity_mix",
     "fetch_b1b_people_measurable_action_mix",
     "fetch_b2_actor_action_tool_matrix",

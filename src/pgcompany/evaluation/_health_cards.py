@@ -30,6 +30,29 @@ TRUE_BLOCKAGE_CATEGORIES: frozenset[str] = frozenset(
     }
 )
 
+# Exact cross-domain collaborative communication entity types & tools (excludes delete_*/cancel_*)
+COMMUNICATION_ENTITY_TYPES: frozenset[str] = frozenset(
+    {
+        "message",
+        "email",
+        "comment",
+        "doc_comment",
+        "code_review",
+        "rfq",
+        "vendor_quote",
+    }
+)
+COMMUNICATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "send_message",
+        "comment_on_document",
+        "submit_code_review",
+        "disclose_issue",
+        "issue_rfq",
+        "submit_vendor_quote",
+    }
+)
+
 
 def ratio(num: int | float, den: int | float) -> float | None:
     return (float(num) / float(den)) if den > 0 else None
@@ -92,8 +115,8 @@ def build_structural_readings(
             "structural_health",
             "Reporting Tree Acyclicity Violations",
             win,
-            "actors in active reports_to cycles / active internal actors",
-            "inactive actors and superseded edges",
+            "active internal actors strictly ON a reports_to cycle / active internal actors",
+            "inactive/departed actors, non-cycle branch leaves, and superseded edges",
             "hard_invariant",
             inst_ver,
             raw.s1[0],
@@ -107,17 +130,24 @@ def build_structural_readings(
             r,
             "S2_acl_internal_token_integrity",
             "structural_health",
-            "@internal ACL Token Integrity Violations",
+            "@internal & Offboarding ACL Token Integrity Violations",
             win,
-            "active non-system actors violating @internal or empty token_ids / denom",
-            "actor_kind='system' and is_active=FALSE",
+            "(active @internal/empty-token violations + departed actors holding live tokens) "
+            "/ all non-system actors",
+            "actor_kind='system'",
             "hard_invariant",
             inst_ver,
-            raw.s2[0],
-            raw.s2[1],
-            ratio(raw.s2[0], raw.s2[1]),
+            raw.s2.total_violations,
+            raw.s2.total_non_system_actors,
+            ratio(raw.s2.total_violations, raw.s2.total_non_system_actors),
             "violation_ratio",
-            {"violations": raw.s2[0], "active_non_system_actors": raw.s2[1]},
+            {
+                "violations": raw.s2.total_violations,
+                "active_violations": raw.s2.active_violations,
+                "departed_with_active_tokens": raw.s2.departed_with_active_tokens,
+                "active_non_system_actors": raw.s2.active_non_system_actors,
+                "departed_non_system_actors": raw.s2.departed_non_system_actors,
+            },
         ),
         _rd(
             c,
@@ -294,16 +324,16 @@ def build_behavioral_readings(
     inst_ver: str,
     card_cls: type[MetricDefinitionCard],
     reading_cls: type[HealthMetricReading],
-) -> tuple[tuple[HealthMetricReading, ...], int, float | None, float | None]:
+) -> tuple[tuple[HealthMetricReading, ...], int, float | None, float | None, float | None]:
     b1a_tot = sum(raw.b1a.values())
     b1b_tot = sum(raw.b1b.values())
-    b1a_comm = sum(raw.b1a.get(k, 0) for k in ("message", "email", "comment", "doc_comment"))
-    b1b_comm = sum(
-        cnt
-        for tname, cnt in raw.b1b.items()
-        if any(tok in tname for tok in ("message", "comment", "mail", "reply", "notify"))
-    )
+    b1a_matched = sorted(k for k in raw.b1a if k in COMMUNICATION_ENTITY_TYPES)
+    b1b_matched = sorted(t for t in raw.b1b if t in COMMUNICATION_TOOL_NAMES)
+    b1a_comm = sum(raw.b1a[k] for k in b1a_matched)
+    b1b_comm = sum(raw.b1b[t] for t in b1b_matched)
     per_actor = [sum(d.values()) for d in raw.b2_matrix.values()]
+    acting_cnt = sum(1 for x in per_actor if x > 0)
+    b2_part = ratio(acting_cnt, len(per_actor))
     b2_gini = normalized_gini(per_actor)
     b2_jsd = mean_pairwise_jsd(list(raw.b2_matrix.values()))
     b3_rate = ratio(raw.b3[0], raw.b3[1])
@@ -322,7 +352,8 @@ def build_behavioral_readings(
             "behavioral_realism",
             "Real-People Proactive Communication Entity Share & Mix",
             win,
-            "people-created message/email/comment entities / total people-created entities",
+            "people-created communication entities (exact set: message/email/comment/"
+            "doc_comment/code_review/rfq/vendor_quote) / total people-created entities",
             "actor_kind='system' and origin_kind IN ('seed','system','control_plane','import')",
             "derived_hypothesis",
             inst_ver,
@@ -331,6 +362,7 @@ def build_behavioral_readings(
             ratio(b1a_comm, b1a_tot),
             "ratio",
             {
+                "matched_communication_entity_types": b1a_matched,
                 "by_entity_type": dict(raw.b1a),
                 "shares_by_entity_type": {
                     k: v / b1a_tot for k, v in raw.b1a.items() if b1a_tot > 0
@@ -344,8 +376,10 @@ def build_behavioral_readings(
             "behavioral_realism",
             "Real-People Proactive Communication Action Share & Mix",
             win,
-            "committed/scheduled people communication acts / total people measurable acts",
-            "actor_kind='system' and is_measurable_act=FALSE",
+            "committed/scheduled people communication acts (exact set: send_message/"
+            "comment_on_document/submit_code_review/disclose_issue/issue_rfq/submit_vendor_quote) "
+            "/ total people measurable acts",
+            "actor_kind='system', is_measurable_act=FALSE, and delete_*/cancel_* mutations",
             "derived_hypothesis",
             inst_ver,
             b1b_comm,
@@ -353,6 +387,7 @@ def build_behavioral_readings(
             ratio(b1b_comm, b1b_tot),
             "ratio",
             {
+                "matched_communication_tools": b1b_matched,
                 "by_tool_name": dict(raw.b1b),
                 "shares_by_tool_name": {k: v / b1b_tot for k, v in raw.b1b.items() if b1b_tot > 0},
             },
@@ -362,19 +397,21 @@ def build_behavioral_readings(
             r,
             "B2_actor_behavioral_diversity_gini_and_jsd",
             "behavioral_realism",
-            "Actor Behavioral Diversity (Pairwise JSD & Activity Gini)",
+            "Actor Behavioral Diversity (Pairwise JSD, Normalized Gini & Participation)",
             win,
-            "mean pairwise base-2 JSD across acting internal actors (Gini over active internal)",
+            "mean pairwise base-2 JSD across acting internal actors (normalized Gini & "
+            "active_participation_ratio over all active internal actors)",
             "actor_kind<>'internal', is_active=FALSE, is_measurable_act=FALSE",
             "derived_hypothesis",
             inst_ver,
-            sum(1 for x in per_actor if x > 0),
+            acting_cnt,
             len(per_actor),
             b2_jsd,
             "jsd_base2",
             {
                 "active_internal_actors": len(per_actor),
-                "acting_internal_actors": sum(1 for x in per_actor if x > 0),
+                "acting_internal_actors": acting_cnt,
+                "active_participation_ratio": b2_part,
                 "activity_gini": b2_gini,
                 "mean_pairwise_jsd": b2_jsd,
             },
@@ -386,8 +423,10 @@ def build_behavioral_readings(
             "behavioral_realism",
             "No-Progress Action Spin Rate",
             win,
-            "(rejected/failed + consecutive identical (tool, args_digest)) / people acts",
-            "actor_kind='system', is_measurable_act=FALSE (pure reads do not write action_ledger)",
+            "(rejected/failed + <=30m consecutive identical committed (tool, args_digest)) "
+            "/ people acts",
+            "actor_kind='system', is_measurable_act=FALSE, cross-window (>30m) routine acts, "
+            "and successful post-rejection recovery retries",
             "derived_hypothesis",
             inst_ver,
             raw.b3[0],
@@ -403,8 +442,10 @@ def build_behavioral_readings(
             "behavioral_realism",
             "FPC-Stratified Behavioral Taxonomy Audit & Parse-Failure Disclosure",
             win,
-            "valid_classified_count / sampled_count (HT + 95% Korn-Graubard CI + Manski bounds)",
-            "actor_kind='system', is_measurable_act=FALSE; parse failures never folded into 0",
+            "valid_classified_count / sampled_count (HT + boundary-safe 95% Korn-Graubard CI + "
+            "sample Manski bounds + joint 95% Imbens-Manski bounds)",
+            "actor_kind='system', is_measurable_act=FALSE; parse/provider failures never folded "
+            "into 0 (LLMBudgetExceededError propagates)",
             "derived_hypothesis",
             inst_ver,
             b4_num,
@@ -415,6 +456,8 @@ def build_behavioral_readings(
                 "classifier_enabled": b4_audit.classifier_enabled,
                 "sampling_mode": b4_audit.sampling_mode,
                 "parse_failure_rate": b4_audit.parse_failure_rate,
+                "schema_parse_error_count": b4_audit.schema_parse_error_count,
+                "provider_error_count": b4_audit.provider_error_count,
                 "missingness_exceeds_5pct": b4_audit.missingness_exceeds_5pct,
                 "uncovered_strata": list(b4_audit.uncovered_strata),
                 "uncovered_population_share": b4_audit.uncovered_population_share,
@@ -422,7 +465,7 @@ def build_behavioral_readings(
             sampling_audit=b4_audit,
         ),
     )
-    return readings, b1b_tot, b2_jsd, b3_rate
+    return readings, b1b_tot, b2_jsd, b2_part, b3_rate
 
 
 def build_material_task_and_rlvr(
@@ -531,6 +574,12 @@ def build_material_task_and_rlvr(
     )
 
     ts = raw.task_supply
+    ts_win = f"{win} suite_id={raw.suite_id}" if raw.suite_id is not None else win
+    ts_excl = (
+        f"task_cases.stage <> 'verified' or suite_id <> {raw.suite_id}"
+        if raw.suite_id is not None
+        else "task_cases.stage <> 'verified'"
+    )
     task_supply = (
         _rd(
             c,
@@ -538,9 +587,9 @@ def build_material_task_and_rlvr(
             "T1_task_supply_and_independent_evidence_clusters",
             "task_supply",
             "Verified Task Supply vs Independent Evidence Clusters",
-            win,
+            ts_win,
             "verified task_cases count / distinct non-null QualityFacets evidence_cluster_id count",
-            "task_cases.stage <> 'verified'",
+            ts_excl,
             "derived_hypothesis",
             inst_ver,
             ts.verified_tasks,
@@ -548,6 +597,7 @@ def build_material_task_and_rlvr(
             ratio(ts.verified_tasks, ts.unique_evidence_clusters),
             "tasks_per_cluster",
             {
+                "suite_id": str(raw.suite_id) if raw.suite_id is not None else None,
                 "verified_task_count": ts.verified_tasks,
                 "unique_evidence_cluster_count": ts.unique_evidence_clusters,
                 "missing_cluster_id_tasks": ts.missing_cluster_id_tasks,
@@ -559,9 +609,9 @@ def build_material_task_and_rlvr(
             "T2_task_quality_facets_and_twin_balance",
             "task_supply",
             "Low-Shortcut Verified Task Share & QualityFacets Balance",
-            win,
+            ts_win,
             "verified tasks with shortcut_risk='low' / verified tasks",
-            "task_cases.stage <> 'verified'",
+            ts_excl,
             "derived_hypothesis",
             inst_ver,
             ts.low_shortcut_tasks,
@@ -569,6 +619,7 @@ def build_material_task_and_rlvr(
             ratio(ts.low_shortcut_tasks, ts.verified_tasks),
             "ratio",
             {
+                "suite_id": str(raw.suite_id) if raw.suite_id is not None else None,
                 "low_shortcut_tasks": ts.low_shortcut_tasks,
                 "non_low_realism_tasks": ts.non_low_realism_tasks,
                 "non_low_realism_rate": ratio(ts.non_low_realism_tasks, ts.verified_tasks),
@@ -704,6 +755,8 @@ def build_material_task_and_rlvr(
 
 
 __all__ = [
+    "COMMUNICATION_ENTITY_TYPES",
+    "COMMUNICATION_TOOL_NAMES",
     "TRUE_BLOCKAGE_CATEGORIES",
     "build_behavioral_readings",
     "build_material_task_and_rlvr",

@@ -612,6 +612,7 @@ def fetch_company_verified_task_supply_on_cursor(
     cur: psycopg.Cursor[Any],
     *,
     company_id: UUID,
+    suite_id: UUID | None = None,
 ) -> VerifiedTaskSupplySummary:
     """Read ``T1``/``T2`` verified task counts & independent evidence clusters on caller cursor."""
     cur.execute(
@@ -642,19 +643,22 @@ def fetch_company_verified_task_supply_on_cursor(
                          IN ('high', 'medium')
                )::int AS non_low_realism,
                COUNT(*) FILTER (
-                   WHERE COALESCE(
-                       (
-                           result_json->'quality_facets'->'discriminability_and_balance'
-                           ->>'has_counterfactual_twin'
-                       )::boolean,
-                       FALSE
-                   )
+                   WHERE LOWER(
+                       btrim(
+                           COALESCE(
+                               result_json->'quality_facets'->'discriminability_and_balance'
+                               ->>'has_counterfactual_twin',
+                               ''
+                           )
+                       )
+                   ) = 'true'
                )::int AS paired_twins
           FROM task_cases
          WHERE company_id = %s
            AND stage = 'verified'
+           AND (%s::uuid IS NULL OR suite_id = %s::uuid)
         """,
-        (company_id,),
+        (company_id, suite_id, suite_id),
     )
     row = cur.fetchone()
     cur.execute(
@@ -664,10 +668,11 @@ def fetch_company_verified_task_supply_on_cursor(
           FROM task_cases
          WHERE company_id = %s
            AND stage = 'verified'
+           AND (%s::uuid IS NULL OR suite_id = %s::uuid)
          GROUP BY tk
          ORDER BY tk ASC
         """,
-        (company_id,),
+        (company_id, suite_id, suite_id),
     )
     by_kind = {str(r[0]): int(r[1]) for r in cur.fetchall()}
     if row is None:

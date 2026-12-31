@@ -46,6 +46,7 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "inspector_queries",
         "_director_diag_queries",
         "health_queries",
+        "_health_material_queries",
         "_overlay_reads",
         "_overlay_tool_reads",
         "_overlay_verify",

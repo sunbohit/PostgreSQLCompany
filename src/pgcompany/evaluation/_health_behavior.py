@@ -13,6 +13,7 @@ Key invariants:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from collections import defaultdict
@@ -22,7 +23,13 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
+from pgcompany.contracts.llm import (
+    LLMBudgetExceededError,
+    LLMError,
+    LLMMessage,
+    LLMProvider,
+    LLMRequest,
+)
 from pgcompany.evaluation._health_stats import (
     DEFAULT_SAMPLE_N0,
     DEFAULT_SMALL_N_THRESHOLD,
@@ -51,9 +58,10 @@ BehaviorClassifierCallable = Callable[[str], str]
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", flags=re.DOTALL)
 
 UNCERTAINTY_DISCLOSURE_TEXT = (
-    "95% sampling intervals quantify finite-population random sampling error ONLY; "
-    "they do NOT cover non-random missingness (see Manski bounds) or classifier "
-    "mislabeling accuracy."
+    "sampling_ci_95 quantifies finite-population random sampling error ONLY (conditional on "
+    "valid classifications); manski_bounds gives sample non-response point-estimate sensitivity "
+    "bounds (excluding sampling variance); joint_95_bounds combines both finite-population "
+    "sampling variance and non-random missingness (neither covers classifier mislabeling)."
 )
 
 
@@ -62,8 +70,9 @@ def build_health_instrument_version(
     *,
     classifier_id: str | None = None,
     prompt_sha256: str | None = None,
+    behavior_categories: Sequence[str] | None = None,
 ) -> str:
-    """Bind optional behavior-classifier ID & externalized ``prompt_sha256`` into version."""
+    """Bind optional classifier ID, ``prompt_sha256``, and category taxonomy hash into version."""
     base = base_version.strip()
     if not base:
         raise ValueError("base_instrument_version must be non-empty")
@@ -74,7 +83,14 @@ def build_health_instrument_version(
         raise ValueError("behavior_classifier_id must be non-empty when provided")
     if prompt_sha256 is None or len(prompt_sha256) != 64:
         raise ValueError("prompt_sha256 must be a 64-char lowercase hex string")
-    return f"{base}+beh_cls:{cid}:sha256={prompt_sha256[:12]}"
+    ver = f"{base}+beh_cls:{cid}:sha256={prompt_sha256[:12]}"
+    if behavior_categories is not None:
+        cats = _normalize_categories(behavior_categories)
+        cat_sha = hashlib.sha256(
+            json.dumps(list(cats), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:8]
+        ver = f"{ver}:cats={cat_sha}"
+    return ver
 
 
 def _reject_non_finite(token: str) -> Any:
@@ -153,6 +169,8 @@ class StratifiedBehaviorAuditReport:
     uncovered_population_share: float | None
     stratum_breakdown: dict[str, dict[str, int]]
     category_estimates: dict[str, StratifiedProportionEstimate]
+    schema_parse_error_count: int = 0
+    provider_error_count: int = 0
     uncertainty_disclosure: str = UNCERTAINTY_DISCLOSURE_TEXT
 
     def to_dict(self) -> dict[str, Any]:
@@ -170,6 +188,8 @@ class StratifiedBehaviorAuditReport:
             "sampled_count": self.sampled_count,
             "valid_classified_count": self.valid_classified_count,
             "parse_failure_count": self.parse_failure_count,
+            "schema_parse_error_count": self.schema_parse_error_count,
+            "provider_error_count": self.provider_error_count,
             "parse_failure_rate": self.parse_failure_rate,
             "missingness_exceeds_5pct": self.missingness_exceeds_5pct,
             "uncovered_strata": list(self.uncovered_strata),
@@ -226,6 +246,8 @@ def _assemble_behavior_audit(
     stratum_valid: Mapping[str, int],
     stratum_fail: Mapping[str, int],
     hits_by_cat_and_stratum: Mapping[str, Mapping[str, int]],
+    schema_parse_error_count: int = 0,
+    provider_error_count: int = 0,
 ) -> StratifiedBehaviorAuditReport:
     total_pop = sum(stratum_pops.values())
     planned_n = sum(alloc.values())
@@ -310,6 +332,8 @@ def _assemble_behavior_audit(
         uncovered_population_share=uncov_share,
         stratum_breakdown=breakdown,
         category_estimates=cat_estimates,
+        schema_parse_error_count=schema_parse_error_count,
+        provider_error_count=provider_error_count,
     )
 
 
@@ -387,11 +411,14 @@ def run_behavior_taxonomy_audit(
         classifier_id=behavior_classifier_id
         or ("callable" if behavior_classifier is not None else "llm"),
         prompt_sha256=tpl.template_sha256,
+        behavior_categories=cats,
     )
     cats_json = json.dumps(list(cats), ensure_ascii=False)
     s_valid: dict[str, int] = {k: 0 for k in stratum_pops}
     s_fail: dict[str, int] = {k: 0 for k in stratum_pops}
     hits: dict[str, dict[str, int]] = {c: {k: 0 for k in stratum_pops} for c in cats}
+    schema_err_count = 0
+    provider_err_count = 0
 
     if behavior_classifier is None and behavior_llm_provider is not None:
         assert_no_running_loop_for_sync_llm()
@@ -419,12 +446,17 @@ def run_behavior_taxonomy_audit(
                     raw_out = asyncio.run(behavior_llm_provider.complete(req)).text
                 else:
                     raise RuntimeError("Classifier unexpectedly missing")
-                parsed_cat = _parse_classifier_category(raw_out, allowed_set)
-            except Exception:
-                parsed_cat = None
+            except LLMBudgetExceededError:
+                raise
+            except LLMError:
+                s_fail[skey] += 1
+                provider_err_count += 1
+                continue
 
+            parsed_cat = _parse_classifier_category(raw_out, allowed_set)
             if parsed_cat is None:
                 s_fail[skey] += 1
+                schema_err_count += 1
             else:
                 s_valid[skey] += 1
                 hits[parsed_cat][skey] += 1
@@ -443,6 +475,8 @@ def run_behavior_taxonomy_audit(
         stratum_valid=s_valid,
         stratum_fail=s_fail,
         hits_by_cat_and_stratum=hits,
+        schema_parse_error_count=schema_err_count,
+        provider_error_count=provider_err_count,
     )
 
 
@@ -459,9 +493,12 @@ async def arun_behavior_taxonomy_audit(
     sample_n0: int = DEFAULT_SAMPLE_N0,
     small_n_threshold: int = DEFAULT_SMALL_N_THRESHOLD,
     max_budget: int | None = None,
+    max_concurrency: int = 8,
     prompt_override_dir: str | Path | None = None,
 ) -> StratifiedBehaviorAuditReport:
-    """Async stratified ``B4`` behavioral taxonomy audit via ``LLMProvider``."""
+    """Async stratified ``B4`` behavioral taxonomy audit with bounded concurrency."""
+    if type(max_concurrency) is not int or max_concurrency < 1:
+        raise ValueError(f"max_concurrency must be an integer >= 1, got {max_concurrency!r}")
     cats = _normalize_categories(behavior_categories)
     allowed_set = frozenset(cats)
     stratum_pops, alloc, mode, selected = _prepare_sampling_plan(
@@ -477,39 +514,64 @@ async def arun_behavior_taxonomy_audit(
         base_instrument_version,
         classifier_id=behavior_classifier_id or "llm",
         prompt_sha256=tpl.template_sha256,
+        behavior_categories=cats,
     )
     cats_json = json.dumps(list(cats), ensure_ascii=False)
     s_valid: dict[str, int] = {k: 0 for k in stratum_pops}
     s_fail: dict[str, int] = {k: 0 for k in stratum_pops}
     hits: dict[str, dict[str, int]] = {c: {k: 0 for k in stratum_pops} for c in cats}
+    schema_err_count = 0
+    provider_err_count = 0
 
-    for skey in sorted(selected):
-        for item in selected[skey]:
-            rendered = render_prompt(
-                BEHAVIOR_CLASSIFIER_PROMPT,
-                {
-                    "allowed_categories_json": cats_json,
-                    "actor_role_title": item.role_title,
-                    "tool_name": item.tool_name,
-                    "entity_type": item.entity_type,
-                    "action_summary": item.action_summary,
-                },
-                override_dir=prompt_override_dir,
-            )
+    work_items: list[tuple[str, BehaviorPopulationRow]] = [
+        (skey, item) for skey in sorted(selected) for item in selected[skey]
+    ]
+    sem = asyncio.Semaphore(max_concurrency)
+
+    async def _classify_one(skey: str, item: BehaviorPopulationRow) -> tuple[str, str | None, bool]:
+        rendered = render_prompt(
+            BEHAVIOR_CLASSIFIER_PROMPT,
+            {
+                "allowed_categories_json": cats_json,
+                "actor_role_title": item.role_title,
+                "tool_name": item.tool_name,
+                "entity_type": item.entity_type,
+                "action_summary": item.action_summary,
+            },
+            override_dir=prompt_override_dir,
+        )
+        req = _build_classifier_llm_request(
+            rendered.text, company_id=company_id, profile_id=behavior_profile_id
+        )
+        async with sem:
             try:
-                req = _build_classifier_llm_request(
-                    rendered.text, company_id=company_id, profile_id=behavior_profile_id
-                )
                 raw_out = (await behavior_llm_provider.complete(req)).text
-                parsed_cat = _parse_classifier_category(raw_out, allowed_set)
-            except Exception:
-                parsed_cat = None
+            except LLMBudgetExceededError:
+                raise
+            except LLMError:
+                return (skey, None, True)
+        return (skey, _parse_classifier_category(raw_out, allowed_set), False)
 
-            if parsed_cat is None:
-                s_fail[skey] += 1
-            else:
-                s_valid[skey] += 1
-                hits[parsed_cat][skey] += 1
+    tasks = [asyncio.create_task(_classify_one(skey, item)) for skey, item in work_items]
+    try:
+        outcomes = await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    for skey, parsed_cat, is_provider_err in outcomes:
+        if is_provider_err:
+            s_fail[skey] += 1
+            provider_err_count += 1
+        elif parsed_cat is None:
+            s_fail[skey] += 1
+            schema_err_count += 1
+        else:
+            s_valid[skey] += 1
+            hits[parsed_cat][skey] += 1
 
     return _assemble_behavior_audit(
         classifier_enabled=True,
@@ -525,6 +587,8 @@ async def arun_behavior_taxonomy_audit(
         stratum_valid=s_valid,
         stratum_fail=s_fail,
         hits_by_cat_and_stratum=hits,
+        schema_parse_error_count=schema_err_count,
+        provider_error_count=provider_err_count,
     )
 
 

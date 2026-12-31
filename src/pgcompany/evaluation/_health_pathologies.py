@@ -81,6 +81,7 @@ def detect_pathological_flags(
     p3_zero_delay_ratio: float | None,
     b1b_people_acts_total: int,
     b2_mean_pairwise_jsd: float | None,
+    b2_active_participation_ratio: float | None = None,
     active_internal_actors: int,
     b3_spin_rate: float | None,
     m1_substantive_rate: float | None,
@@ -217,8 +218,8 @@ def detect_pathological_flags(
             )
         )
 
-    # PATHO-06: Homogenized template mill
-    if (
+    # PATHO-06: Homogenized template mill OR majority-silent zombie roster
+    low_diversity_mill = (
         active_internal_actors >= 4
         and b2_mean_pairwise_jsd is not None
         and b2_mean_pairwise_jsd < 0.08
@@ -226,7 +227,14 @@ def detect_pathological_flags(
             (m1_substantive_rate is not None and m1_substantive_rate < 0.65)
             or (m3_shown_receipt_rate is not None and m3_shown_receipt_rate < 0.20)
         )
-    ):
+    )
+    majority_silent_org = (
+        active_internal_actors >= 4
+        and b1b_people_acts_total >= active_internal_actors
+        and b2_active_participation_ratio is not None
+        and b2_active_participation_ratio < 0.50
+    )
+    if low_diversity_mill or majority_silent_org:
         flags.append(
             PathologicalFlag(
                 flag_id="PATHO-06",
@@ -238,13 +246,14 @@ def detect_pathological_flags(
                     "M3_binary_and_shown_receipt_coverage",
                 ),
                 observed_summary=(
-                    f"mean_pairwise_jsd={b2_mean_pairwise_jsd:.3f} (<0.08), "
+                    f"mean_pairwise_jsd={b2_mean_pairwise_jsd}, "
+                    f"active_participation_ratio={b2_active_participation_ratio}, "
                     f"substantive_rate={m1_substantive_rate}, "
                     f"shown_receipt_rate={m3_shown_receipt_rate}"
                 ),
                 mechanism_remediation=(
                     "Differentiate actor capabilities, incoming arrival channels, and "
-                    "role_work_profile responsibilities instead of superficial tone tweaks."
+                    "role_work_profile responsibilities; verify silent employees are scheduled."
                 ),
             )
         )

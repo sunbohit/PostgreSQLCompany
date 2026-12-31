@@ -689,6 +689,14 @@ def test_tc24_a5_reasonable_wait_rlvr_readiness_and_quarantine_pg(
                 )
                 cur.execute(
                     """
+                    UPDATE principal_token_sets
+                       SET token_ids = ARRAY[]::int4[]
+                     WHERE company_id = %s AND principal_id = %s
+                    """,
+                    (company_id, departed),
+                )
+                cur.execute(
+                    """
                     INSERT INTO actor_memories (
                         memory_id, company_id, actor_id, memory_kind, content_text,
                         source_entity_refs, observed_seq, observed_at, invalidated_at_seq
@@ -868,3 +876,246 @@ def test_tc24_a5_reasonable_wait_rlvr_readiness_and_quarantine_pg(
                     "DELETE FROM blob_objects WHERE binary_sha256 = %s",
                     (inserted_blob_sha,),
                 )
+
+
+def test_tc24_harden_s1_s2_b3_as_of_suite_id_and_bad_bool_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Hardening regressions on live PG 17: S1, S2 offboarding, B3 window, as_of, suite_id, B1b."""
+    reg = build_default_registry()
+    company_id: uuid.UUID | None = None
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as conn:
+            boot = create_company(
+                conn,
+                domain_pack="knowledge_collab",
+                actors=6,
+                external_actors=1,
+                days=7,
+                seed="tc24-harden-pg",
+                registry=reg,
+            )
+            company_id = boot.company_id
+            assert company_id is not None
+
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT actor_id FROM actors
+                     WHERE company_id = %s AND actor_kind = 'internal' AND is_active = TRUE
+                     ORDER BY actor_id ASC
+                    """,
+                    (company_id,),
+                )
+                internals = [str(r[0]) for r in cur.fetchall()]
+                e1, e2, e3, dep_a, dep_b = (
+                    internals[0],
+                    internals[1],
+                    internals[2],
+                    internals[4],
+                    internals[5],
+                )
+                cur.execute(
+                    "SELECT sim_clock, current_commit_seq FROM companies WHERE company_id = %s",
+                    (company_id,),
+                )
+                sim_clock, cur_seq = cur.fetchone()  # type: ignore[misc]
+                cur_seq = int(cur_seq)
+
+            # 1. Historical as_of != header.sim_clock MUST fail-closed with ValueError!
+            with pytest.raises(ValueError, match="mixed-timestamp"):
+                generate_company_health_report(
+                    conn,
+                    company_id=company_id,
+                    as_of=sim_clock - timedelta(days=30),
+                )
+
+            # 2. Construct S1 (leaf e3 -> e2 <-> e1 + departed cycle dep_a <-> dep_b),
+            #    S2 (dep_a retains @internal while dep_b is cleanly cleared),
+            #    B3 (Probe 10c: 24h routine pair + rejected->committed + 5m committed repeat),
+            #    B1b (delete_document_comment NOT comm + submit_code_review IS comm),
+            #    T1/T2 (2 suites + corrupt "not_a_bool" has_counterfactual_twin!).
+            suite_a = uuid.uuid4()
+            suite_b = uuid.uuid4()
+            d_routine = hashlib.sha256(b"daily-routine-args").hexdigest()
+            d_retry = hashlib.sha256(b"retry-once-args").hexdigest()
+            d_spam = hashlib.sha256(b"spam-repeat-args").hexdigest()
+            with conn.transaction(), conn.cursor() as cur:
+                # Clear existing reports_to edges and build exact graph
+                cur.execute(
+                    "DELETE FROM entity_edges WHERE company_id = %s AND edge_kind = 'reports_to'",
+                    (company_id,),
+                )
+                for src, dst in ((e3, e2), (e2, e1), (e1, e2), (dep_a, dep_b), (dep_b, dep_a)):
+                    cur.execute(
+                        """
+                        INSERT INTO entity_edges (
+                            company_id, src_entity_id, dst_entity_id, edge_kind,
+                            commit_seq, available_at, is_active
+                        ) VALUES (%s, %s, %s, 'reports_to', %s, %s, TRUE)
+                        """,
+                        (company_id, src, dst, cur_seq, sim_clock),
+                    )
+                # Depart dep_a (retain @internal -> S2 violation) & dep_b (cleanly cleared)
+                cur.execute(
+                    """
+                    UPDATE actors SET is_active = FALSE
+                     WHERE company_id = %s AND actor_id IN (%s, %s)
+                    """,
+                    (company_id, dep_a, dep_b),
+                )
+                cur.execute(
+                    """
+                    UPDATE principal_token_sets
+                       SET token_ids = ARRAY[]::int4[]
+                     WHERE company_id = %s AND principal_id = %s
+                    """,
+                    (company_id, dep_b),
+                )
+
+                # B3 + B1b action_ledger rows (6 total people measurable acts):
+                # - e1: 2 identical committed acts 24h apart -> 0 spins
+                # - e2: rejected then identical committed 1m later -> 1 spin (NOT 2!)
+                # - e3: 2 identical committed acts 5m apart -> 1 spin (total = 2/6)
+                acts = [
+                    (
+                        e1,
+                        "delete_document_comment",
+                        "committed",
+                        d_routine,
+                        "b3-1",
+                        sim_clock - timedelta(hours=24),
+                    ),
+                    (e1, "delete_document_comment", "committed", d_routine, "b3-2", sim_clock),
+                    (
+                        e2,
+                        "submit_code_review",
+                        "rejected",
+                        d_retry,
+                        "b3-3",
+                        sim_clock - timedelta(minutes=2),
+                    ),
+                    (
+                        e2,
+                        "submit_code_review",
+                        "committed",
+                        d_retry,
+                        "b3-4",
+                        sim_clock - timedelta(minutes=1),
+                    ),
+                    (
+                        e3,
+                        "publish_document",
+                        "committed",
+                        d_spam,
+                        "b3-5",
+                        sim_clock - timedelta(minutes=5),
+                    ),
+                    (e3, "publish_document", "committed", d_spam, "b3-6", sim_clock),
+                ]
+                for aid, tool, status, dig, cmd, t_at in acts:
+                    cur.execute(
+                        """
+                        INSERT INTO action_ledger (
+                            company_id, actor_id, actor_kind, tool_name, args_digest,
+                            action_status, is_measurable_act, command_id, commit_seq, at_sim_time
+                        ) VALUES (%s, %s, 'internal', %s, %s, %s, TRUE, %s, %s, %s)
+                        """,
+                        (company_id, aid, tool, dig, status, cmd, cur_seq, t_at),
+                    )
+
+                # Insert task_cases across 2 suites including malformed boolean text!
+                for idx, (sid, cid_str, raw_twin) in enumerate(
+                    [
+                        (suite_a, "c:a1", "not_a_bool"),
+                        (suite_a, "c:a2", "true"),
+                        (suite_b, "c:b1", ""),
+                    ]
+                ):
+                    sha = hashlib.sha256(f"harden-tc-{idx}".encode()).hexdigest()
+                    cur.execute(
+                        """
+                        INSERT INTO task_cases (
+                            suite_id, case_index, company_id, input_sha256, stage,
+                            contract_json, result_json
+                        ) VALUES (%s, %s, %s, %s, 'verified', %s, %s)
+                        """,
+                        (
+                            sid,
+                            idx,
+                            company_id,
+                            sha,
+                            Jsonb({"task_id": f"t:{idx}", "task_kind": "factual_qa"}),
+                            Jsonb(
+                                {
+                                    "quality_facets": {
+                                        "grounding_depth": {"evidence_cluster_id": cid_str},
+                                        "shortcut_resistance": {"shortcut_risk": "low"},
+                                        "realism_audit": {"realism_band": "high"},
+                                        "discriminability_and_balance": {
+                                            "has_counterfactual_twin": raw_twin
+                                        },
+                                    }
+                                }
+                            ),
+                        ),
+                    )
+
+                cur.execute(
+                    "UPDATE company_index_watermarks SET bm25_seq = %s WHERE company_id = %s",
+                    (cur_seq, company_id),
+                )
+
+            rep_all = generate_company_health_report(conn, company_id=company_id)
+
+            # S1: strictly 2 active cycle nodes (e1, e2) — NOT leaf e3, NOT departed dep_a/dep_b!
+            s1 = rep_all.get_metric("S1_reporting_tree_acyclic")
+            assert s1.numerator == 2
+            assert s1.denominator == 4  # 6 - 2 departed
+
+            # S2: catches dep_a retaining @internal -> departed_with_active_tokens == 1 & PATHO-07!
+            s2 = rep_all.get_metric("S2_acl_internal_token_integrity")
+            assert s2.numerator == 1
+            assert s2.details["departed_with_active_tokens"] == 1
+            assert s2.details["active_violations"] == 0
+            assert "PATHO-07" in {f.flag_id for f in rep_all.pathological_flags}
+
+            # B3: exact 2/6 (1 rejected + 1 <=30m repeat; 24h routine & retry-success spared!)
+            b3 = rep_all.get_metric("B3_no_progress_spin_rate")
+            assert b3.numerator == 2
+            assert b3.denominator == 6
+
+            # B1b: 5 committed acts (2 delete_document_comment + 1 submit_code_review + 2 docs)
+            # Only submit_code_review counts as communication (1/5); delete_* excluded!
+            b1b = rep_all.get_metric("B1b_people_measurable_action_mix")
+            assert b1b.numerator == 1
+            assert b1b.denominator == 5
+            assert b1b.details["matched_communication_tools"] == ["submit_code_review"]
+
+            # B2: active_participation_ratio disclosed (3 acting out of 4 active internal = 0.75)
+            b2 = rep_all.get_metric("B2_actor_behavioral_diversity_gini_and_jsd")
+            assert b2.details["active_participation_ratio"] == pytest.approx(0.75)
+
+            # T1/T2: corrupt "not_a_bool" / "" did NOT crash PG; suite_id filters cleanly!
+            assert (
+                rep_all.get_metric("T1_task_supply_and_independent_evidence_clusters").numerator
+                == 3
+            )
+            assert (
+                rep_all.get_metric("T2_task_quality_facets_and_twin_balance").details[
+                    "paired_twin_tasks"
+                ]
+                == 1
+            )
+
+            rep_suite_a = generate_company_health_report(
+                conn, company_id=company_id, suite_id=suite_a
+            )
+            t1_a = rep_suite_a.get_metric("T1_task_supply_and_independent_evidence_clusters")
+            assert t1_a.numerator == 2
+            assert t1_a.denominator == 2
+            assert t1_a.details["suite_id"] == str(suite_a)
+    finally:
+        if company_id is not None:
+            company_purger(company_id)
