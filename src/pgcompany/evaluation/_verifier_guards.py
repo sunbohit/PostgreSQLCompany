@@ -30,7 +30,7 @@ _PROBE_TARGET_ID_KEYS: frozenset[str] = frozenset(
         "lot_id",
     }
 )
-_READ_PROBE_CANONICAL_TOOLS: frozenset[str] = frozenset({"read_record"})
+_READ_PROBE_CANONICAL_TOOLS: frozenset[str] = frozenset({"read_record", "read_record_page"})
 
 
 def _normalize_arg_key(key: str) -> str:

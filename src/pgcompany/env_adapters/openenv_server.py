@@ -85,6 +85,7 @@ def build_openenv_schema(access_mode: str) -> dict[str, Any]:
             "state": "GET /state?episode_id=... | POST /state",
             "close": "POST /close",
             "search": "POST /search",
+            "read_page": "POST /read_page",
             "manifest": "GET /manifest | POST /manifest",
             "pareto": "GET /pareto",
             "websocket": "WS /ws",
@@ -354,6 +355,18 @@ class OpenEnvServer:
                     ),
                 )
 
+            if req.method == "POST" and req.path == "/read_page":
+                body = _parse_json_body(req)
+                ep_id_raw = body.get("episode_id")
+                if not isinstance(ep_id_raw, str):
+                    raise GymProtocolError(
+                        400, "INVALID_REQUEST", "read_page requires 'episode_id'"
+                    )
+                return HTTPResponse.json(
+                    200,
+                    await self._manager.read_record_page_episode(ep_id_raw, body),
+                )
+
             if req.path == "/manifest" and req.method in ("GET", "POST"):
                 if req.method == "GET":
                     fw_vals = req.query.get("framework", ["generic"])
@@ -397,6 +410,7 @@ class OpenEnvServer:
                 "/verify",
                 "/close",
                 "/search",
+                "/read_page",
                 "/manifest",
             ):
                 return HTTPResponse.json(
@@ -532,6 +546,14 @@ class OpenEnvServer:
                             enable_vector=raw_vec,
                         )
                         await ws.send_json({"type": "search_result", "request_id": req_id, **data})
+                    elif msg_type == "read_page":
+                        eid_raw = msg.get("episode_id") or current_episode_id
+                        if not isinstance(eid_raw, str):
+                            raise GymProtocolError(
+                                400, "INVALID_REQUEST", "read_page requires active episode_id"
+                            )
+                        data = await self._manager.read_record_page_episode(eid_raw, msg)
+                        await ws.send_json({"type": "page_result", "request_id": req_id, **data})
                     elif msg_type == "close":
                         eid_raw = msg.get("episode_id") or current_episode_id
                         if not isinstance(eid_raw, str):

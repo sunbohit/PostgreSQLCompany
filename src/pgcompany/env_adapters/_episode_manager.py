@@ -20,7 +20,7 @@ from typing import Any, Literal
 from pgcompany.agents.env_session import ConnFactory
 from pgcompany.contracts.tools import ToolShellProfile, ToolShellSpec
 from pgcompany.contracts.trajectory import InfraErrorInfo
-from pgcompany.contracts.verification import TaskAnchor, TaskContract, VerificationResult
+from pgcompany.contracts.verification import TaskContract, VerificationResult
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
 from pgcompany.env_adapters._gym_serializers import (
@@ -29,9 +29,7 @@ from pgcompany.env_adapters._gym_serializers import (
 from pgcompany.env_adapters._gym_serializers import (
     EpisodeManagerConfig,
     GymProtocolError,
-    build_closed_tombstone,
     build_env_error_verify_payload,
-    build_episode_state_payload,
     build_reset_response_payload,
     build_server_aggregate_state,
     build_step_infra_error_payload,
@@ -52,8 +50,11 @@ from pgcompany.env_adapters._slot_pool import (
     build_episode_artifact,
     build_manifest_sync,
     build_pool_conn_factory,
+    build_state_from_episode,
+    build_tombstone_from_episode,
     list_public_tasks_verified_sync,
     open_episode_branch_sync,
+    run_episode_read_page_sync,
     run_episode_search_sync,
     verify_batch_db_splits_sync,
 )
@@ -133,17 +134,6 @@ class AsyncRLVREpisodeManager:
     def reaped_count(self) -> int:
         return self._reaped_count
 
-    def _resolve_reset_spec(
-        self,
-        payload: Mapping[str, Any],
-    ) -> tuple[TaskAnchor, TaskContract | None, str, str | None, bool]:
-        return resolve_reset_spec(
-            payload,
-            catalog=self._catalog,
-            firewall=self._firewall,
-            allow_inline_contracts=self._cfg.allow_inline_contracts,
-        )
-
     async def reset(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Start one isolated RLVR episode inside a pooled ``UNLOGGED`` overlay branch."""
         return await self._reset_one(payload, pre_reserved=False)
@@ -158,7 +148,12 @@ class AsyncRLVREpisodeManager:
         committed = False
         slot_id: int | None = None
         try:
-            anchor, contract, _hint_pack, task_id, auto_verify = self._resolve_reset_spec(payload)
+            anchor, contract, _hint_pack, task_id, auto_verify = resolve_reset_spec(
+                payload,
+                catalog=self._catalog,
+                firewall=self._firewall,
+                allow_inline_contracts=self._cfg.allow_inline_contracts,
+            )
             raw_max_steps = payload.get("max_steps", self._cfg.max_steps_per_episode)
             if type(raw_max_steps) is not int or raw_max_steps < 1:
                 raise GymProtocolError(400, "INVALID_REQUEST", "max_steps must be an integer >= 1")
@@ -505,6 +500,32 @@ class AsyncRLVREpisodeManager:
                 )
             return await self._verify_locked(ep, contract)
 
+    async def _run_readonly_in_episode(
+        self,
+        episode_id: str,
+        label: str,
+        fn: Callable[[_ManagedEpisode, int], dict[str, Any]],
+    ) -> dict[str, Any]:
+        ep = await self._require_active_episode(episode_id)
+        async with ep.lock:
+            if ep.closed:
+                raise GymProtocolError(
+                    409, "EPISODE_CLOSED", f"Episode {ep.episode_id!r} is closed."
+                )
+            ep.last_activity_mono = time.monotonic()
+            cur_seq = ep.session.snapshot_state().current_seq
+            try:
+                return await asyncio.to_thread(fn, ep, cur_seq)
+            except GymProtocolError:
+                raise
+            except _TRANSIENT_INFRA_ERRORS as exc:
+                raise GymProtocolError(
+                    503,
+                    "INFRA_ERROR",
+                    f"{label} infrastructure failure ({type(exc).__name__}): {exc}",
+                    details={"execution_status": "env_error", "reward": None, "retryable": True},
+                ) from exc
+
     async def search_episode(
         self,
         episode_id: str,
@@ -518,34 +539,43 @@ class AsyncRLVREpisodeManager:
             raise GymProtocolError(400, "INVALID_REQUEST", "query_text must be non-empty")
         if type(limit) is not int or not (1 <= limit <= 100):
             raise GymProtocolError(400, "INVALID_REQUEST", "limit must be an integer in [1, 100]")
-        ep = await self._require_active_episode(episode_id)
-        async with ep.lock:
-            if ep.closed:
-                raise GymProtocolError(
-                    409, "EPISODE_CLOSED", f"Episode {ep.episode_id!r} is closed."
-                )
-            ep.last_activity_mono = time.monotonic()
-            st = ep.session.snapshot_state()
-            try:
-                return await asyncio.to_thread(
-                    run_episode_search_sync,
-                    self._conn_factory,
-                    self._retriever,
-                    episode_id=ep.episode_id,
-                    anchor=ep.anchor,
-                    branch=ep.branch,
-                    snapshot_seq=st.current_seq,
-                    query_text=query_text.strip(),
-                    limit=limit,
-                    enable_vector=enable_vector,
-                )
-            except _TRANSIENT_INFRA_ERRORS as exc:
-                raise GymProtocolError(
-                    503,
-                    "INFRA_ERROR",
-                    f"Search infrastructure failure ({type(exc).__name__}): {exc}",
-                    details={"execution_status": "env_error", "reward": None, "retryable": True},
-                ) from exc
+        q = query_text.strip()
+        return await self._run_readonly_in_episode(
+            episode_id,
+            "Search",
+            lambda ep, seq: run_episode_search_sync(
+                self._conn_factory,
+                self._retriever,
+                episode_id=ep.episode_id,
+                anchor=ep.anchor,
+                branch=ep.branch,
+                snapshot_seq=seq,
+                query_text=q,
+                limit=limit,
+                enable_vector=enable_vector,
+            ),
+        )
+
+    async def read_record_page_episode(
+        self,
+        episode_id: str,
+        raw_args: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Execute read-only ACL-enforced ``read_record_page`` inside the episode's branch."""
+        args_copy = dict(raw_args)
+        return await self._run_readonly_in_episode(
+            episode_id,
+            "Read page",
+            lambda ep, seq: run_episode_read_page_sync(
+                self._conn_factory,
+                episode_id=ep.episode_id,
+                anchor=ep.anchor,
+                branch=ep.branch,
+                snapshot_seq=seq,
+                raw_args=args_copy,
+                coverage_tracker=ep.read_coverage,
+            ),
+        )
 
     async def list_public_tasks(self) -> tuple[dict[str, Any], ...]:
         """List public task descriptors cross-checked live against DB ``split_tag``."""
@@ -592,40 +622,7 @@ class AsyncRLVREpisodeManager:
                 return dict(tomb)
             raise GymProtocolError(404, "EPISODE_NOT_FOUND", f"Unknown episode_id {eid!r}")
         async with ep.lock:
-            st = ep.session.snapshot_state()
-            return build_episode_state_payload(
-                episode_id=ep.episode_id,
-                task_id=ep.task_id,
-                domain_pack=ep.domain_pack,
-                split_tag=ep.split_tag,
-                step_count=ep.step_count,
-                current_seq=st.current_seq,
-                done=ep.session.done,
-                closed=ep.closed,
-                had_infra_error=ep.had_infra_error,
-                last_infra_error=ep.last_infra_error,
-                prefix_sha256=ep.session.prefix_sha256,
-                slot_id=ep.branch.slot_id,
-                branch_id=ep.branch.branch_id,
-                turns=ep.session.turns,
-                created_at_iso=ep.created_at_utc.isoformat(),
-                last_activity_mono=ep.last_activity_mono,
-            )
-
-    @staticmethod
-    def _tombstone_for(ep: _ManagedEpisode, *, current_seq: int, reason: str) -> dict[str, Any]:
-        return build_closed_tombstone(
-            episode_id=ep.episode_id,
-            task_id=ep.task_id,
-            domain_pack=ep.domain_pack,
-            split_tag=ep.split_tag,
-            step_count=ep.step_count,
-            current_seq=current_seq,
-            reason=reason,
-            had_infra_error=ep.had_infra_error,
-            slot_id=ep.branch.slot_id,
-            branch_id=ep.branch.branch_id,
-        )
+            return build_state_from_episode(ep)
 
     async def close(
         self,
@@ -648,7 +645,7 @@ class AsyncRLVREpisodeManager:
                     )
                 raise GymProtocolError(404, "EPISODE_NOT_FOUND", f"Unknown episode_id {eid!r}")
             del self._episodes[eid]
-            self._closed_tombstones[eid] = self._tombstone_for(
+            self._closed_tombstones[eid] = build_tombstone_from_episode(
                 ep, current_seq=ep.anchor.snapshot_seq, reason=reason
             )
             while len(self._closed_tombstones) > _MAX_CLOSED_TOMBSTONES:
@@ -657,7 +654,9 @@ class AsyncRLVREpisodeManager:
         async with ep.lock:
             ep.closed = True
             st = ep.session.snapshot_state()
-            final_tombstone = self._tombstone_for(ep, current_seq=st.current_seq, reason=reason)
+            final_tombstone = build_tombstone_from_episode(
+                ep, current_seq=st.current_seq, reason=reason
+            )
             await asyncio.to_thread(asyncio.run, ep.session.release())
 
         async with self._mgr_lock:

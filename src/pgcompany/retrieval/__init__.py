@@ -32,10 +32,23 @@ from pgcompany.retrieval.rerank_client import (
     QueryEmbeddingCache,
     RerankClient,
 )
+from pgcompany.retrieval.session_tools import (
+    READ_RECORD_PAGE_CANONICAL_SPEC,
+    SEARCH_RECORDS_CANONICAL_SPEC,
+    SESSION_RETRIEVAL_CANONICAL_TOOLS,
+    execute_session_retrieval_tool,
+    list_session_retrieval_tools,
+    parse_read_page_arguments,
+    serialize_record_page_payload,
+    update_cumulative_read_coverage,
+)
 
 __all__ = [
     "DEFAULT_PAGE_CHARS",
     "DEFAULT_SHORT_RECORD_THRESHOLD",
+    "READ_RECORD_PAGE_CANONICAL_SPEC",
+    "SEARCH_RECORDS_CANONICAL_SPEC",
+    "SESSION_RETRIEVAL_CANONICAL_TOOLS",
     "DeterministicHashEmbeddingProvider",
     "DisabledRerankProvider",
     "EmbedBatchReport",
@@ -55,11 +68,16 @@ __all__ = [
     "certify_group_hierarchy_scope",
     "certify_org_reporting_tree_scope",
     "certify_project_graph_scope",
+    "execute_session_retrieval_tool",
     "extract_document_outline",
+    "list_session_retrieval_tools",
+    "parse_read_page_arguments",
     "read_record_page",
     "read_record_spans",
     "receipt_from_keyword_search",
     "regex_predicate",
     "resolve_read_span",
+    "serialize_record_page_payload",
     "substring_predicate",
+    "update_cumulative_read_coverage",
 ]

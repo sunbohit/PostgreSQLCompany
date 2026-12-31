@@ -100,6 +100,29 @@ class AsyncOpenEnvWSSession:
             payload["episode_id"] = episode_id
         return await self._rpc(payload)
 
+    async def read_page(
+        self,
+        entity_id: str,
+        *,
+        episode_id: str | None = None,
+        char_start: int | None = None,
+        char_end: int | None = None,
+        search_term: str | None = None,
+        page_chars: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "read_page", "entity_id": entity_id}
+        if episode_id is not None:
+            payload["episode_id"] = episode_id
+        if char_start is not None:
+            payload["char_start"] = char_start
+        if char_end is not None:
+            payload["char_end"] = char_end
+        if search_term is not None:
+            payload["search_term"] = search_term
+        if page_chars is not None:
+            payload["page_chars"] = page_chars
+        return await self._rpc(payload)
+
     async def close(self, *, episode_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"type": "close"}
         if episode_id is not None:
@@ -190,6 +213,27 @@ class AsyncOpenEnvClient:
                 "enable_vector": enable_vector,
             },
         )
+
+    async def read_page(
+        self,
+        episode_id: str,
+        entity_id: str,
+        *,
+        char_start: int | None = None,
+        char_end: int | None = None,
+        search_term: str | None = None,
+        page_chars: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"episode_id": episode_id, "entity_id": entity_id}
+        if char_start is not None:
+            payload["char_start"] = char_start
+        if char_end is not None:
+            payload["char_end"] = char_end
+        if search_term is not None:
+            payload["search_term"] = search_term
+        if page_chars is not None:
+            payload["page_chars"] = page_chars
+        return await self._req("POST", "/read_page", payload)
 
     async def manifest(
         self,

@@ -99,6 +99,7 @@ class EpisodeManagerConfig:
     pool_timeout_seconds: float = 10.0
     record_shown_receipts: bool = False
     refresh_observation_on_write: bool = True
+    enable_retrieval_tools: bool = False
     expose_check_messages: bool = False
     max_pareto_groups: int = 10_000
     mcp_session_ttl_seconds: float = 600.0

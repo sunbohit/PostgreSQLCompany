@@ -15,6 +15,7 @@ from typing import Any, Protocol
 import psycopg
 
 from pgcompany.contracts.branch import BranchScope
+from pgcompany.contracts.evidence import ReadCoverage
 from pgcompany.contracts.hashing import canonical_json_bytes, canonical_sha256
 from pgcompany.contracts.kernel import (
     CommandConflictError,
@@ -55,6 +56,11 @@ from pgcompany.kernel.acl import record_shown_visibility_receipt
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
 from pgcompany.prompts import load_prompt_template
+from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
+from pgcompany.retrieval.session_tools import (
+    execute_session_retrieval_tool,
+    list_session_retrieval_tools,
+)
 from pgcompany.simulation.observe import observe
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
@@ -139,6 +145,16 @@ def _extract_written_entity_ids(receipt: ToolExecutionReceipt) -> set[str]:
     return written
 
 
+def _env_error_verification(check_id: str, message: str) -> VerificationResult:
+    return VerificationResult(
+        task_validity="valid",
+        execution_status="env_error",
+        outcome_passed=None,
+        outcome_score=None,
+        checks=(CheckDetail(check_id=check_id, category="policy", passed=False, message=message),),
+    )
+
+
 def _format_tool_receipt_text(receipt: ToolExecutionReceipt) -> str:
     """Serialize structured tool receipt into canonical JSON for lossless trajectory logs."""
     payload: dict[str, Any] = {
@@ -153,14 +169,7 @@ def _format_tool_receipt_text(receipt: ToolExecutionReceipt) -> str:
 
 
 class LocalEnvSession:
-    """Single-machine ``EnvSession`` supporting ``frozen_company`` mode on PostgreSQL 17.
-
-    Executes short synchronous ``psycopg`` queries inside ``async def`` methods for minimal
-    single-machine overhead. For high-concurrency RLVR rollouts (64–128+ parallel episodes),
-    wrap via ``AsyncRLVREpisodeManager`` over pooled ``UNLOGGED`` Overlay branches, which
-    offloads short database calls with ``asyncio.to_thread`` and holds zero connections while
-    the model thinks.
-    """
+    """Single-machine ``EnvSession`` supporting ``frozen_company`` mode on PostgreSQL 17."""
 
     def __init__(
         self,
@@ -174,6 +183,8 @@ class LocalEnvSession:
         max_steps: int = 32,
         record_shown_receipts: bool = False,
         refresh_observation_on_write: bool = True,
+        enable_retrieval_tools: bool = False,
+        retriever: PgHybridRetriever | None = None,
         response_formatter: Callable[[ToolExecutionReceipt], str] | None = None,
         fault_injector: (
             Callable[[int, ActionProposal, ToolCallRequest], ToolExecutionReceipt | None] | None
@@ -191,6 +202,8 @@ class LocalEnvSession:
         self._max_steps = max_steps
         self._record_shown_receipts = record_shown_receipts
         self._refresh_observation_on_write = refresh_observation_on_write
+        self._enable_retrieval_tools = enable_retrieval_tools
+        self._retriever: PgHybridRetriever | None = retriever
         self._response_formatter = response_formatter
         self._fault_injector = fault_injector
         self._base_session_id: str | None = session_id
@@ -213,6 +226,7 @@ class LocalEnvSession:
         self._committed_write_tools: list[str] = []
         self._written_entity_ids: set[str] = set()
         self._canonical_tool_calls: list[tuple[str, dict[str, Any]]] = []
+        self._read_coverage: dict[tuple[str, int], ReadCoverage] = {}
         self._final_response: str | None = None
         self._final_wait_reason: str | None = None
         self._had_infra_error: bool = False
@@ -415,6 +429,11 @@ class LocalEnvSession:
                 visible_tools = self._registry.list_visible_tools(
                     domain_pack_id, actor, shell_profile=self._shell_profile
                 )
+                if self._enable_retrieval_tools:
+                    visible_tools = (
+                        *visible_tools,
+                        *list_session_retrieval_tools(self._shell_profile),
+                    )
                 obs = observe(
                     conn,
                     company_id=anchor.company_id,
@@ -466,6 +485,7 @@ class LocalEnvSession:
         self._committed_write_tools = []
         self._written_entity_ids = set()
         self._canonical_tool_calls = []
+        self._read_coverage = {}
         reset_fn = getattr(self._fault_injector, "reset", None)
         if callable(reset_fn):
             reset_fn()
@@ -579,13 +599,29 @@ class LocalEnvSession:
                 obs = self._last_observation
             else:
                 with self._conn_factory() as conn:
-                    receipt = execute_tool(
-                        conn,
-                        req,
-                        registry=self._registry,
-                        shell_profile=self._shell_profile,
-                        branch=self._branch,
-                        memory_revocation_mode=self._memory_revocation_mode,
+                    ret_receipt: ToolExecutionReceipt | None = None
+                    if self._enable_retrieval_tools:
+                        if self._retriever is None:
+                            self._retriever = PgHybridRetriever(allow_cache_write=False)
+                        ret_receipt = execute_session_retrieval_tool(
+                            conn,
+                            req,
+                            retriever=self._retriever,
+                            shell_profile=self._shell_profile,
+                            branch=self._branch,
+                            coverage_tracker=self._read_coverage,
+                        )
+                    receipt = (
+                        ret_receipt
+                        if ret_receipt is not None
+                        else execute_tool(
+                            conn,
+                            req,
+                            registry=self._registry,
+                            shell_profile=self._shell_profile,
+                            branch=self._branch,
+                            memory_revocation_mode=self._memory_revocation_mode,
+                        )
                     )
                     if receipt.commit_seq is not None and receipt.status in (
                         "committed",
@@ -599,7 +635,7 @@ class LocalEnvSession:
 
                     if (
                         self._record_shown_receipts
-                        and receipt.canonical_tool_name == "read_record"
+                        and receipt.canonical_tool_name in ("read_record", "read_record_page")
                         and receipt.status == "committed"
                         and isinstance(receipt.result.get("entity_id"), str)
                         and isinstance(receipt.result.get("version"), int)
@@ -640,21 +676,7 @@ class LocalEnvSession:
                 message=str(exc),
                 retryable=isinstance(exc, (psycopg.OperationalError, OSError, TimeoutError)),
             )
-            self._had_infra_error = True
-            self._last_infra_error = infra
-            self._done = True
-            env_err_turn = TurnRecord(
-                turn_index=len(self._turns),
-                producer="env_returned",
-                role="tool",
-                content_text=f"Infrastructure error ({infra.error_type}): {infra.message}",
-                tool_name=proposal.tool_name,
-                tool_receipt=None,
-                infra_error=infra,
-                snapshot_seq=self._current_seq,
-                at_sim_time=anchor.as_of,
-            )
-            self._turns.append(env_err_turn)
+            env_err_turn = self.record_infra_error(infra, tool_name=proposal.tool_name)
             return StepOutcome(
                 step_index=step_idx,
                 receipt=None,
@@ -731,37 +753,13 @@ class LocalEnvSession:
                 if state.last_infra_error is not None
                 else "Infrastructure failure during episode"
             )
-            return VerificationResult(
-                task_validity="valid",
-                execution_status="env_error",
-                outcome_passed=None,
-                outcome_score=None,
-                checks=(
-                    CheckDetail(
-                        check_id="infra_health",
-                        category="policy",
-                        passed=False,
-                        message=f"Episode aborted by infra_error: {msg}",
-                    ),
-                ),
-            )
+            return _env_error_verification("infra_health", f"Episode aborted by infra_error: {msg}")
         try:
             with self._conn_factory() as conn:
                 return self._verifier.verify(conn, contract, state, branch=self._branch)
         except (psycopg.Error, OSError, TimeoutError) as exc:
-            return VerificationResult(
-                task_validity="valid",
-                execution_status="env_error",
-                outcome_passed=None,
-                outcome_score=None,
-                checks=(
-                    CheckDetail(
-                        check_id="verifier_infra_error",
-                        category="policy",
-                        passed=False,
-                        message=f"Verifier failed with {type(exc).__name__}: {exc}",
-                    ),
-                ),
+            return _env_error_verification(
+                "verifier_infra_error", f"Verifier failed with {type(exc).__name__}: {exc}"
             )
 
     def build_trajectory(
@@ -792,6 +790,7 @@ class LocalEnvSession:
         self._active = False
         self._done = False
         self._last_observation = None
+        self._read_coverage = {}
         self._turns = []
         self._committed_command_ids = []
         self._committed_write_tools = []

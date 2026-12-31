@@ -30,6 +30,7 @@ from pgcompany.contracts.tools import (
 )
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.kernel.domain_pack import DomainPack, DomainPackRegistry
+from pgcompany.retrieval.session_tools import SESSION_RETRIEVAL_CANONICAL_TOOLS
 
 NamingStyle = Literal["snake_case", "camelCase", "kebab-case", "double_underscore", "dot_namespace"]
 ArgStyle = Literal["snake_case", "camelCase", "synonym_snake", "synonym_camel"]
@@ -83,6 +84,7 @@ _VERB_SYNONYMS: dict[str, tuple[str, ...]] = {
     "acknowledge": ("accept", "confirm", "claim"),
     "open": ("initiate", "raise", "propose"),
     "delete": ("archive", "retire", "remove"),
+    "search": ("find", "query", "discover", "locate"),
 }
 
 _ARG_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -113,6 +115,11 @@ _ARG_SYNONYMS: dict[str, tuple[str, ...]] = {
     "target_branch": ("base_branch", "destination_branch"),
     "dock_id": ("loading_bay_id", "warehouse_bay_id"),
     "room_id": ("conference_space_id", "meeting_room_ref"),
+    "query_text": ("search_query", "keywords", "lookup_terms"),
+    "char_start": ("offset_start", "start_pos", "from_char"),
+    "char_end": ("offset_end", "end_pos", "to_char"),
+    "search_term": ("match_phrase", "focus_term", "needle"),
+    "page_chars": ("window_size", "chunk_chars", "max_chars"),
 }
 
 _NAMESPACE_PREFIXES: tuple[str, ...] = ("ops", "corp", "svc", "org", "hub", "desk")
@@ -537,6 +544,8 @@ class ToolShellRandomizer:
         cls,
         pack: DomainPack,
         config: ShellRandomizationConfig,
+        *,
+        include_retrieval_tools: bool = False,
     ) -> RandomizedShellBundle:
         rng = _rng_from_seed("shell_rand", pack.pack_id, config.seed)
         ns_prefix = rng.choice(_NAMESPACE_PREFIXES)
@@ -551,7 +560,12 @@ class ToolShellRandomizer:
         canon_to_exp_args: dict[str, dict[str, str]] = {}
         used_tool_names: set[str] = set()
 
-        for spec in pack.canonical_tools():
+        all_specs = (
+            (*pack.canonical_tools(), *SESSION_RETRIEVAL_CANONICAL_TOOLS)
+            if include_retrieval_tools
+            else pack.canonical_tools()
+        )
+        for spec in all_specs:
             exposed_name = _randomize_tool_name(
                 spec.canonical_name,
                 config=config,

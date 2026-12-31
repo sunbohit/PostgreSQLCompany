@@ -188,7 +188,7 @@ def test_record_reader_28k_long_doc_continuation_utf8_boundaries_and_partial_pro
                     entity_id="doc:short",
                     snapshot_seq=1,
                     as_of=T1300,
-                    branch=BranchScope(wid, 1, branch_id="iso-1"),
+                    branch=BranchScope(uuid.uuid4(), 1, branch_id="iso-mismatch"),
                 )
 
             # 5. Multi-segment UTF-8 continuation covering [0..total_len) merges to 'full'!

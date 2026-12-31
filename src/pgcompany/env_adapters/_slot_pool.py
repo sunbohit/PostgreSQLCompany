@@ -15,7 +15,12 @@ import psycopg_pool
 
 from pgcompany.agents.env_session import ConnFactory, LocalEnvSession
 from pgcompany.contracts.branch import OVERLAY_SLOT_COUNT, BranchScope
-from pgcompany.contracts.observation import ObservationEnvelope
+from pgcompany.contracts.evidence import ReadCoverage
+from pgcompany.contracts.observation import (
+    NEUTRAL_UNAVAILABLE_MESSAGE,
+    AccessDeniedError,
+    ObservationEnvelope,
+)
 from pgcompany.contracts.retrieval import RetrievalQuery
 from pgcompany.contracts.tools import ToolShellProfile
 from pgcompany.contracts.trajectory import InfraErrorInfo
@@ -23,6 +28,9 @@ from pgcompany.contracts.verification import TaskAnchor, TaskContract, Verificat
 from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
 from pgcompany.env_adapters._gym_serializers import (
     EpisodeManagerConfig,
+    GymProtocolError,
+    build_closed_tombstone,
+    build_episode_state_payload,
     build_search_response_payload,
 )
 from pgcompany.env_adapters.shell_randomizer import RandomizedShellBundle
@@ -36,6 +44,12 @@ from pgcompany.env_adapters.split_firewall import (
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
+from pgcompany.retrieval.record_reader import read_record_page
+from pgcompany.retrieval.session_tools import (
+    parse_read_page_arguments,
+    serialize_record_page_payload,
+    update_cumulative_read_coverage,
+)
 from pgcompany.store.overlay_adapter import OverlayStoreAdapter
 
 
@@ -90,6 +104,46 @@ class ManagedEpisode:
     last_verification: dict[str, Any] | None = None
     last_verification_obj: VerificationResult | None = None
     recorded_pareto: bool = False
+    read_coverage: dict[tuple[str, int], ReadCoverage] = field(default_factory=dict)
+
+
+def build_tombstone_from_episode(
+    ep: ManagedEpisode, *, current_seq: int, reason: str
+) -> dict[str, Any]:
+    return build_closed_tombstone(
+        episode_id=ep.episode_id,
+        task_id=ep.task_id,
+        domain_pack=ep.domain_pack,
+        split_tag=ep.split_tag,
+        step_count=ep.step_count,
+        current_seq=current_seq,
+        reason=reason,
+        had_infra_error=ep.had_infra_error,
+        slot_id=ep.branch.slot_id,
+        branch_id=ep.branch.branch_id,
+    )
+
+
+def build_state_from_episode(ep: ManagedEpisode) -> dict[str, Any]:
+    st = ep.session.snapshot_state()
+    return build_episode_state_payload(
+        episode_id=ep.episode_id,
+        task_id=ep.task_id,
+        domain_pack=ep.domain_pack,
+        split_tag=ep.split_tag,
+        step_count=ep.step_count,
+        current_seq=st.current_seq,
+        done=ep.session.done,
+        closed=ep.closed,
+        had_infra_error=ep.had_infra_error,
+        last_infra_error=ep.last_infra_error,
+        prefix_sha256=ep.session.prefix_sha256,
+        slot_id=ep.branch.slot_id,
+        branch_id=ep.branch.branch_id,
+        turns=ep.session.turns,
+        created_at_iso=ep.created_at_utc.isoformat(),
+        last_activity_mono=ep.last_activity_mono,
+    )
 
 
 def build_episode_artifact(
@@ -175,6 +229,7 @@ def open_episode_branch_sync(
         max_steps=max_steps,
         record_shown_receipts=cfg.record_shown_receipts,
         refresh_observation_on_write=cfg.refresh_observation_on_write,
+        enable_retrieval_tools=cfg.enable_retrieval_tools,
         response_formatter=shell_bundle.response_formatter if shell_bundle is not None else None,
         fault_injector=shell_bundle.build_fault_injector() if shell_bundle is not None else None,
         session_id=episode_id,
@@ -217,6 +272,44 @@ def run_episode_search_sync(
         snapshot_seq=snapshot_seq,
         result=res,
     )
+
+
+def run_episode_read_page_sync(
+    conn_factory: ConnFactory,
+    *,
+    episode_id: str,
+    anchor: TaskAnchor,
+    branch: BranchScope,
+    snapshot_seq: int,
+    raw_args: dict[str, Any],
+    coverage_tracker: dict[tuple[str, int], ReadCoverage],
+) -> dict[str, Any]:
+    """Execute ACL-enforced ``read_record_page`` inside an episode's overlay branch."""
+    try:
+        eid, at_span, search_term, page_chars = parse_read_page_arguments(raw_args)
+    except ValueError as exc:
+        raise GymProtocolError(400, "INVALID_REQUEST", str(exc)) from exc
+    try:
+        with conn_factory() as conn:
+            page = read_record_page(
+                conn,
+                company_id=anchor.company_id,
+                principal_id=anchor.principal_id,
+                entity_id=eid,
+                snapshot_seq=snapshot_seq,
+                as_of=anchor.as_of,
+                at=at_span,
+                search_term=search_term,
+                page_chars=page_chars,
+                clamp_end=True,
+                branch=branch,
+            )
+    except AccessDeniedError as exc:
+        raise GymProtocolError(404, "RESOURCE_UNAVAILABLE", NEUTRAL_UNAVAILABLE_MESSAGE) from exc
+    except ValueError as exc:
+        raise GymProtocolError(400, "INVALID_REQUEST", str(exc)) from exc
+    cum_cov = update_cumulative_read_coverage(coverage_tracker, page)
+    return serialize_record_page_payload(page, cumulative_coverage=cum_cov, episode_id=episode_id)
 
 
 def build_manifest_sync(
@@ -422,8 +515,11 @@ __all__ = [
     "build_episode_artifact",
     "build_manifest_sync",
     "build_pool_conn_factory",
+    "build_state_from_episode",
+    "build_tombstone_from_episode",
     "list_public_tasks_verified_sync",
     "open_episode_branch_sync",
+    "run_episode_read_page_sync",
     "run_episode_search_sync",
     "verify_batch_db_splits_sync",
 ]

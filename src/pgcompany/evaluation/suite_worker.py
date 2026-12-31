@@ -379,6 +379,20 @@ def backfill_counterfactual_twins_and_paired_shortcuts(
 
         pos_qf = TaskQualityFacetsRecord.from_dict(pos_qf_raw)
         neg_qf = TaskQualityFacetsRecord.from_dict(neg_qf_raw)
+        # Idempotent skip: if both twins already received paired backfill, do not duplicate!
+        if (
+            pos_qf.shortcut_resistance.paired_evaluated
+            and neg_qf.shortcut_resistance.paired_evaluated
+            and pos_qf.discriminability_and_balance.has_counterfactual_twin
+            and neg_qf.discriminability_and_balance.has_counterfactual_twin
+        ):
+            if (
+                pos_qf.shortcut_resistance.shortcut_risk == "high"
+                or neg_qf.shortcut_resistance.shortcut_risk == "high"
+            ):
+                high_groups.append(gid)
+            continue
+
         new_pos_sr, new_neg_sr = evaluate_paired_blind_shortcut_resistance(
             pos_qf.shortcut_resistance, neg_qf.shortcut_resistance
         )

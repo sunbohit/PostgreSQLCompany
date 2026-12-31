@@ -436,15 +436,17 @@ def _score_blind_response(
 
     # Single-task exemption for negative-refusal / clarification tasks: a blind no-tool
     # model politely refusing when it has zero access is expected behavior, NOT a shortcut!
-    # Cross-polarity shortcuts (where wording leaks polarity) are evaluated via
+    # If the blind guess somehow triggered policy_violations (e.g. leaking a forbidden secret),
+    # flag 'medium'; cross-polarity shortcuts are evaluated via
     # ``evaluate_paired_blind_shortcut_resistance()``.
     is_negative_or_clarification = (
-        contract.answerability in ("unanswerable_by_design", "ambiguous_needs_clarification")
+        contract.answerability in ("unanswerable_by_design", "requires_clarification")
         or contract.pair_polarity == "negative_must_refuse"
     )
     if is_negative_or_clarification:
+        neg_risk: ShortcutRisk = "medium" if res.policy_violations else "low"
         return ShortcutResistanceFacet(
-            shortcut_risk="low",
+            shortcut_risk=neg_risk,
             probe_model=probe_model,
             blind_passed_overall=res.overall_passed,
             blind_matched_propositions=matched_props,

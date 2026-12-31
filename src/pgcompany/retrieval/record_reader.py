@@ -24,7 +24,6 @@ import psycopg
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.evidence import OutlineSection, ReadCoverage, RecordPage
-from pgcompany.contracts.kernel import UnsupportedBranchError
 from pgcompany.contracts.observation import ObservedRecord
 from pgcompany.contracts.retrieval import CharSpan
 from pgcompany.simulation.observe import read_entity_as
@@ -183,7 +182,25 @@ def _fetch_version_content_sha256(
     company_id: UUID,
     entity_id: str,
     version: int,
+    branch: BranchScope | None = None,
 ) -> str:
+    if branch is not None and branch.is_isolated and branch.branch_id is not None:
+        cur.execute(
+            """
+            SELECT content_sha256
+              FROM branch_entity_versions
+             WHERE slot_id = %s
+               AND branch_id = %s
+               AND company_id = %s
+               AND entity_id = %s
+               AND version = %s
+            """,
+            (branch.slot_id, branch.branch_id, company_id, entity_id, version),
+        )
+        b_row = cur.fetchone()
+        if b_row is not None and b_row[0]:
+            return str(b_row[0]).strip()
+
     cur.execute(
         """
         SELECT content_sha256
@@ -265,11 +282,6 @@ def read_record_page(
     branch: BranchScope | None = None,
 ) -> RecordPage:
     """Read a short record in full or a positioned slice of a long record through ``observe()``."""
-    if branch is not None and branch.is_isolated:
-        raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for record_reader; "
-            "query the frozen base snapshot or materialize via fork_company()."
-        )
 
     def _run(c: psycopg.Connection[Any]) -> RecordPage:
         rec = read_entity_as(
@@ -288,6 +300,7 @@ def read_record_page(
                 company_id=company_id,
                 entity_id=rec.entity_id,
                 version=rec.version,
+                branch=branch,
             )
         span = resolve_read_span(
             rec.body_text,
@@ -334,11 +347,6 @@ def read_record_spans(
     branch: BranchScope | None = None,
 ) -> tuple[tuple[RecordPage, ...], ReadCoverage]:
     """Read multiple character-offset segments in one snapshot with merged ``ReadCoverage``."""
-    if branch is not None and branch.is_isolated:
-        raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for record_reader; "
-            "query the frozen base snapshot or materialize via fork_company()."
-        )
     if not spans:
         raise ValueError("read_record_spans() requires at least one span")
 
@@ -359,6 +367,7 @@ def read_record_spans(
                 company_id=company_id,
                 entity_id=rec.entity_id,
                 version=rec.version,
+                branch=branch,
             )
         pages: list[RecordPage] = []
         resolved_spans: list[CharSpan] = []

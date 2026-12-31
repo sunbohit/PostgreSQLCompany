@@ -125,6 +125,26 @@ _LIFECYCLE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "env_read_page",
+        "description": (
+            "Read a short record in full or a positioned character-offset page of a long "
+            "record inside the active branch, returning outline & honest read_scope."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string", "minLength": 1},
+                "episode_id": {"type": "string"},
+                "char_start": {"type": "integer", "minimum": 0},
+                "char_end": {"type": "integer", "minimum": 0},
+                "search_term": {"type": "string", "minLength": 1},
+                "page_chars": {"type": "integer", "minimum": 1, "maximum": 20000},
+            },
+            "required": ["entity_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "env_final_response",
         "description": "Submit the agent's final answer and terminate the active episode.",
         "inputSchema": {
@@ -497,6 +517,11 @@ class MCPToolGateway:
                     limit=raw_limit,
                     enable_vector=raw_vec,
                 )
+                return _jsonrpc_result(req_id, _mcp_tool_content(res)), sess.session_id, 200
+
+            if tname == "env_read_page":
+                eid = self._resolve_episode_id(raw_args, meta_map, sess)
+                res = await self._manager.read_record_page_episode(eid, raw_args)
                 return _jsonrpc_result(req_id, _mcp_tool_content(res)), sess.session_id, 200
 
             if tname == "env_final_response":
