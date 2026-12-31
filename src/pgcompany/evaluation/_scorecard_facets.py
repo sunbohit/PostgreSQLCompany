@@ -12,6 +12,7 @@ from pgcompany.evaluation.quality_facets import (
     ShortcutRisk,
     TaskQualityFacetsRecord,
 )
+from pgcompany.evaluation.reliability import ReliabilityReport, compute_reliability_report
 
 if TYPE_CHECKING:
     from pgcompany.evaluation.scorecard import (
@@ -118,6 +119,7 @@ class FacetSliceReport:
     exclusion_reason_counts: dict[str, int]
     auditor_versions_present: tuple[str, ...]
     summary: DualDenominatorSummary
+    reliability: ReliabilityReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +133,7 @@ class FacetSliceReport:
             "exclusion_reason_counts": dict(self.exclusion_reason_counts),
             "auditor_versions_present": list(self.auditor_versions_present),
             "summary": self.summary.to_dict(),
+            "reliability": self.reliability.to_dict() if self.reliability is not None else None,
         }
 
 
@@ -138,14 +141,17 @@ def run_facet_slice(
     records: Sequence[ScorecardRecord],
     facet_filter: FacetSliceFilter,
     summarizer: Callable[[Sequence[ScorecardRecord]], DualDenominatorSummary],
+    *,
+    reliability_ks: Sequence[int] | None = None,
 ) -> FacetSliceReport:
-    """Apply ``facet_filter`` without silently dropping excluded rows; returns full disclosure."""
+    """Apply ``facet_filter`` deterministically (order-invariant) with full exclusion disclosure."""
+    ordered_records = sorted(records, key=lambda r: (r.task_id, r.trial_index))
     retained: list[ScorecardRecord] = []
     reasons: Counter[str] = Counter()
     cluster_tasks: dict[str, set[str]] = defaultdict(set)
     auditor_vers: set[str] = set()
 
-    for r in records:
+    for r in ordered_records:
         if r.quality_facets is not None:
             auditor_vers.add(r.quality_facets.auditor_version)
         reason = facet_filter.exclusion_reason(r.quality_facets)
@@ -162,9 +168,14 @@ def run_facet_slice(
                 seen_tids.add(r.task_id)
         retained.append(r)
 
-    total = len(records)
+    total = len(ordered_records)
     ret_n = len(retained)
     exc_n = total - ret_n
+    rel_rep = (
+        compute_reliability_report(retained, ks=reliability_ks)
+        if reliability_ks is not None and retained
+        else None
+    )
     return FacetSliceReport(
         filter_label=facet_filter.label,
         predicate_disclosure=facet_filter.predicate_disclosure(),
@@ -176,6 +187,7 @@ def run_facet_slice(
         exclusion_reason_counts=dict(sorted(reasons.items())),
         auditor_versions_present=tuple(sorted(auditor_vers)),
         summary=summarizer(retained),
+        reliability=rel_rep,
     )
 
 
@@ -225,12 +237,21 @@ def format_scorecard_markdown(report: StratifiedScorecardReport) -> str:
             pct_exc = (
                 f"{100.0 * sl.excluded_ratio:.1f}%" if sl.excluded_ratio is not None else "N/A"
             )
+            rel_suffix = ""
+            if sl.reliability is not None:
+                k_parts = [
+                    f"pass^{k}={v:.4f}"
+                    for k, v in sl.reliability.mean_pass_pow_k.items()
+                    if v is not None
+                ]
+                if k_parts:
+                    rel_suffix = f", Reliability=({', '.join(k_parts)})"
             lines.append(
                 f"- **`{sl.filter_label}`** | Predicate: `{sl.predicate_disclosure}` | "
                 f"Retained: `{sl.retained_count}/{sl.total_before_filter}` ({pct_ret}), "
                 f"Excluded: `{sl.excluded_count}` ({pct_exc}, "
                 f"reasons={sl.exclusion_reason_counts}) | "
-                f"Valid-Verified Pass Rate=`{s_vv}`, All-Requested Share=`{s_all}`"
+                f"Valid-Verified Pass Rate=`{s_vv}`, All-Requested Share=`{s_all}`{rel_suffix}"
             )
     if report.reliability is not None:
         lines.append("")

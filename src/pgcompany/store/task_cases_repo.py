@@ -23,6 +23,8 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
+from pgcompany.contracts.verification import TaskContract
+
 TaskCaseStage = Literal["pending", "built", "verified", "failed", "dropped"]
 FingerprintMismatchPolicy = Literal["reject", "reset"]
 
@@ -437,23 +439,68 @@ def set_task_case_approval(
     suite_id: UUID,
     case_index: int,
     approval_sha256: str,
+    expected_task_id: str | None = None,
 ) -> TaskCaseRow:
-    """Bind content-addressed ``approval_sha256`` to a ``task_cases`` row.
+    """Bind content-addressed ``approval_sha256`` to a ``stage='verified'`` ``task_cases`` row.
 
-    Any subsequent change to ``bundle_json``, ``contract_json``, ``company_id``, or
-    ``input_sha256`` is automatically cleared to ``NULL`` by PostgreSQL trigger
-    ``trg_task_cases_invalidate_approval``.
+    Locks the row ``FOR UPDATE``, verifies ``stage == 'verified'`` and that the stored
+    ``contract_json`` canonical ``content_sha256()`` matches ``approval_sha256`` (preventing
+    TOCTOU and cross-task/dropped-row approval), and relies on PostgreSQL trigger
+    ``trg_task_cases_invalidate_approval`` to clear approval on any later content mutation.
     """
     if _SHA256_RE.fullmatch(approval_sha256) is None:
         raise ValueError(f"approval_sha256 must be 64-char lowercase hex: {approval_sha256!r}")
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """
+            SELECT stage, contract_json
+              FROM task_cases
+             WHERE suite_id = %s AND case_index = %s
+             FOR UPDATE
+            """,
+            (suite_id, case_index),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): row does not exist"
+            )
+        db_stage = str(row[0])
+        if db_stage != "verified":
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): "
+                f"stage={db_stage!r} (only stage='verified' may be approved)"
+            )
+        raw_contract = row[1]
+        if not isinstance(raw_contract, Mapping):
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): contract_json is missing"
+            )
+        try:
+            db_contract = TaskContract.from_dict(raw_contract)
+        except Exception as exc:
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): "
+                f"invalid stored contract_json: {exc}"
+            ) from exc
+        if expected_task_id is not None and db_contract.task_id != expected_task_id:
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): "
+                f"DB task_id={db_contract.task_id!r} != expected {expected_task_id!r}"
+            )
+        db_sha = db_contract.content_sha256()
+        if db_sha != approval_sha256:
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): "
+                f"DB contract content_sha256={db_sha[:12]} != requested {approval_sha256[:12]}"
+            )
+        cur.execute(
+            """
             UPDATE task_cases
                SET approval_sha256 = %s
              WHERE suite_id = %s
                AND case_index = %s
-               AND contract_json IS NOT NULL
+               AND stage = 'verified'
             RETURNING suite_id, case_index, company_id, input_sha256, stage,
                       claimed_by, claimed_at, bundle_json, contract_json,
                       result_json, approval_sha256
@@ -463,7 +510,7 @@ def set_task_case_approval(
         updated = cur.fetchone()
         if updated is None:
             raise TaskCaseRepositoryError(
-                f"Cannot approve task_cases({suite_id}, {case_index}): missing row or contract_json"
+                f"Cannot approve task_cases({suite_id}, {case_index}): concurrent state change"
             )
         return _parse_row(updated)
 

@@ -251,15 +251,64 @@ def test_tc23_pg17_scorecard_pass_pow_k_approval_trigger_and_append_only_judge_h
 
         # 3. Live PG 17 content-bound approval, append-only judge history & trigger invalidation!
         with cf() as conn:
-            # 3a. Refuses approval for unverified_answer or invalid+pass records
+            # 3a. Probe 11b (P1-4): refuse approval on unverified_answer, dropped stage, & mismatch!
             with pytest.raises(ReleaseBlockedError):
                 approve_task_case_if_eligible(
                     conn,
                     suite_id=suite_id,
                     case_index=0,
                     contract=contract,
-                    record=records[5],  # unverified_answer
+                    record=records[5],  # unverified_answer + different task_id
                 )
+
+            # Enqueue a second row with stage='dropped' holding contract_json -> MUST BE REFUSED!
+            enqueue_suite_specs(
+                conn,
+                suite_id=suite_id,
+                specs=[SuiteCaseSpec(1, cid, "goal_driven", {"k": "dropped_probe"})],
+            )
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE task_cases
+                       SET stage = 'dropped',
+                           contract_json = %s,
+                           result_json = '{"drop_reason": "spoiler"}'::jsonb
+                     WHERE suite_id = %s AND case_index = 1
+                    """,
+                    (Jsonb(contract.to_dict()), suite_id),
+                )
+            with pytest.raises(ReleaseBlockedError, match="stage='dropped'"):
+                approve_task_case_if_eligible(
+                    conn,
+                    suite_id=suite_id,
+                    case_index=1,
+                    contract=contract,
+                    record=records[0],
+                )
+            assert list_suite_cases(conn, suite_id)[1].approval_sha256 is None
+
+            # Cross-contract mismatch against verified row 0 MUST BE REFUSED!
+            wrong_contract = TaskContract(
+                task_id="tc23-wrong-contract",
+                task_kind="qa_read",
+                anchor=contract.anchor,
+                prompt="Unrelated prompt.",
+            )
+            wrong_rec = build_scorecard_record(
+                contract=wrong_contract,
+                verification=VerificationResult("valid", "completed", True, 1.0),
+                candidate_answer="ok",
+            )
+            with pytest.raises(ReleaseBlockedError, match="DB task_id"):
+                approve_task_case_if_eligible(
+                    conn,
+                    suite_id=suite_id,
+                    case_index=0,
+                    contract=wrong_contract,
+                    record=wrong_rec,
+                )
+            assert list_suite_cases(conn, suite_id)[0].approval_sha256 is None
 
             # 3b. Approve eligible valid/verified record -> approval_sha256 bound in PG
             approved_row = approve_task_case_if_eligible(

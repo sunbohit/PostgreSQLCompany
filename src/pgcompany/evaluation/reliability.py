@@ -236,6 +236,9 @@ class ReliabilityReport:
     invalid_task_trials: int
     undetermined_task_trials: int
     infra_affected_scenarios: int
+    infra_error_rate: float
+    infra_warning_threshold: float
+    high_infra_contamination_warning: bool
     eligible_scenarios_by_k: dict[int, int]
     excluded_scenarios_by_k: dict[int, int]
     mean_pass_at_k: dict[int, float | None]
@@ -256,6 +259,9 @@ class ReliabilityReport:
             "invalid_task_trials": self.invalid_task_trials,
             "undetermined_task_trials": self.undetermined_task_trials,
             "infra_affected_scenarios": self.infra_affected_scenarios,
+            "infra_error_rate": self.infra_error_rate,
+            "infra_warning_threshold": self.infra_warning_threshold,
+            "high_infra_contamination_warning": self.high_infra_contamination_warning,
             "eligible_scenarios_by_k": {str(k): v for k, v in self.eligible_scenarios_by_k.items()},
             "excluded_scenarios_by_k": {str(k): v for k, v in self.excluded_scenarios_by_k.items()},
             "mean_pass_at_k": {str(k): v for k, v in self.mean_pass_at_k.items()},
@@ -265,20 +271,33 @@ class ReliabilityReport:
 
     def format_markdown(self) -> str:
         """Render concise Markdown reliability table with explicit eligibility disclosure."""
-        lines: list[str] = [
-            "### Reliability Summary (`pass@k` vs `pass^k`)",
-            f"- Scenarios: `{self.total_scenarios}` "
-            f"(infra-affected: `{self.infra_affected_scenarios}`)",
-            f"- Trials: `{self.total_trials}` total | "
-            f"`{self.valid_verified_trials}` valid-verified "
-            f"(`{self.passed_trials}` pass, `{self.failed_trials}` fail) | "
-            f"`{self.env_error_trials}` env_error | `{self.not_run_trials}` not_run | "
-            f"`{self.unverified_trials}` unverified | "
-            f"`{self.unverified_answer_trials}` unverified_answer",
-            "",
-            "| k | Eligible / Total Scenarios | Mean `pass@k` | Mean `pass^k` |",
-            "|---:|---:|---:|---:|",
-        ]
+        lines: list[str] = ["### Reliability Summary (`pass@k` vs `pass^k`)"]
+        if self.high_infra_contamination_warning:
+            lines.append(
+                f"> **WARNING (High Infra Contamination / Survivor Bias Risk)**: "
+                f"`env_error` rate is `{100.0 * self.infra_error_rate:.1f}%` "
+                f"(`{self.env_error_trials}/{self.total_trials}` > "
+                f"`{100.0 * self.infra_warning_threshold:.1f}%`). "
+                "Reported `pass@k` / `pass^k` may overestimate reliability if timeouts "
+                "correlate with harder scenarios."
+            )
+        lines.extend(
+            [
+                f"- Scenarios: `{self.total_scenarios}` "
+                f"(infra-affected: `{self.infra_affected_scenarios}`)",
+                f"- Trials: `{self.total_trials}` total | "
+                f"`{self.valid_verified_trials}` valid-verified "
+                f"(`{self.passed_trials}` pass, `{self.failed_trials}` fail) | "
+                f"`{self.env_error_trials}` env_error "
+                f"(`{100.0 * self.infra_error_rate:.1f}%`) | "
+                f"`{self.not_run_trials}` not_run | "
+                f"`{self.unverified_trials}` unverified | "
+                f"`{self.unverified_answer_trials}` unverified_answer",
+                "",
+                "| k | Eligible / Total Scenarios | Mean `pass@k` | Mean `pass^k` |",
+                "|---:|---:|---:|---:|",
+            ]
+        )
         for k in self.ks:
             el = self.eligible_scenarios_by_k[k]
             p_at = self.mean_pass_at_k[k]
@@ -305,6 +324,7 @@ def compute_reliability_report(
     trials: Sequence[TrialLike],
     *,
     ks: Sequence[int] = (1, 3, 5),
+    infra_warning_threshold: float = 0.05,
 ) -> ReliabilityReport:
     """Compute unbiased per-scenario and macro-averaged ``pass@k`` / ``pass^k`` statistics.
 
@@ -312,6 +332,17 @@ def compute_reliability_report(
     ``fail`` and never drops scenarios with insufficient clean trials without disclosure.
     """
     norm_ks = _normalize_ks(ks)
+    if (
+        type(infra_warning_threshold) is bool
+        or not isinstance(infra_warning_threshold, (int, float))
+        or not math.isfinite(float(infra_warning_threshold))
+        or not (0.0 <= float(infra_warning_threshold) <= 1.0)
+    ):
+        raise ValueError(
+            "infra_warning_threshold must be a finite float in [0.0, 1.0], "
+            f"got {infra_warning_threshold!r}"
+        )
+    warn_th = float(infra_warning_threshold)
     grouped: dict[str, list[TrialLike]] = defaultdict(list)
     seen_keys: set[tuple[str, int]] = set()
     for t in trials:
@@ -391,21 +422,28 @@ def compute_reliability_report(
         mean_at[k] = (sum(at_vals) / len(at_vals)) if at_vals else None
         mean_pw[k] = (sum(pw_vals) / len(pw_vals)) if pw_vals else None
 
+    tot_trials = sum(s.total_trials for s in scenarios)
+    tot_env_err = sum(s.env_error_trials for s in scenarios)
+    infra_rate = (tot_env_err / tot_trials) if tot_trials > 0 else 0.0
+
     return ReliabilityReport(
         ks=norm_ks,
         scenarios=tuple(scenarios),
         total_scenarios=total_scen,
-        total_trials=sum(s.total_trials for s in scenarios),
+        total_trials=tot_trials,
         valid_verified_trials=sum(s.valid_verified_trials for s in scenarios),
         passed_trials=sum(s.passed_trials for s in scenarios),
         failed_trials=sum(s.failed_trials for s in scenarios),
-        env_error_trials=sum(s.env_error_trials for s in scenarios),
+        env_error_trials=tot_env_err,
         not_run_trials=sum(s.not_run_trials for s in scenarios),
         unverified_trials=sum(s.unverified_trials for s in scenarios),
         unverified_answer_trials=sum(s.unverified_answer_trials for s in scenarios),
         invalid_task_trials=sum(s.invalid_task_trials for s in scenarios),
         undetermined_task_trials=sum(s.undetermined_task_trials for s in scenarios),
         infra_affected_scenarios=sum(1 for s in scenarios if s.env_error_trials > 0),
+        infra_error_rate=infra_rate,
+        infra_warning_threshold=warn_th,
+        high_infra_contamination_warning=(infra_rate > warn_th),
         eligible_scenarios_by_k=eligible_by_k,
         excluded_scenarios_by_k=excluded_by_k,
         mean_pass_at_k=mean_at,

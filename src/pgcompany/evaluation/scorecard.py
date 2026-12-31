@@ -40,6 +40,7 @@ from pgcompany.contracts.verification import (
     TaskValidity,
     VerificationResult,
 )
+from pgcompany.evaluation._judge_parsing import is_missing_answer
 from pgcompany.evaluation._scorecard_facets import (
     FacetSliceFilter,
     FacetSliceReport,
@@ -54,7 +55,11 @@ from pgcompany.evaluation.reliability import (
     VerificationStatus,
     compute_reliability_report,
 )
-from pgcompany.store.task_cases_repo import TaskCaseRow, set_task_case_approval
+from pgcompany.store.task_cases_repo import (
+    TaskCaseRepositoryError,
+    TaskCaseRow,
+    set_task_case_approval,
+)
 
 ReleaseStatus = Literal["draft", "review_required", "approved", "rejected"]
 
@@ -85,6 +90,7 @@ class ScorecardRecord:
     outcome_verdict: OutcomeVerdict | None
     release_status: ReleaseStatus
     outcome_score: float | None = None
+    deterministic_outcome_score: float | None = None
     collateral_damage: tuple[str, ...] = ()
     policy_violations: tuple[str, ...] = ()
     task_kind: TaskKind | str = "qa_read"
@@ -145,6 +151,11 @@ class ScorecardRecord:
             not math.isfinite(self.outcome_score) or not (0.0 <= self.outcome_score <= 1.0)
         ):
             raise ValueError("outcome_score must be finite within [0.0, 1.0]")
+        if self.deterministic_outcome_score is not None and (
+            not math.isfinite(self.deterministic_outcome_score)
+            or not (0.0 <= self.deterministic_outcome_score <= 1.0)
+        ):
+            raise ValueError("deterministic_outcome_score must be finite within [0.0, 1.0]")
 
         # Hard release blockers: invalid+pass or non-valid/unverified/disagreed cannot be approved
         if (
@@ -188,6 +199,7 @@ class ScorecardRecord:
             "outcome_verdict": self.outcome_verdict,
             "release_status": self.release_status,
             "outcome_score": self.outcome_score,
+            "deterministic_outcome_score": self.deterministic_outcome_score,
             "collateral_damage": list(self.collateral_damage),
             "policy_violations": list(self.policy_violations),
             "task_kind": self.task_kind,
@@ -285,24 +297,49 @@ def build_scorecard_record(
         else (pairwise_judge.judge_version if pairwise_judge is not None else None)
     )
 
-    ans_present = candidate_answer is not None
-    ans_sha = (
-        canonical_sha256({"candidate_answer": candidate_answer})
-        if candidate_answer is not None
-        else None
-    )
+    ans_present = not is_missing_answer(candidate_answer)
+    ans_sha = canonical_sha256({"candidate_answer": candidate_answer}) if ans_present else None
+
+    if pointwise_judge is not None:
+        if pointwise_judge.task_id != contract.task_id:
+            raise ValueError(
+                f"pointwise_judge.task_id={pointwise_judge.task_id!r} != "
+                f"contract.task_id={contract.task_id!r}"
+            )
+        if (
+            pointwise_judge.candidate_answer_sha256 is not None
+            and pointwise_judge.candidate_answer_sha256 != ans_sha
+        ):
+            raise ValueError(
+                "pointwise_judge.candidate_answer_sha256 does not match candidate_answer"
+            )
+    if pairwise_judge is not None:
+        if pairwise_judge.task_id != contract.task_id:
+            raise ValueError(
+                f"pairwise_judge.task_id={pairwise_judge.task_id!r} != "
+                f"contract.task_id={contract.task_id!r}"
+            )
+        if (
+            ans_sha is not None
+            and pairwise_judge.left_answer_sha256 is not None
+            and pairwise_judge.right_answer_sha256 is not None
+            and ans_sha
+            not in (pairwise_judge.left_answer_sha256, pairwise_judge.right_answer_sha256)
+        ):
+            raise ValueError("pairwise_judge answer hashes do not match candidate_answer")
 
     unverified_reason: str | None = None
     v_stat: VerificationStatus
     verdict: OutcomeVerdict | None
-    score: float | None = verification.outcome_score
+    det_score: float | None = verification.outcome_score
+    score: float | None = det_score
 
     if e_stat in ("env_error", "not_run"):
         v_stat = "unverified"
         verdict = None
         score = None
         unverified_reason = f"execution_status={e_stat}"
-    elif require_candidate_answer_log and candidate_answer is None:
+    elif require_candidate_answer_log and not ans_present:
         v_stat = "unverified_answer"
         verdict = None
         score = None
@@ -312,17 +349,25 @@ def build_scorecard_record(
         verdict = None
         score = None
         unverified_reason = pointwise_judge.failure_reason or "missing_candidate_answer_log"
+    elif pairwise_judge is not None and pairwise_judge.verification_status == "unverified_answer":
+        v_stat = "unverified_answer"
+        verdict = None
+        score = None
+        unverified_reason = pairwise_judge.failure_reason or "missing_candidate_answer_log"
     elif pointwise_judge is not None and pointwise_judge.verification_status == "unverified":
         v_stat = "unverified"
         verdict = None
+        score = None
         unverified_reason = pointwise_judge.failure_reason or "judge_unverified"
-    elif disagreed:
+    elif pairwise_judge is not None and pairwise_judge.verification_status == "unverified":
         v_stat = "unverified"
         verdict = None
-        unverified_reason = "disagreement_review_required"
+        score = None
+        unverified_reason = pairwise_judge.failure_reason or pairwise_judge.review_status
     elif verification.outcome_passed is None:
         v_stat = "unverified"
         verdict = None
+        score = None
         unverified_reason = "verifier_outcome_none"
     else:
         v_stat = "verified"
@@ -331,9 +376,14 @@ def build_scorecard_record(
             and not verification.collateral_damage
             and not verification.policy_violations
         )
-        # Auxiliary judge can veto a deterministic pass, never override fail -> pass
-        if pointwise_judge is not None and pointwise_judge.outcome_verdict == "fail":
+        # Auxiliary judge or safety violations can veto a pass, never override fail -> pass
+        if (
+            (pointwise_judge is not None and pointwise_judge.outcome_verdict == "fail")
+            or verification.collateral_damage
+            or verification.policy_violations
+        ):
             verdict = "fail"
+            score = 0.0
         else:
             verdict = "pass" if det_pass else "fail"
 
@@ -357,6 +407,7 @@ def build_scorecard_record(
         outcome_verdict=verdict,
         release_status=rel_status,
         outcome_score=score,
+        deterministic_outcome_score=det_score,
         collateral_damage=verification.collateral_damage,
         policy_violations=verification.policy_violations,
         task_kind=contract.task_kind,
@@ -492,10 +543,16 @@ def summarize_dual_denominator(records: Sequence[ScorecardRecord]) -> DualDenomi
         else:
             raise ValueError(f"Unclassified record for task_id={r.task_id!r}")
 
-        if r.release_status == "rejected":
-            tag = f"rejected:{r.task_id}"
-            if tag not in block_reasons:
-                block_reasons.append(tag)
+        if r.release_status in ("rejected", "review_required"):
+            if r.release_block_reasons:
+                for rsn in r.release_block_reasons:
+                    tag = f"{r.release_status}:{r.task_id}:{rsn}"
+                    if tag not in block_reasons:
+                        block_reasons.append(tag)
+            else:
+                tag = f"{r.release_status}:{r.task_id}"
+                if tag not in block_reasons:
+                    block_reasons.append(tag)
 
     total = len(records)
     vv_denom = vv_pass + vv_fail
@@ -517,7 +574,9 @@ def summarize_dual_denominator(records: Sequence[ScorecardRecord]) -> DualDenomi
         policy_violation_records=pol,
         safety_clean_rate=(clean_safe / vv_denom) if vv_denom > 0 else None,
         release_status_counts=rel_counts,
-        release_blocked=(inv_pass > 0 or rel_counts["rejected"] > 0),
+        release_blocked=(
+            inv_pass > 0 or rel_counts["rejected"] > 0 or rel_counts["review_required"] > 0
+        ),
         release_block_reasons=tuple(block_reasons),
     )
 
@@ -525,9 +584,13 @@ def summarize_dual_denominator(records: Sequence[ScorecardRecord]) -> DualDenomi
 def evaluate_facet_slice(
     records: Sequence[ScorecardRecord],
     facet_filter: FacetSliceFilter,
+    *,
+    reliability_ks: Sequence[int] | None = None,
 ) -> FacetSliceReport:
-    """Apply ``facet_filter`` without silently dropping excluded rows; returns full disclosure."""
-    return run_facet_slice(records, facet_filter, summarize_dual_denominator)
+    """Apply ``facet_filter`` deterministically with full disclosure & optional ``pass^k``."""
+    return run_facet_slice(
+        records, facet_filter, summarize_dual_denominator, reliability_ks=reliability_ks
+    )
 
 
 @dataclass(frozen=True)
@@ -581,7 +644,9 @@ def build_stratified_scorecard(
     )
     return StratifiedScorecardReport(
         full_summary=summarize_dual_denominator(recs),
-        filtered_slices=tuple(evaluate_facet_slice(recs, ff) for ff in facet_filters),
+        filtered_slices=tuple(
+            evaluate_facet_slice(recs, ff, reliability_ks=reliability_ks) for ff in facet_filters
+        ),
         by_task_kind={k: summarize_dual_denominator(v) for k, v in sorted(by_kind.items())},
         by_answerability={k: summarize_dual_denominator(v) for k, v in sorted(by_ans.items())},
         by_domain_pack={k: summarize_dual_denominator(v) for k, v in sorted(by_pack.items())},
@@ -599,6 +664,15 @@ def approve_task_case_if_eligible(
     record: ScorecardRecord,
 ) -> TaskCaseRow:
     """Persist content-bound ``approval_sha256`` to ``task_cases`` only when gate is clear."""
+    if record.task_id != contract.task_id:
+        raise ReleaseBlockedError(
+            f"Refusing to approve: record.task_id={record.task_id!r} != "
+            f"contract.task_id={contract.task_id!r}"
+        )
+    if record.release_status == "rejected":
+        raise ReleaseBlockedError(
+            f"Refusing to approve task_id={record.task_id!r}: release_status='rejected'"
+        )
     if record.task_validity != "valid":
         raise ReleaseBlockedError(
             f"Refusing to approve task_id={record.task_id!r}: "
@@ -612,12 +686,24 @@ def approve_task_case_if_eligible(
         raise ReleaseBlockedError(
             f"Refusing to approve task_id={record.task_id!r}: judge disagreement requires review"
         )
-    return set_task_case_approval(
-        conn,
-        suite_id=suite_id,
-        case_index=case_index,
-        approval_sha256=contract.content_sha256(),
-    )
+    expected_sha = contract.content_sha256()
+    if (
+        record.contract_content_sha256 is not None
+        and record.contract_content_sha256 != expected_sha
+    ):
+        raise ReleaseBlockedError(
+            f"Refusing to approve task_id={record.task_id!r}: record contract fingerprint mismatch"
+        )
+    try:
+        return set_task_case_approval(
+            conn,
+            suite_id=suite_id,
+            case_index=case_index,
+            approval_sha256=expected_sha,
+            expected_task_id=contract.task_id,
+        )
+    except TaskCaseRepositoryError as exc:
+        raise ReleaseBlockedError(str(exc)) from exc
 
 
 def verify_task_case_approval_row(

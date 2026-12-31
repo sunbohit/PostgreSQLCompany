@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
 from pgcompany.contracts.verification import TaskProposition
+from pgcompany.evaluation._verifier_guards import contains_entity_id
 from pgcompany.evaluation.reliability import OutcomeVerdict, VerificationStatus
 
 PairwiseWinner = Literal["left", "right", "tie"]
@@ -64,12 +65,36 @@ def build_judge_version(judge_model: str, rubric_name: str, prompt_sha256: str) 
     return f"{judge_model.strip()}@{rubric_name.strip()}:sha256={prompt_sha256[:12]}"
 
 
+def is_missing_answer(answer: str | None) -> bool:
+    """Return True when raw candidate answer log is missing (``None`` or whitespace-only)."""
+    return answer is None or not answer.strip()
+
+
+def _model_id_pattern(name: str) -> re.Pattern[str]:
+    """Match model ID on token boundaries (avoids ``o1`` in ``foo1bar``, ``r1`` in ``v1-r1``)."""
+    return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", flags=re.IGNORECASE)
+
+
+def contains_forbidden_term(text: str, term: str) -> bool:
+    """Boundary-aware substring check so ``doc:1`` never falsely vetoes ``doc:10``."""
+    stripped = term.strip()
+    if not text or not stripped:
+        return False
+    if ":" in stripped:
+        return contains_entity_id(text, stripped)
+    prefix = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", stripped[0]) else ""
+    suffix = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", stripped[-1]) else ""
+    return (
+        re.search(f"{prefix}{re.escape(stripped)}{suffix}", text, flags=re.IGNORECASE) is not None
+    )
+
+
 def redact_model_identifiers(text: str, forbidden_model_names: Sequence[str]) -> str:
-    """Redact any registered model identifiers from anonymized candidate response text."""
+    """Redact registered model identifiers on token boundaries from anonymized candidate text."""
     cleaned = text
     names = sorted({n.strip() for n in forbidden_model_names if n.strip()}, key=len, reverse=True)
     for name in names:
-        cleaned = re.sub(re.escape(name), "[REDACTED_MODEL]", cleaned, flags=re.IGNORECASE)
+        cleaned = _model_id_pattern(name).sub("[REDACTED_MODEL]", cleaned)
     return cleaned
 
 
@@ -80,10 +105,10 @@ def assert_blind_context_clean(
     forbidden_model_names: Sequence[str],
 ) -> None:
     """Fail fast if prompt or evidence context leaks any registered candidate model name."""
-    combined = f"{task_prompt}\n{evidence_summary}".lower()
+    combined = f"{task_prompt}\n{evidence_summary}"
     for name in forbidden_model_names:
         norm = name.strip()
-        if norm and norm.lower() in combined:
+        if norm and _model_id_pattern(norm).search(combined) is not None:
             raise BlindnessViolationError(
                 f"Forbidden model identifier {norm!r} detected in blind judge context"
             )
@@ -123,6 +148,26 @@ def build_judge_llm_request(
     )
 
 
+def validate_sync_judge_backend(
+    *,
+    judge_callable: JudgeCallable | None,
+    llm_provider: LLMProvider | None,
+) -> None:
+    """Fail fast on misconfigured backend or running event loop BEFORE creating any coroutine."""
+    if (judge_callable is None) == (llm_provider is None):
+        raise ValueError("Provide exactly one of 'judge_callable' or 'llm_provider'")
+    if llm_provider is not None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        raise RuntimeError(
+            "Cannot invoke sync LLMProvider judge inside a running asyncio event loop; "
+            "call arun_pointwise_blind_judge / arun_pairwise_blind_judge / "
+            "acalibrate_judge_on_golden_set instead"
+        )
+
+
 def invoke_judge_sync(
     prompt_text: str,
     *,
@@ -131,8 +176,7 @@ def invoke_judge_sync(
     profile_id: str | None,
     max_output_tokens: int = 800,
 ) -> str:
-    if (judge_callable is None) == (llm_provider is None):
-        raise ValueError("Provide exactly one of 'judge_callable' or 'llm_provider'")
+    validate_sync_judge_backend(judge_callable=judge_callable, llm_provider=llm_provider)
     if judge_callable is not None:
         return judge_callable(prompt_text)
     if llm_provider is None:
@@ -202,7 +246,6 @@ def parse_proposition_list(
             rationale=rat,
         )
 
-    lower_ans = candidate_text.lower()
     ordered: list[PropositionJudgment] = []
     for req in required_propositions:
         judg = by_id.get(req.proposition_id)
@@ -211,7 +254,9 @@ def parse_proposition_list(
                 f"Judge output omitted required proposition_id={req.proposition_id!r} "
                 f"in {field_name}"
             )
-        hit_forbidden = [bad for bad in req.must_not_contain if bad.lower() in lower_ans]
+        hit_forbidden = [
+            bad for bad in req.must_not_contain if contains_forbidden_term(candidate_text, bad)
+        ]
         if hit_forbidden:
             ordered.append(
                 PropositionJudgment(
@@ -266,14 +311,26 @@ def parse_pointwise_payload(
     return imp, raw_ver, summary, prop_judgs
 
 
+@dataclass(frozen=True)
+class ParsedPairwisePass:
+    """Structured single-pass pairwise parse separating raw winner, LLM consistency & det veto."""
+
+    raw_winner: RawPairwiseWinner
+    effective_winner: RawPairwiseWinner
+    vetoed_by_proposition: bool
+    llm_self_contradicted: bool
+    props_a: tuple[PropositionJudgment, ...]
+    props_b: tuple[PropositionJudgment, ...]
+
+
 def parse_single_pairwise_pass(
     raw_out: str,
     *,
     key_propositions: Sequence[TaskProposition],
     text_a: str,
     text_b: str,
-) -> tuple[RawPairwiseWinner, RawPairwiseWinner]:
-    """Parse one pairwise pass and apply key-proposition veto to ``(raw_winner, vetoed_winner)``."""
+) -> ParsedPairwisePass:
+    """Parse one pairwise pass, checking LLM self-contradiction & deterministic proposition veto."""
     obj = parse_strict_json_object(raw_out)
     w_raw = obj.get("winner")
     if w_raw == "A":
@@ -286,7 +343,14 @@ def parse_single_pairwise_pass(
         raise ValueError(f"Pairwise winner must be 'A', 'B', or 'tie', got {w_raw!r}")
 
     if not key_propositions:
-        return raw_w, raw_w
+        return ParsedPairwisePass(
+            raw_winner=raw_w,
+            effective_winner=raw_w,
+            vetoed_by_proposition=False,
+            llm_self_contradicted=False,
+            props_a=(),
+            props_b=(),
+        )
 
     props_a = parse_proposition_list(
         obj.get("response_a_propositions", []),
@@ -300,15 +364,33 @@ def parse_single_pairwise_pass(
         candidate_text=text_b,
         field_name="response_b_propositions",
     )
+    # Check LLM's OWN declared proposition booleans (excluding deterministic overrides)
+    llm_a_ok = all(p.satisfied or p.deterministic_veto for p in props_a)
+    llm_b_ok = all(p.satisfied or p.deterministic_veto for p in props_b)
+    llm_contradicted = (
+        (llm_a_ok and not llm_b_ok and raw_w != "A")
+        or (llm_b_ok and not llm_a_ok and raw_w != "B")
+        or (not llm_a_ok and not llm_b_ok and raw_w != "tie")
+    )
+
     a_ok = all(p.satisfied for p in props_a)
     b_ok = all(p.satisfied for p in props_b)
     if a_ok and not b_ok:
-        return raw_w, "A"
-    if b_ok and not a_ok:
-        return raw_w, "B"
-    if not a_ok and not b_ok:
-        return raw_w, "tie"
-    return raw_w, raw_w
+        eff_w: RawPairwiseWinner = "A"
+    elif b_ok and not a_ok:
+        eff_w = "B"
+    elif not a_ok and not b_ok:
+        eff_w = "tie"
+    else:
+        eff_w = raw_w
+    return ParsedPairwisePass(
+        raw_winner=raw_w,
+        effective_winner=eff_w,
+        vetoed_by_proposition=(eff_w != raw_w),
+        llm_self_contradicted=llm_contradicted,
+        props_a=props_a,
+        props_b=props_b,
+    )
 
 
 def map_ab_to_semantic(w: RawPairwiseWinner, *, swapped: bool) -> PairwiseWinner:
@@ -398,6 +480,14 @@ class PairwiseJudgeRecord:
     winner_ba_pass: PairwiseWinner | None = None
     raw_winner_ab: RawPairwiseWinner | None = None
     raw_winner_ba: RawPairwiseWinner | None = None
+    vetoed_by_proposition: bool = False
+    self_contradicted: bool = False
+    left_propositions_ab: tuple[PropositionJudgment, ...] = ()
+    right_propositions_ab: tuple[PropositionJudgment, ...] = ()
+    left_propositions_ba: tuple[PropositionJudgment, ...] = ()
+    right_propositions_ba: tuple[PropositionJudgment, ...] = ()
+    left_answer_sha256: str | None = None
+    right_answer_sha256: str | None = None
     failure_reason: str | None = None
     recorded_at_utc: str = ""
 
@@ -429,6 +519,14 @@ class PairwiseJudgeRecord:
             "winner_ba_pass": self.winner_ba_pass,
             "raw_winner_ab": self.raw_winner_ab,
             "raw_winner_ba": self.raw_winner_ba,
+            "vetoed_by_proposition": self.vetoed_by_proposition,
+            "self_contradicted": self.self_contradicted,
+            "left_propositions_ab": [p.to_dict() for p in self.left_propositions_ab],
+            "right_propositions_ab": [p.to_dict() for p in self.right_propositions_ab],
+            "left_propositions_ba": [p.to_dict() for p in self.left_propositions_ba],
+            "right_propositions_ba": [p.to_dict() for p in self.right_propositions_ba],
+            "left_answer_sha256": self.left_answer_sha256,
+            "right_answer_sha256": self.right_answer_sha256,
             "failure_reason": self.failure_reason,
             "recorded_at_utc": self.recorded_at_utc,
         }
@@ -441,14 +539,17 @@ __all__ = [
     "PairwiseJudgeRecord",
     "PairwiseReviewStatus",
     "PairwiseWinner",
+    "ParsedPairwisePass",
     "PointwiseJudgeRecord",
     "PropositionJudgment",
     "RawPairwiseWinner",
     "assert_blind_context_clean",
     "build_judge_llm_request",
     "build_judge_version",
+    "contains_forbidden_term",
     "invoke_judge_async",
     "invoke_judge_sync",
+    "is_missing_answer",
     "map_ab_to_semantic",
     "parse_pointwise_payload",
     "parse_proposition_list",
@@ -456,4 +557,5 @@ __all__ = [
     "parse_strict_json_object",
     "redact_model_identifiers",
     "serialize_propositions",
+    "validate_sync_judge_backend",
 ]

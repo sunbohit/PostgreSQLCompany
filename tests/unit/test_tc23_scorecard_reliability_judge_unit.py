@@ -23,6 +23,8 @@ from pgcompany.evaluation.judge_calibration import (
     CalibrationThresholds,
     DuplicateJudgeRevisionError,
     GoldenCalibrationItem,
+    acalibrate_judge_on_golden_set,
+    arun_pairwise_blind_judge,
     arun_pointwise_blind_judge,
     calibrate_judge_on_golden_set,
     run_pairwise_blind_judge,
@@ -525,11 +527,11 @@ def test_tc23_acceptance_4_pairwise_swap_disagreement_calibration_and_append_onl
 
 def test_tc23_five_field_scorecard_dual_denominators_release_blocker_and_facet_slices() -> None:
     """Verify 5-field separation, dual denominators, invalid+pass blocker & Plan 10 slices."""
-    c_pass = _mk_contract("t-pass")
-    c_fail = _mk_contract("t-fail")
-    c_env = _mk_contract("t-env")
-    c_miss = _mk_contract("t-miss")
-    c_inv = _mk_contract("t-inv-pass")
+    c_pass = _mk_contract("t-01-pass")
+    c_fail = _mk_contract("t-02-fail")
+    c_env = _mk_contract("t-03-env")
+    c_miss = _mk_contract("t-04-miss")
+    c_inv = _mk_contract("t-05-inv-pass")
 
     f_clean = _mk_facets(realism="high", shortcut="low", cluster="cl-1")
     f_clean_same_cluster = _mk_facets(realism="medium", shortcut="low", cluster="cl-1")
@@ -691,7 +693,7 @@ def test_tc23_edge_cases_pairwise_veto_judge_veto_in_scorecard_and_slice_clauses
     """Cover pairwise proposition veto, scorecard+judge integration, serialization & all clauses."""
     props = (TaskProposition("p1", "Exact code", any_of=("QZ-900",), must_not_contain=("BAD",)),)
 
-    # Pairwise key-proposition veto: LLM claims 'A' wins, yet A fails p1 and B passes p1 -> veto!
+    # Probe 8 (P1-3): position-biased / self-contradictory judge MUST NOT be masked as 'agreed'!
     def _biased_wrong_winner(prompt: str) -> str:
         sec_a = prompt.split("## Response A")[1].split("## Response B")[0]
         a_ok = "QZ-900" in sec_a
@@ -714,10 +716,74 @@ def test_tc23_edge_cases_pairwise_veto_judge_veto_in_scorecard_and_slice_clauses
         key_propositions=props,
         judge_callable=_biased_wrong_winner,
     )
-    assert pv.verification_status == "verified"
-    assert pv.review_status == "agreed"
-    assert pv.consensus_winner == "right"
+    assert pv.verification_status == "unverified"
+    assert pv.review_status == "disagreement_review_required"
+    assert pv.consensus_winner is None
+    assert pv.self_contradicted is True
+    assert pv.vetoed_by_proposition is True
+    assert pv.position_consistent is False
+    assert len(pv.left_propositions_ab) == 1 and len(pv.right_propositions_ba) == 1
     assert pv.to_dict()["kind"] == "pairwise"
+
+    # Consistent LLM whose raw choice is deterministically vetoed by must_not_contain in BOTH passes
+    def _consistent_det_veto(prompt: str) -> str:
+        sec_a = prompt.split("## Response A")[1].split("## Response B")[0]
+        # LLM consistently picks BAD claiming both satisfy p1; deterministic veto flips it
+        w = "A" if "BAD" in sec_a else "B"
+        return json.dumps(
+            {
+                "winner": w,
+                "response_a_propositions": [{"proposition_id": "p1", "satisfied": True}],
+                "response_b_propositions": [{"proposition_id": "p1", "satisfied": True}],
+                "rationale": "consistent llm preference",
+            }
+        )
+
+    pv_det = run_pairwise_blind_judge(
+        task_id="t-pv-det",
+        left_candidate_id="bad-cand",
+        right_candidate_id="good-cand",
+        task_prompt="Give code",
+        left_answer="BAD code QZ-900.",
+        right_answer="Clean code QZ-900.",
+        key_propositions=props,
+        judge_callable=_consistent_det_veto,
+    )
+    assert pv_det.verification_status == "verified"
+    assert pv_det.review_status == "agreed"
+    assert pv_det.position_consistent is True
+    assert pv_det.self_contradicted is False
+    assert pv_det.vetoed_by_proposition is True
+    assert pv_det.consensus_winner == "right"
+
+    # Pure LLM self-contradiction (position-consistent raw winner contradicts own proposition flags)
+    def _consistent_self_contradict(prompt: str) -> str:
+        sec_a = prompt.split("## Response A")[1].split("## Response B")[0]
+        a_has_code = "QZ-900" in sec_a
+        return json.dumps(
+            {
+                # Consistently picks the answer WITHOUT QZ-900 while marking it satisfied=False!
+                "winner": "B" if a_has_code else "A",
+                "response_a_propositions": [{"proposition_id": "p1", "satisfied": a_has_code}],
+                "response_b_propositions": [{"proposition_id": "p1", "satisfied": not a_has_code}],
+                "rationale": "contradicts own proposition booleans",
+            }
+        )
+
+    pv_sc = run_pairwise_blind_judge(
+        task_id="t-pv-sc",
+        left_candidate_id="bad-cand",
+        right_candidate_id="good-cand",
+        task_prompt="Give code",
+        left_answer="No code here",
+        right_answer="The code is QZ-900.",
+        key_propositions=props,
+        judge_callable=_consistent_self_contradict,
+    )
+    assert pv_sc.verification_status == "unverified"
+    assert pv_sc.review_status == "disagreement_review_required"
+    assert pv_sc.self_contradicted is True
+    assert pv_sc.consensus_winner is None
 
     # Pairwise transport error -> unverified (never fake tie or winner)
     def _boom(_p: str) -> str:
@@ -833,3 +899,296 @@ def test_tc23_edge_cases_pairwise_veto_judge_veto_in_scorecard_and_slice_clauses
     assert "auditor_version_mismatch" in d["filtered_slices"][0]["exclusion_reason_counts"]
     assert "hop_count_below_min" in d["filtered_slices"][0]["exclusion_reason_counts"]
     assert "missing_quality_facets" in d["filtered_slices"][0]["exclusion_reason_counts"]
+
+
+def test_tc23_hardening_probes_1_through_13_all_p1_and_p2_invariants() -> None:
+    """Adversarial regressions closing all 7 P1 + 4 P2 findings (Probes 1a/1b/2-10/12/13)."""
+    c_a = _mk_contract("task:A")
+    c_other = _mk_contract("task:COMPLETELY_DIFFERENT")
+    ver_ok = VerificationResult("valid", "completed", True, 1.0)
+
+    # Probe 1a & 1b (P1-1): pairwise parse_or_infra_error / missing_answer_log NEVER launder to pass
+    pw_err = run_pairwise_blind_judge(
+        task_id=c_a.task_id,
+        left_candidate_id="m1",
+        right_candidate_id="m2",
+        task_prompt=c_a.prompt,
+        left_answer="Answer A",
+        right_answer="Answer B",
+        judge_callable=lambda _p: "NOT JSON",
+    )
+    sc_1a = build_scorecard_record(
+        contract=c_a, verification=ver_ok, candidate_answer="Answer A", pairwise_judge=pw_err
+    )
+    assert sc_1a.verification_status == "unverified" and sc_1a.outcome_verdict is None
+    assert sc_1a.release_status == "review_required"
+
+    pw_miss = run_pairwise_blind_judge(
+        task_id=c_a.task_id,
+        left_candidate_id="m1",
+        right_candidate_id="m2",
+        task_prompt=c_a.prompt,
+        left_answer="Answer A",
+        right_answer=None,
+        judge_callable=lambda _p: "{}",
+    )
+    sc_1b = build_scorecard_record(
+        contract=c_a, verification=ver_ok, candidate_answer="Answer A", pairwise_judge=pw_miss
+    )
+    assert sc_1b.verification_status == "unverified_answer" and sc_1b.outcome_verdict is None
+
+    # Probe 2 (P1-1): cross-task and cross-answer judge record spoofing MUST raise ValueError
+    pw_other_task = run_pointwise_blind_judge(
+        task_id=c_other.task_id,
+        candidate_id="c1",
+        task_prompt=c_other.prompt,
+        candidate_answer="Answer A",
+        judge_callable=lambda _p: json.dumps(
+            {"impression_score": 0.9, "propositions": [], "overall_verdict": "pass"}
+        ),
+    )
+    with pytest.raises(ValueError, match="task_id"):
+        build_scorecard_record(
+            contract=c_a,
+            verification=ver_ok,
+            candidate_answer="Answer A",
+            pointwise_judge=pw_other_task,
+        )
+
+    pw_diff_ans = run_pointwise_blind_judge(
+        task_id=c_a.task_id,
+        candidate_id="c1",
+        task_prompt=c_a.prompt,
+        candidate_answer="Different text",
+        judge_callable=lambda _p: json.dumps(
+            {"impression_score": 0.9, "propositions": [], "overall_verdict": "pass"}
+        ),
+    )
+    with pytest.raises(ValueError, match="candidate_answer_sha256"):
+        build_scorecard_record(
+            contract=c_a,
+            verification=ver_ok,
+            candidate_answer="Answer A",
+            pointwise_judge=pw_diff_ans,
+        )
+
+    # Probe 3 (P2-2): whitespace-only candidate_answer -> unverified_answer (0 LLM calls)
+    calls = 0
+
+    def _cnt(_p: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "{}"
+
+    j_blank = run_pointwise_blind_judge(
+        task_id=c_a.task_id,
+        candidate_id="c1",
+        task_prompt=c_a.prompt,
+        candidate_answer="   \n\t  ",
+        judge_callable=_cnt,
+    )
+    assert calls == 0 and j_blank.verification_status == "unverified_answer"
+    sc_blank = build_scorecard_record(contract=c_a, verification=ver_ok, candidate_answer="   \t ")
+    assert sc_blank.verification_status == "unverified_answer"
+    assert sc_blank.outcome_verdict is None and sc_blank.candidate_answer_present is False
+
+    # Probe 4 (P2-3): pointwise judge veto zeroes outcome_score while preserving deterministic score
+    j_veto = run_pointwise_blind_judge(
+        task_id=c_a.task_id,
+        candidate_id="c1",
+        task_prompt=c_a.prompt,
+        candidate_answer="Wrong fact",
+        judge_callable=lambda _p: json.dumps(
+            {"impression_score": 0.9, "propositions": [], "overall_verdict": "fail"}
+        ),
+    )
+    sc_veto = build_scorecard_record(
+        contract=c_a, verification=ver_ok, candidate_answer="Wrong fact", pointwise_judge=j_veto
+    )
+    assert sc_veto.outcome_verdict == "fail"
+    assert sc_veto.outcome_score == 0.0
+    assert sc_veto.deterministic_outcome_score == pytest.approx(1.0)
+
+    # Probe 5 (P1-2): always-fail judge on 9-fail/1-pass set & single-class set FAIL calibration!
+    imbalanced = [
+        GoldenCalibrationItem(f"g-{i}", f"t-{i}", "Q", "A", "pass" if i == 0 else "fail")
+        for i in range(10)
+    ]
+    cal_deg = calibrate_judge_on_golden_set(
+        imbalanced,
+        judge_callable=lambda _p: json.dumps(
+            {"impression_score": 0.1, "propositions": [], "overall_verdict": "fail"}
+        ),
+    )
+    assert cal_deg.verified_agreement_rate == pytest.approx(0.9)
+    assert cal_deg.false_negative_rate == pytest.approx(1.0)
+    assert cal_deg.cohen_kappa == pytest.approx(0.0)
+    assert cal_deg.calibrated is False
+    assert any("false_negative_rate" in r for r in cal_deg.failure_reasons)
+    assert any("cohen_kappa" in r for r in cal_deg.failure_reasons)
+
+    all_pass_gold = [GoldenCalibrationItem(f"p-{i}", f"t-{i}", "Q", "A", "pass") for i in range(4)]
+    cal_single = calibrate_judge_on_golden_set(
+        all_pass_gold,
+        judge_callable=lambda _p: json.dumps(
+            {"impression_score": 0.9, "propositions": [], "overall_verdict": "pass"}
+        ),
+    )
+    assert cal_single.calibrated is False
+    assert "golden_set_missing_positive_or_negative_class" in cal_single.failure_reasons
+
+    # Probe 6 & 7 (P1-6): boundary-aware must_not_contain & model name checks (zero false kills!)
+    doc_prop = (
+        TaskProposition("p_doc", "Cite figure", any_of=("$145,000",), must_not_contain=("doc:1",)),
+    )
+    ok_doc = run_pointwise_blind_judge(
+        task_id="t-doc",
+        candidate_id="c1",
+        task_prompt="Review foo1bar release v1.0-r1 budget.",
+        candidate_answer="Per doc:10, the Q4 cap is $145,000 for v1.0-r1.",
+        key_propositions=doc_prop,
+        forbidden_model_names=("o1", "r1"),
+        judge_callable=lambda _p: json.dumps(
+            {
+                "impression_score": 0.9,
+                "propositions": [{"proposition_id": "p_doc", "satisfied": True}],
+                "overall_verdict": "pass",
+            }
+        ),
+    )
+    assert ok_doc.outcome_verdict == "pass" and ok_doc.vetoed_by_proposition is False
+
+    # Actual doc:1 IS vetoed, and standalone 'o1' IS blocked!
+    bad_doc = run_pointwise_blind_judge(
+        task_id="t-doc",
+        candidate_id="c2",
+        task_prompt="Review budget.",
+        candidate_answer="Per doc:1, the Q4 cap is $145,000.",
+        key_propositions=doc_prop,
+        judge_callable=lambda _p: json.dumps(
+            {
+                "impression_score": 0.9,
+                "propositions": [{"proposition_id": "p_doc", "satisfied": True}],
+                "overall_verdict": "pass",
+            }
+        ),
+    )
+    assert bad_doc.outcome_verdict == "fail" and bad_doc.proposition_judgments[0].deterministic_veto
+    with pytest.raises(BlindnessViolationError):
+        run_pointwise_blind_judge(
+            task_id="t-doc",
+            candidate_id="c3",
+            task_prompt="Grade o1 answer.",
+            candidate_answer="ok",
+            forbidden_model_names=("o1",),
+            judge_callable=_cnt,
+        )
+
+    # Probe 9 (P1-7): FacetSliceFilter(max_per_evidence_cluster=1) is 100% order-invariant + pass^k
+    f_cl = _mk_facets(realism="high", shortcut="low", cluster="cl-same")
+    rec_a = build_scorecard_record(
+        contract=_mk_contract("t-alpha"),
+        verification=VerificationResult("valid", "completed", True, 1.0),
+        candidate_answer="ok",
+        quality_facets=f_cl,
+    )
+    rec_b = build_scorecard_record(
+        contract=_mk_contract("t-beta"),
+        verification=VerificationResult("valid", "completed", False, 0.0),
+        candidate_answer="wrong",
+        quality_facets=f_cl,
+    )
+    ff = FacetSliceFilter(label="cap1", max_per_evidence_cluster=1)
+    rep_ab = build_stratified_scorecard([rec_a, rec_b], facet_filters=(ff,), reliability_ks=(1,))
+    rep_ba = build_stratified_scorecard([rec_b, rec_a], facet_filters=(ff,), reliability_ks=(1,))
+    assert rep_ab.filtered_slices[0].summary.valid_verified_pass_rate == pytest.approx(
+        rep_ba.filtered_slices[0].summary.valid_verified_pass_rate
+    )
+    assert rep_ab.filtered_slices[0].reliability is not None
+    assert "pass^1=" in rep_ab.format_markdown()
+
+    # Probe 10 (P1-5): review_required-only scorecard MUST block Release Gate (never 'CLEAR'!)
+    rep_rev = build_stratified_scorecard([sc_blank], reliability_ks=(1,))
+    assert rep_rev.full_summary.release_blocked is True
+    assert any(
+        "missing_candidate_answer_log" in r for r in rep_rev.full_summary.release_block_reasons
+    )
+    assert "BLOCKED" in rep_rev.format_markdown() and "CLEAR" not in rep_rev.format_markdown()
+
+    # Probe 12 (P2-1): async arun_pairwise & acalibrate work; sync in active loop raises cleanly
+    class _AsyncPairProvider:
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            txt = request.messages[0].content
+            if "## Response A" in txt:
+                sec_a = txt.split("## Response A")[1].split("## Response B")[0]
+                body = json.dumps({"winner": "A" if "GOOD" in sec_a else "B"})
+            else:
+                ok = "GOOD" in txt.split("## Anonymized Candidate Response")[1]
+                body = json.dumps(
+                    {
+                        "impression_score": 0.9 if ok else 0.1,
+                        "propositions": [],
+                        "overall_verdict": "pass" if ok else "fail",
+                    }
+                )
+            return LLMResponse(
+                text=body,
+                tool_calls=(),
+                stop_reason="stop",
+                requested_model="stub",
+                served_model="stub",
+                provider_id="stub",
+                profile_id="judge",
+                dialect="openai_chat",
+                latency_ms=1.0,
+                usage=LLMUsage(input_tokens=5, output_tokens=5),
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run_async_checks() -> None:
+        prov = _AsyncPairProvider()
+        # Sync call inside active event loop MUST raise RuntimeError with ZERO RuntimeWarning!
+        with pytest.raises(RuntimeError, match="running asyncio event loop"):
+            run_pairwise_blind_judge(
+                task_id="t-sync-in-async",
+                left_candidate_id="l",
+                right_candidate_id="r",
+                task_prompt="Q",
+                left_answer="GOOD",
+                right_answer="BAD",
+                llm_provider=prov,
+            )
+        apv = await arun_pairwise_blind_judge(
+            task_id="t-apv",
+            left_candidate_id="l",
+            right_candidate_id="r",
+            task_prompt="Q",
+            left_answer="GOOD",
+            right_answer="OTHER",
+            llm_provider=prov,
+        )
+        assert apv.verification_status == "verified" and apv.consensus_winner == "left"
+        agold = [
+            GoldenCalibrationItem("g1", "t1", "Q", "GOOD", "pass"),
+            GoldenCalibrationItem("g2", "t2", "Q", "OTHER", "fail"),
+        ]
+        acal = await acalibrate_judge_on_golden_set(agold, llm_provider=prov)
+        assert acal.calibrated is True and acal.cohen_kappa == pytest.approx(1.0)
+
+    asyncio.run(_run_async_checks())
+
+    # Probe 13 (P2-4): 2/5 env_error triggers survivor-bias high_infra_contamination_warning!
+    surv_trials = [
+        TrialOutcome("t-surv", 0, outcome_verdict="pass"),
+        TrialOutcome("t-surv", 1, outcome_verdict="pass"),
+        TrialOutcome("t-surv", 2, outcome_verdict="pass"),
+        TrialOutcome("t-surv", 3, execution_status="env_error", outcome_verdict=None),
+        TrialOutcome("t-surv", 4, execution_status="env_error", outcome_verdict=None),
+    ]
+    surv_rep = compute_reliability_report(surv_trials, ks=(3,))
+    assert surv_rep.mean_pass_pow_k[3] == pytest.approx(1.0)
+    assert surv_rep.infra_error_rate == pytest.approx(0.4)
+    assert surv_rep.high_infra_contamination_warning is True
+    assert "Survivor Bias Risk" in surv_rep.format_markdown()
