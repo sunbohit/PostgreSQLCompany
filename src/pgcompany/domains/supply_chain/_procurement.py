@@ -414,7 +414,7 @@ def compile_approve_purchase_order(
         ob = ctx.fetch_obligation(obligation_id)
         if ob is None:
             return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
-        if ob.state not in ("open", "in_progress"):
+        if ob.state not in ("open", "waiting"):
             return CompiledToolAction.reject(
                 ERR_IMMUTABLE_ENTITY,
                 f"Obligation {obligation_id!r} is already in terminal state {ob.state!r}",

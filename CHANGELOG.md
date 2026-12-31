@@ -4,9 +4,26 @@ All notable changes to **PostgreSQLCompany** (`pgcompany`) are documented in thi
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-31
+
+PyPI packaging & domain hardening patch release following `v0.1.0`.
+
+### Added
+- **Zero-Clone Packaged Alembic Migrations & `pgcompany-db-upgrade` CLI**: All 11 PostgreSQL 17 migrations (`0001`–`0011`) are now bundled directly inside the wheel (`pgcompany/_migrations/`) via Hatchling single-source `force-include`, paired with `pgcompany-db-upgrade` (`upgrade [head]`, `current`, `heads`, `downgrade <rev>`, `--dsn`, `--config`) so pure `pip install pgcompany` users can initialize databases without `git clone`.
+- **PEP 561 Typed Package Marker**: Bundled `pgcompany/py.typed` so downstream consumers using `mypy --strict` or `pyright` receive full inline type checking.
+- **OIDC Trusted Publishing Workflow (`.github/workflows/release.yml`)**: Automated build verification + TestPyPI staging + manual-approval PyPI release workflow using zero static API tokens.
+
+### Fixed
+- **PyPI Long-Description Rendering**: Rewrote all relative SVG and repository links in `README.md` / `README_zh.md` to absolute GitHub URLs and added `pip install` + `pgcompany-db-upgrade` quickstart instructions.
+- **Graceful `pgcompany-llm-probe` CLI Without `httpx`**: Wrapped `pgcompany-llm-probe` with a pure-stdlib entrypoint (`pgcompany._cli_llm_probe:main`) so `--help` exits `0` in `[core]`-only installs and real invocations print an actionable `pip install 'pgcompany[llm]'` hint instead of a raw `ModuleNotFoundError` traceback.
+- **Domain & Extractor Bug Fixes**:
+  - `supply_chain.approve_purchase_order` and `extract_rl_tasks_from_company()` now accept/query the valid `ObligationState` value `'waiting'` (replacing non-existent `'in_progress'`).
+  - `software_eng.create_release` now verifies `ctx.blob_exists(binary_sha256)` against CAS `blob_objects` before committing a release binary reference (returning `ERR_ATTACHMENT_UNAVAILABLE` on dangling hashes).
+- **Dynamic CI Version & Public Docstring Polish**: `ci-fast.yml` `build-dist` now reads the package version dynamically from `pyproject.toml`, and residual internal references in public docstrings were replaced with self-explanatory descriptions.
+
 ## [0.1.0] - 2026-12-31
 
-First public beta release of **PostgreSQLCompany** (`pgcompany[core]`, `pgcompany[env]`, `pgcompany[llm]`), featuring the complete **Shared Deterministic Core (14/14)**, complete **Track A RLVR & Post-Training Stack (4/4)**, and **Track B Multi-Agent Runtime & Control Plane (M2–M3)**.
+First public beta release of **PostgreSQLCompany** (`pgcompany[core]`, `pgcompany[env]`, `pgcompany[llm]`), featuring the **Shared Deterministic Core**, complete **Track A RLVR & Post-Training Stack**, and **Track B Multi-Agent Runtime & Control Plane**.
 
 ### Added
 
@@ -33,4 +50,5 @@ First public beta release of **PostgreSQLCompany** (`pgcompany[core]`, `pgcompan
 - Strict dependency isolation verified in CI across `pgcompany[core]`, `pgcompany[env]`, and `pgcompany[llm]`; `pgcompany.env_adapters` imports cleanly without optional `pyarrow`.
 - `416` automated tests (`243` offline unit + `155` live PostgreSQL 17 integration + `18` acceptance), `mypy --strict` with `0 # type: ignore` across production/scripts/examples/benchmarks, `ruff` (including `S` security rules), `check_architecture.py` (`0 errors, 0 warnings`), and pinned `gitleaks` scanning.
 
+[0.1.1]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.1
 [0.1.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.0

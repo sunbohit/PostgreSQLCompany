@@ -126,7 +126,7 @@ def commit_command(
                 effective_at=command.occurred_at,
                 memory_revocation_mode=memory_revocation_mode,
             )
-        # OQ-01 write-time invalidation: in strict_revoke mode, atomically invalidate
+        # Write-time revocation invalidation: in strict_revoke mode, atomically invalidate
         # subjective memories of actors who lost access to an updated/deleted entity.
         if memory_revocation_mode == "strict_revoke":
             for ew in command.entity_writes:

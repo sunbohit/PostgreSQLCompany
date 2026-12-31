@@ -1,4 +1,4 @@
-"""Kernel-layer physical isolation gate for Layer-3 ``actor_memories`` (TC-12 / OQ-01).
+"""Kernel-layer physical isolation gate for Layer-3 ``actor_memories``.
 
 Lives in ``pgcompany.kernel`` so ``pgcompany.agents.memory`` can persist and query an actor's
 own subjective memories without ever importing ``pgcompany.store`` (``R2-AGENTS-NO-STORE``).
@@ -10,7 +10,7 @@ Hard invariants enforced on every write/read:
    so another actor's private memories can never leak across principals.
 3. Zero hidden provenance leakage: rejects forbidden keys (``origin_kind``, ``ground_truth``,
    ``task_case``, ``is_seed``) in ``metadata``.
-4. Revocation contract (OQ-01): under ``strict_revoke``, any new memory whose
+4. Strict revocation contract: under ``strict_revoke``, any new memory whose
    ``source_entity_refs`` references an existing entity that is deleted or unauthorized for
    ``actor_id`` at ``(observed_seq, observed_at)`` is immediately stamped with
    ``invalidated_at_seq = observed_seq`` so revoked material cannot be resurrected via summaries.

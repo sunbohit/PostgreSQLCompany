@@ -279,8 +279,7 @@ class LocalEnvSession:
     ) -> tuple[TurnRecord, TurnRecord]:
         """Faithfully log a model tool-argument JSON parse failure in trajectory turns.
 
-        Model formatting errors are NEVER infrastructure faults (``_had_infra_error`` stays
-        ``False`` so evaluation denominators comply with ``SF-10``).
+        Model formatting errors never set ``_had_infra_error`` (attributed to model, not env).
         """
         anchor = self._require_active()
         agent_turn = TurnRecord(

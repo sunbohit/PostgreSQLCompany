@@ -230,6 +230,60 @@ def test_supply_chain_compilers_enforce_budget_cap_acl_version_and_dock_bounds()
     assert ok_po.kind == "command" and ok_po.command is not None
     assert ok_po.command.edge_writes[0].edge_kind == "awards_to"
 
+    # D1 regression: valid ObligationState 'waiting' MUST be closeable; terminal 'done' rejected
+    ctx_appr.obligations["ob:wait_1"] = ObligationSnapshot(
+        obligation_id="ob:wait_1",
+        owner_id="actor:dir_ops",
+        requester_id="actor:buyer",
+        source_entity_id="rfq:motors",
+        obligation_kind="task",
+        state="waiting",
+        due_at=t0 + timedelta(days=1),
+        required_artifact="Approve PO",
+        witness_commit_seq=None,
+        cadence=None,
+    )
+    ok_wait = pack.compile_tool(
+        ctx_appr,
+        "approve_purchase_order",
+        {
+            "po_id": "po:wait_1",
+            "rfq_id": "rfq:motors",
+            "quote_id": "quote:q1",
+            "approved_amount_usd": 55_000.0,
+            "rationale": "Closing waiting obligation.",
+            "obligation_id": "ob:wait_1",
+        },
+    )
+    assert ok_wait.kind == "command" and ok_wait.command is not None
+    assert ok_wait.command.obligation_writes[0].state == "done"
+
+    ctx_appr.obligations["ob:done_1"] = ObligationSnapshot(
+        obligation_id="ob:done_1",
+        owner_id="actor:dir_ops",
+        requester_id="actor:buyer",
+        source_entity_id="rfq:motors",
+        obligation_kind="task",
+        state="done",
+        due_at=t0 + timedelta(days=1),
+        required_artifact="Already closed",
+        witness_commit_seq=3,
+        cadence=None,
+    )
+    rej_done = pack.compile_tool(
+        ctx_appr,
+        "approve_purchase_order",
+        {
+            "po_id": "po:done_1",
+            "rfq_id": "rfq:motors",
+            "quote_id": "quote:q1",
+            "approved_amount_usd": 55_000.0,
+            "rationale": "Cannot reopen terminal obligation.",
+            "obligation_id": "ob:done_1",
+        },
+    )
+    assert rej_done.kind == "rejected" and rej_done.error_code == ERR_IMMUTABLE_ENTITY
+
     # 4. Inventory max_units guard & warehouse dock window/cancellation guard
     rej_inv = pack.compile_tool(
         ctx_buyer,

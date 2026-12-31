@@ -37,18 +37,21 @@ jobs:
           enable-cache: true
       - name: Build wheel and sdist with uv build
         run: uv build --out-dir dist
-      - name: Verify wheel & sdist contents, metadata, and clean wheel install
+      - name: Verify wheel & sdist contents, metadata, PEP 561 typing, and clean wheel install
         run: |
           python3 - <<'PY'
+          import re
           import tarfile
+          import tomllib
           import zipfile
           from pathlib import Path
 
+          expected_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
           dist = Path("dist")
-          wheels = sorted(dist.glob("pgcompany-*.whl"))
-          sdists = sorted(dist.glob("pgcompany-*.tar.gz"))
-          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
-          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          wheels = sorted(dist.glob(f"pgcompany-{expected_ver}-*.whl"))
+          sdists = sorted(dist.glob(f"pgcompany-{expected_ver}.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel for {expected_ver}, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist for {expected_ver}, got {sdists}"
           whl_path, sdist_path = wheels[0], sdists[0]
 
           forbidden_prefixes = (
@@ -63,20 +66,33 @@ jobs:
 
           with zipfile.ZipFile(whl_path) as zf:
               wnames = zf.namelist()
-              assert any(n.endswith("pgcompany/__init__.py") for n in wnames)
-              assert any(n.endswith("pgcompany/prompts/agents/actor_org_rules.md") for n in wnames)
-              assert any(n.endswith("pgcompany/prompts/agents/role_work_profile.md") for n in wnames)
-              assert any(n.endswith(".dist-info/licenses/LICENSE") or n.endswith(".dist-info/LICENSE") for n in wnames)
+              assert "pgcompany/__init__.py" in wnames
+              assert "pgcompany/py.typed" in wnames, "PEP 561 pgcompany/py.typed missing from wheel"
+              assert "pgcompany/_migrations/env.py" in wnames, "Packaged Alembic env.py missing from wheel"
+              mig_files = [
+                  n for n in wnames
+                  if n.startswith("pgcompany/_migrations/versions/") and n.endswith(".py")
+              ]
+              assert len(mig_files) >= 11, f"Expected >= 11 migrations in wheel, found {mig_files}"
+              assert "pgcompany/prompts/agents/actor_org_rules.md" in wnames
+              assert "pgcompany/prompts/agents/role_work_profile.md" in wnames
+              assert any(n.endswith(".dist-info/licenses/LICENSE") for n in wnames)
               for n in wnames:
+                  assert "__pycache__/" not in n and not n.endswith((".pyc", ".pyo")), f"Bytecode in wheel: {n}"
                   for bad in forbidden_prefixes:
                       assert not n.startswith(bad) and f"/{bad}" not in n, f"Forbidden in wheel: {n}"
               meta_name = next(n for n in wnames if n.endswith(".dist-info/METADATA"))
               meta_text = zf.read(meta_name).decode("utf-8")
               assert "Name: pgcompany" in meta_text
-              assert "Version: 0.1.0" in meta_text
+              assert f"Version: {expected_ver}" in meta_text
               assert "License-Expression: Apache-2.0" in meta_text
               assert "Requires-Python: >=3.12" in meta_text
               assert "Provides-Extra: env" in meta_text
+              # Verify zero relative image or file URLs in PyPI long description (METADATA body)
+              readme_body = meta_text.split("\n\n", 1)[1]
+              rel_hits = re.findall(r'(?:src|srcset|href)="[^h#][^"]*"|\]\([^h#][^)]*\)', readme_body)
+              assert not rel_hits, f"Relative URLs in PyPI METADATA README: {rel_hits[:5]}"
+              assert "pip install pgcompany" in readme_body
 
           with tarfile.open(sdist_path, "r:gz") as tf:
               snames = [m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name]
@@ -85,15 +101,42 @@ jobs:
               assert "CHANGELOG.md" in snames
               assert "LICENSE" in snames
               assert "src/pgcompany/__init__.py" in snames
+              assert "src/pgcompany/py.typed" in snames
               for n in snames:
+                  assert "__pycache__/" not in n and not n.endswith((".pyc", ".pyo")), f"Bytecode in sdist: {n}"
                   for bad in forbidden_prefixes:
                       assert not n.startswith(bad), f"Forbidden in sdist: {n}"
 
-          print(f"Verified wheel ({len(wnames)} files) & sdist ({len(snames)} files): {whl_path.name}, {sdist_path.name}")
+          print(
+              f"Verified wheel ({len(wnames)} files, {len(mig_files)} migrations) & "
+              f"sdist ({len(snames)} files) for pgcompany=={expected_ver}"
+          )
           PY
-          uv venv --python 3.12 .venv-wheel
-          uv pip install --python .venv-wheel/bin/python dist/pgcompany-*.whl
-          .venv-wheel/bin/python -c "import pgcompany, pgcompany.env_adapters as ea; assert pgcompany.__version__ == '0.1.0'; assert hasattr(ea, 'OpenEnvServer') and hasattr(ea, 'ToolShellRandomizer')"
+          # Out-of-repo clean wheel install + CLI + PEP 561 mypy --strict consumer check
+          EXPECTED_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          WHEEL_ABS="$(realpath dist/pgcompany-*.whl)"
+          SMOKE_DIR="$(mktemp -d)"
+          uv venv --python 3.12 "$SMOKE_DIR/venv"
+          uv pip install --python "$SMOKE_DIR/venv/bin/python" "$WHEEL_ABS" mypy==1.20.2
+          (
+            cd "$SMOKE_DIR"
+            "$SMOKE_DIR/venv/bin/python" -c "import pgcompany, pgcompany.env_adapters as ea; assert pgcompany.__version__ == '$EXPECTED_VER'; assert hasattr(ea, 'OpenEnvServer')"
+            "$SMOKE_DIR/venv/bin/pgcompany-db-upgrade" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/pgcompany-db-upgrade" heads
+            "$SMOKE_DIR/venv/bin/pgcompany-config-migrate" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/pgcompany-llm-probe" --help >/dev/null
+            cat <<'EOF' > "$SMOKE_DIR/consumer.py"
+          import pgcompany
+          from pgcompany.evaluation import SQLTaskVerifier
+          from pgcompany.env_adapters import ToolShellRandomizer
+
+          _ver: str = pgcompany.__version__
+          _v: SQLTaskVerifier = SQLTaskVerifier()
+          _r = ToolShellRandomizer
+          EOF
+            "$SMOKE_DIR/venv/bin/mypy" --strict "$SMOKE_DIR/consumer.py"
+          )
+          rm -rf "$SMOKE_DIR"
       - name: Upload built distributions
         uses: actions/upload-artifact@v4
         with:
@@ -212,6 +255,26 @@ jobs:
               assert hasattr(_ea, "ToolShellRandomizer")
               assert hasattr(_ea, "export_rft_dataset")
               assert hasattr(_ea, "OpenEnvServer")
+
+              # Verify ALL registered CLIs exit 0 on --help in pure [core] install (no httpx!)
+              for cli in ("pgcompany-db-upgrade", "pgcompany-config-migrate", "pgcompany-llm-probe"):
+                  cli_res = subprocess.run(
+                      [f".venv-isolated/bin/{cli}", "--help"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert cli_res.returncode == 0, f"{cli} --help failed: {cli_res.stderr}"
+
+              probe_missing = subprocess.run(
+                  [".venv-isolated/bin/pgcompany-llm-probe", "p", "--config", "x.yaml"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert probe_missing.returncode == 2
+              assert "pgcompany[llm]" in probe_missing.stderr
+              assert "Traceback" not in probe_missing.stderr
 
           if extra == "llm":
               help_res = subprocess.run(

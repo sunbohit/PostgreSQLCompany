@@ -17,6 +17,7 @@ from pgcompany.contracts.kernel import (
 from pgcompany.contracts.observation import NEUTRAL_UNAVAILABLE_MESSAGE
 from pgcompany.contracts.tools import (
     ERR_AMBIGUOUS_RECIPIENT,
+    ERR_ATTACHMENT_UNAVAILABLE,
     ERR_IMMUTABLE_ENTITY,
     ERR_INVALID_ARGUMENTS,
     ERR_RECIPIENT_NOT_FOUND,
@@ -59,6 +60,11 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         if binary_sha256 is None:
             return CompiledToolAction.reject(
                 ERR_INVALID_ARGUMENTS, "binary_sha256 must be a valid 64-char hex SHA-256"
+            )
+        if not ctx.blob_exists(binary_sha256):
+            return CompiledToolAction.reject(
+                ERR_ATTACHMENT_UNAVAILABLE,
+                f"Binary blob {binary_sha256!r} does not exist in CAS blob_objects",
             )
 
     if ctx.entity_exists_any_version(release_id):

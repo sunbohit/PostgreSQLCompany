@@ -16,6 +16,7 @@ from pgcompany.contracts.observation import (
 )
 from pgcompany.contracts.tools import (
     ERR_AMBIGUOUS_RECIPIENT,
+    ERR_ATTACHMENT_UNAVAILABLE,
     ERR_EMPTY_EDIT_REFUSED,
     ERR_IMMUTABLE_ENTITY,
     ERR_INVALID_ARGUMENTS,
@@ -56,6 +57,7 @@ class _FakeEngCtx:
     actor_tokens: dict[str, int] = field(default_factory=dict)
     internal_token: int | None = 1
     obligations: dict[str, ObligationSnapshot] = field(default_factory=dict)
+    blobs: set[str] = field(default_factory=set)
 
     def resolve_recipient(self, ref: str) -> RecipientResolution:
         return self.recipients.get(ref, RecipientResolution(status="not_found", query=ref))
@@ -99,8 +101,7 @@ class _FakeEngCtx:
         return self.obligations.get(obligation_id)
 
     def blob_exists(self, binary_sha256: str) -> bool:
-        _ = binary_sha256
-        return False
+        return binary_sha256 in self.blobs
 
     def fetch_actor_identity(self, actor_id: str) -> ActorIdentity | None:
         if actor_id == self.actor.actor_id:
@@ -632,6 +633,21 @@ def test_release_gate_and_oncall_shift_schedule_cancel_rules() -> None:
         ).error_code
         == ERR_INVALID_ARGUMENTS
     )
+    # D2 regression: valid 64-hex binary_sha256 absent from CAS MUST fail ERR_ATTACHMENT_UNAVAILABLE
+    assert (
+        pack.compile_tool(
+            carol,
+            "create_release",
+            {
+                "release_id": "rel:1.0",
+                "release_tag": "v1.0.0",
+                "pr_ids": ["pr:merged"],
+                "binary_sha256": "a" * 64,
+            },
+        ).error_code
+        == ERR_ATTACHMENT_UNAVAILABLE
+    )
+    carol.blobs.add("a" * 64)
     rel = pack.compile_tool(
         carol,
         "create_release",

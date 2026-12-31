@@ -16,6 +16,19 @@ PostgreSQLCompany enforces fail-closed Pydantic v2 configuration (`extra="forbid
 
 ## 2. Registered CLI Entrypoints
 
+### `pgcompany-db-upgrade`
+
+Initializes, inspects, or migrates a PostgreSQL 17 database using the Alembic scripts bundled inside the `pgcompany` wheel (no `git clone` required):
+
+```bash
+# Upgrade PostgreSQL 17 schema to the latest packaged revision (head)
+pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+
+# Inspect packaged head revision (offline) or current DB revision
+pgcompany-db-upgrade heads
+pgcompany-db-upgrade current --config configs/local.example.yaml
+```
+
 ### `pgcompany-config-migrate`
 
 Losslessly migrates older YAML config schema versions (e.g., `v1 -> v2`) while preserving all values and refusing to drop unrecognized keys:

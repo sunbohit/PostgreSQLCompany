@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg" />
-    <img alt="PostgreSQLCompany — Simulated Companies Inside PostgreSQL 17 for Verifiable AI Agent Evaluation &amp; RLVR" src="assets/wordmark-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/wordmark-light.svg" />
+    <img alt="PostgreSQLCompany — Simulated Companies Inside PostgreSQL 17 for Verifiable AI Agent Evaluation &amp; RLVR" src="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/wordmark-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -11,9 +11,9 @@
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-pg.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-pg.yml?branch=main&label=ci-pg17" alt="CI PostgreSQL 17" /></a>
   <a href="https://sunbohit.github.io/PostgreSQLCompany/"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/docs.yml?branch=main&label=docs" alt="Documentation" /></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-3776AB" alt="Python 3.12+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="License: Apache-2.0" /></a>
+  <a href="https://github.com/sunbohit/PostgreSQLCompany/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="License: Apache-2.0" /></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <strong>English</strong> · <a href="README_zh.md">简体中文</a>
+  <strong>English</strong> · <a href="https://github.com/sunbohit/PostgreSQLCompany/blob/main/README_zh.md">简体中文</a>
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@
 |---|---|---|---|
 | **Zero-Key Quickstart on PG 17**<br/><sub>`quickstart_2min.py` · `20` companies in `8.86 s`</sub> | **Zero Kernel Edits to Extend**<br/><sub>`Collab` · `SWE` · `Supply Chain` · `416` CI tests</sub> | **Bitemporal ACL & Hybrid Search**<br/><sub>`0` revocation fallback · `0.000000` BM25 drift</sub> | **Instant Company Forking**<br/><sub>`6.06 ms` snap · `398.4 ms` fork (`10k` + `50 MiB`)</sub> |
 
-*Status (`v0.1.0`): Shared deterministic core, 3 built-in industries, the complete Track A RLVR stack (procedural synthesis, 8-slot pooled `UNLOGGED` Overlay, pure-stdlib OpenEnv/MCP Gym servers, `ToolShellRandomizer`, Parquet/RFT/DPO data factory & 3-ruler transfer benchmark), and live multi-agent LLM runtime with Director/Inspector are implemented and CI-verified on PostgreSQL 17 (`416` tests) — see [Section 6](#status).*
+*Status (`v0.1.1`): Shared deterministic core, 3 built-in industries, the complete Track A RLVR stack (procedural synthesis, 8-slot pooled `UNLOGGED` Overlay, pure-stdlib OpenEnv/MCP Gym servers, `ToolShellRandomizer`, Parquet/RFT/DPO data factory & 3-ruler transfer benchmark), and live multi-agent LLM runtime with Director/Inspector are implemented and CI-verified on PostgreSQL 17 (`416+` tests) — see [Section 6](#status).*
 
 **Contents**: [1. Try It in 2 Minutes](#quickstart) · [2. Why Put a Company Inside PostgreSQL?](#why) · [3. Architecture & Built-in Industries](#architecture) · [4. Formal Model & Core Invariants](#formal-model) · [5. Empirical Evaluation & Cost Model](#evaluation) · [6. Status, Development & Citation](#status)
 
@@ -55,14 +55,32 @@
 
 ## 1. Try It in 2 Minutes (Zero API Keys)
 
-**Requirements**: Python 3.12+, [`uv`](https://docs.astral.sh/uv/) (or `pip`), and Docker with Docker Compose v2.
+**Requirements**: Python 3.12+, PostgreSQL 17 (`paradedb/paradedb:0.28.4-pg17` or PG 17 with `pg_search`, `vector`, `btree_gist`, `intarray`), and Docker Compose v2 (for local DB bootstrap).
+
+### Install via `pip` (Zero `git clone` Required)
+
+```bash
+# Minimal deterministic core (zero LLM / web / Parquet dependencies)
+pip install pgcompany
+
+# Add Track A Apache Parquet offline data factory (RFT / DPO / RLVR Manifest)
+pip install "pgcompany[env]"
+
+# Add optional zero-SDK multi-provider LLM transport (httpx only)
+pip install "pgcompany[llm]"
+
+# Initialize or upgrade your PostgreSQL 17 database schema directly from the packaged wheel
+pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+```
+
+### From Source with Docker PostgreSQL 17 (`uv`)
 
 ```bash
 git clone https://github.com/sunbohit/PostgreSQLCompany.git
 cd PostgreSQLCompany
 uv sync --python 3.12 --extra dev
 docker compose up -d --wait
-uv run alembic upgrade head
+uv run pgcompany-db-upgrade
 
 # 1. End-to-end demo on PG 17: seeds a 4-person company, runs ACL hybrid search,
 #    executes an agent write episode, grades it via SQL & runs mutation calibration (~0.35s, $0)
@@ -237,16 +255,16 @@ When agent sandboxes store workplace state in prompt logs, Python dicts, or loos
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/mechanism-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/mechanism-light.svg" />
-    <img alt="Figure 1: Core Mechanisms on Project Meridian — Bitemporal Revocation, Zero-Side-Channel BM25, Zero-Copy Fork, and Collateral-Damage Verification" src="assets/mechanism-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/mechanism-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/mechanism-light.svg" />
+    <img alt="Figure 1: Core Mechanisms on Project Meridian — Bitemporal Revocation, Zero-Side-Channel BM25, Zero-Copy Fork, and Collateral-Damage Verification" src="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/mechanism-light.svg" width="100%" />
   </picture>
 </p>
 
 | Failure Mode | What Breaks in a Naive Sandbox | PostgreSQLCompany Mechanism |
 |---|---|---|
 | **1. Revocation fallback leak** | `doc:budget_cap` is `@internal` at `13:00` (`v1`) and revoked to Finance-only at `14:00` (`v2`). An ACL-first query at `14:30` skips `v2` and silently returns `v1`. | **`O(1) Slice-then-Authorize`** — monotonic `(commit_seq, available_at)` triggers + atomic `superseded_*` backfill lock the latest version *before* `INT4[]` ACL intersection (`0.077 ms`, `0 Seq Scan`). |
-| **2. BM25 global IDF side-channel** | Editing a private document unseen by `actor:maya` shifts partition-wide IDF and `avgdl`, perturbing floating-point search scores for Maya's public queries. | **`Zero-Side-Channel BM25`** — ParadeDB recalls ACL-filtered candidates, then [`_query_compiler.py`](src/pgcompany/retrieval/_query_compiler.py) rescores normalized Okapi BM25 strictly over the principal's visible set (`0.000000` drift). |
+| **2. BM25 global IDF side-channel** | Editing a private document unseen by `actor:maya` shifts partition-wide IDF and `avgdl`, perturbing floating-point search scores for Maya's public queries. | **`Zero-Side-Channel BM25`** — ParadeDB recalls ACL-filtered candidates, then [`_query_compiler.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/retrieval/_query_compiler.py) rescores normalized Okapi BM25 strictly over the principal's visible set (`0.000000` drift). |
 | **3. Temporal leakage, races & long-tx hangs** | A `14:30` agent cites indexed `15:45` minutes; parallel writers clobber edits or double-book shifts/docks; waiting on LLM HTTP inside a transaction exhausts DB pools and stalls `autovacuum`. | **`5-in-1 ACID Kernel Commit` & `Zero-DB-During-LLM Barrier`** — 4-time `(S, T)` slicing, `current_epoch` fencing, `command_receipts` idempotency, `tstzrange` GiST exclusion, 3-phase `DecisionBarrier`, and role-level `5s`/`15s` hard timeouts. |
 | **4. Unchecked side effects & over-refusal** | An agent updates `doc:meridian_plan` while quietly editing `doc:delivery_checklist`, closing an unlisted obligation, or overwriting a leaked secret — yet an LLM judge scores it PASS. | **`Collateral-Damage-Aware SQL Verifier`** — triple `REPEATABLE READ READ ONLY` `SQLTaskVerifier` audits 5 mutable tables + immutable `entity_versions` history against strict whitelists, calibrated by automated mutations (`kill_rate == 1.0`). |
 | **5. Expensive duplication & domain lock-in** | Running counterfactual experiments duplicates gigabytes of attachments; extending a completed quarter rewrites history; core code is hardcoded to one chat/email clone. | **`Zero-Copy Counterfactual Fork` & `DomainPack` Isolation** — `fork_company()` and `continue_company()` share SHA-256 CAS blobs (`0 B` copied) with immutable lineage; plugging in 2 more industries (`software_eng`, `supply_chain`) required `0` kernel edits. |
@@ -268,19 +286,19 @@ When agent sandboxes store workplace state in prompt logs, Python dicts, or loos
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="Figure 2: PostgreSQLCompany Architecture — Shared Deterministic Core, Implemented Runtime, and Planned Tracks" src="assets/architecture-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/architecture-light.svg" />
+    <img alt="Figure 2: PostgreSQLCompany Architecture — Shared Deterministic Core, Implemented Runtime, and Planned Tracks" src="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/architecture-light.svg" width="100%" />
   </picture>
 </p>
 
 ### 3.1 Environment Kernel vs. Agent Harness — One Core, Decoupled Extras
 
-PostgreSQLCompany draws a hard boundary between the **environment & verification kernel** and the **agent harness**. [`pyproject.toml`](pyproject.toml) isolates installation footprints via optional extras (independently verified in isolated wheel virtual environments on every PR):
+PostgreSQLCompany draws a hard boundary between the **environment & verification kernel** and the **agent harness**. [`pyproject.toml`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/pyproject.toml) isolates installation footprints via optional extras (independently verified in isolated wheel virtual environments on every PR):
 
-- **Shared Core (`pgcompany[core]`, complete)** — Zero HTTP/LLM/web dependencies. Bitemporal ACL store, 5-in-1 ACID commit kernel, 3 built-in Domain Packs, 6-axis stratified Latin Hypercube structure sampler (`sample_enterprise_structures()`), ParadeDB BM25 + `pgvector` hybrid retrieval, `read_record_page()` + `EvidenceBundle` + `WITH RECURSIVE` absence proofs, `fork_company()`, packaged external `.md` prompts (`prompts/`), `LocalEnvSession`, and triple `SQLTaskVerifier` + automated mutation calibrator.
+- **Shared Core (`pgcompany[core]`, complete)** — Zero HTTP/LLM/web dependencies. Bitemporal ACL store, 5-in-1 ACID commit kernel, 3 built-in Domain Packs, 6-axis stratified Latin Hypercube structure sampler (`sample_enterprise_structures()`), ParadeDB BM25 + `pgvector` hybrid retrieval, `read_record_page()` + `EvidenceBundle` + `WITH RECURSIVE` absence proofs, `fork_company()`, packaged external `.md` prompts (`prompts/`), packaged Alembic migrations (`pgcompany-db-upgrade`), `LocalEnvSession`, and triple `SQLTaskVerifier` + automated mutation calibrator.
 - **Optional Multi-Provider Transport (`pgcompany[llm]`, live)** — Pure `httpx`-only layer (`0` vendor SDKs) supporting 5 native wire dialects (`openai_responses`, `openai_chat`, `anthropic_messages`, `openai_embeddings`, `rerank`), composable budget/pinning/429-cooldown middleware, and `pgcompany-llm-probe`. Composes freely with `[core]` or `[env]`.
-- **Track A (`pgcompany[env]`, synth & diagnostics live · RL scale layer planned)** — Lightweight RLVR / counterfactual evaluation sandbox with zero Track B or HTTP dependencies. Already ships `examples/quickstart_2min.py` (`0.35 s`), the 6-axis procedural light-company synthesizer (`20` companies + `120` calibrated tasks in `8.86 s`, `$0`), the paired single-factor counterfactual factory, the read-only PG task extractor (`extract_rl_tasks_from_company()` for *any* frozen company), and 5-category cross-domain model diagnostics (`benchmarks/cross_domain_model_diag.py`). **Pre-allocated pooled `UNLOGGED` overlay slots with batch-level `TRUNCATE` reuse** (avoiding per-rollout `pg_class` catalog locks), thin **OpenEnv / MCP** adapters, Parquet `TrajectoryRecord` export, and `ToolShellRandomizer` are next.
+- **Track A (`pgcompany[env]`, complete)** — Lightweight RLVR & post-training stack with zero Track B or HTTP-SDK dependencies. Ships `examples/quickstart_2min.py` (`0.35 s`), 6-axis procedural synthesis (`20` companies + `120` calibrated tasks in `8.86 s`, `$0`), paired single-factor counterfactual factory, read-only `extract_rl_tasks_from_company()`, 5-category cross-domain diagnostics (`benchmarks/cross_domain_model_diag.py`), **pre-allocated 8-slot pooled `UNLOGGED` Overlay (`pg_class_delta = 0`, O(1) `TRUNCATE`, `320/320` @ 64 concurrency)**, pure-stdlib **OpenEnv (HTTP/WS) & MCP `2025-06-18` Gym servers** with dual-layer `SplitTagFirewall`, **`ToolShellRandomizer`**, lazy-`pyarrow` **Apache Parquet + strict OpenAI RFT / single-prompt Counterfactual DPO / `verl`·`TRL`·`OpenRLHF` manifest factory**, and the 3-ruler transfer benchmark (`benchmarks/eval_cross_domain_transfer.py`).
 - **Track B (`pgcompany[platform]`, runtime & control plane live · scale layer planned)** — Long-horizon virtual-time simulation & evaluation. Already ships `LLMDecisionAdapter` (minimal replaceable reference harness), 3-tier `actor_memories` + 5-point compaction fidelity, contention-free zstd `log_segments` + Spool breaker, `DiscreteEventScheduler` + `DecisionBarrier`, 5-step atomic `bootstrap_company()`, **zero-copy terminal continuation (`continue_company()`)** — extending frozen companies into subsequent quarters while keeping parent history immutable and carrying over unresolved `obligations` — plus the **three-stage restricted Director** (`operations/director.py`, diagnose-only 5-step blockage analysis + immutable `control_interventions` audit) and **Dual-Lens Read-Only Inspector** (`operations/inspector.py`, Principal Slice & Causal Audit lenses + deterministic `explain_visibility_gap()`). Four-path task generation, `pass^k` scorecards, 5-dim health reports, `COPY BINARY` ETL, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, and Pilot Light DR are next on the roadmap.
 
 ### 3.2 Eight Universal Primitives, Three Built-in Domain Packs & 11 Static Rules (`R1`–`R11`)
@@ -293,7 +311,7 @@ Core tables contain zero industry-specific columns. Eight primitives (`Org/Group
 | `software_eng` | Implemented | `issue`, `pull_request`, `code_review`, `release`, `oncall_shift` (5) | `read_record`, `create_issue`, `disclose_issue`, `open_pull_request`, `submit_code_review`, `merge_pull_request`, `create_release`, `schedule_oncall_shift`, `cancel_oncall_shift` (9) | Anti-self-approval across PR authors & contributors; new `head_sha` invalidates prior approvals; atomic merge closes linked issues; deploy-window & on-call `tstzrange` exclusion; isolated `space:secops` external reports |
 | `supply_chain` | Implemented | `rfq`, `vendor_quote`, `purchase_order`, `inventory_lot`, `shipment_slot` (5) | `read_record`, `issue_rfq`, `submit_vendor_quote`, `approve_purchase_order`, `allocate_inventory_lot`, `reserve_warehouse_dock`, `cancel_warehouse_dock` (7) | `procurement_approver` role gating & hard RFQ `budget_cap_usd` ceiling on PO approval + obligation closure; optimistic-locked `inventory_lot` allocation guarded by `max_units`; warehouse dock `[start, end)` `tstzrange` GiST exclusion; isolated vendor quote threads |
 
-Adding both `software_eng` and `supply_chain` required **0 lines modified** in `contracts/`, `kernel/`, `simulation/`, `agents/`, or `evaluation/`. [`scripts/check_architecture.py`](scripts/check_architecture.py) enforces **11 static rules (`R1`–`R11`)** on every commit: `R1` pure `contracts/`; `R2` `agents/` forbidden from both `store/` (`R2-AGENTS-NO-STORE`) and raw HTTP/LLM SDKs (`R2-AGENTS-NO-TRANSPORT`); `R3` read-only `evaluation/`; `R4` `operations/` via `kernel/`; `R5` isolated `domains/`; `R6` `[core]`/`env_adapters/` dependency whitelist; `R7` zero gitignored runtime I/O; `R8` single-file line ceiling (`> 800` warn, `> 1,200` fail); `R9-LLM-PURE-TRANSPORT`; `R10-PROMPTS-PURE`; and `R11-DIRECTOR-NO-EVAL-SECRETS` (full-graph BFS transitive import & `task_cases` isolation firewall preventing Director/Inspector from accessing evaluation secrets).
+Adding both `software_eng` and `supply_chain` required **0 lines modified** in `contracts/`, `kernel/`, `simulation/`, `agents/`, or `evaluation/`. [`scripts/check_architecture.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/scripts/check_architecture.py) enforces **11 static rules (`R1`–`R11`)** on every commit: `R1` pure `contracts/`; `R2` `agents/` forbidden from both `store/` (`R2-AGENTS-NO-STORE`) and raw HTTP/LLM SDKs (`R2-AGENTS-NO-TRANSPORT`); `R3` read-only `evaluation/`; `R4` `operations/` via `kernel/`; `R5` isolated `domains/`; `R6` `[core]`/`env_adapters/` dependency whitelist; `R7` zero gitignored runtime I/O; `R8` single-file line ceiling (`> 800` warn, `> 1,200` fail); `R9-LLM-PURE-TRANSPORT`; `R10-PROMPTS-PURE`; and `R11-DIRECTOR-NO-EVAL-SECRETS` (full-graph BFS transitive import & `task_cases` isolation firewall preventing Director/Inspector from accessing evaluation secrets).
 
 *Architecture & track guides: [System Overview](https://sunbohit.github.io/PostgreSQLCompany/architecture/overview/) · [Domain Packs & Extensibility](https://sunbohit.github.io/PostgreSQLCompany/architecture/domain-packs/) · [Track A: RLVR & Overlay](https://sunbohit.github.io/PostgreSQLCompany/guides/rlvr-and-overlay/) · [Track B: Simulation & Control Plane](https://sunbohit.github.io/PostgreSQLCompany/guides/simulation-and-ops/)*
 
@@ -317,8 +335,8 @@ The schema physically isolates four data layers so realistic workplace misunders
 ### 4.2 Core Propositions & Commit Guardrails
 
 - **Proposition 1 (`O(1) Slice-then-Authorize`)**: Monotonic `(commit_seq, available_at)` triggers and atomic `superseded_*` backfill reduce bitemporal versioning to a row-level predicate before `INT4[]` ACL overlap — zero `DISTINCT ON` sorts and zero revocation fallback.
-- **Proposition 2 (`Zero-Side-Channel BM25`)**: PostgreSQL performs bitemporal ACL-filtered candidate recall, then [`_query_compiler.py`](src/pgcompany/retrieval/_query_compiler.py) rescores normalized Okapi BM25 strictly over the principal's visible candidate set (`0.000000` drift whenever $|V_p(q)| \le K_{\mathrm{cand}}$).
-- **`5-in-1 ACID Kernel Commit` & `Zero-DB-During-LLM Barrier`**: Every write runs in `< 5 ms` ([`commit.py`](src/pgcompany/kernel/commit.py)) with `current_epoch` fencing, `command_receipts` idempotency, lexicographic optimistic locks, `[start, end)` `tstzrange` GiST exclusion, synchronous `search_chunks` supersession, and role-level `5s`/`15s` hard timeouts.
+- **Proposition 2 (`Zero-Side-Channel BM25`)**: PostgreSQL performs bitemporal ACL-filtered candidate recall, then [`_query_compiler.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/retrieval/_query_compiler.py) rescores normalized Okapi BM25 strictly over the principal's visible candidate set (`0.000000` drift whenever $|V_p(q)| \le K_{\mathrm{cand}}$).
+- **`5-in-1 ACID Kernel Commit` & `Zero-DB-During-LLM Barrier`**: Every write runs in `< 5 ms` ([`commit.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/kernel/commit.py)) with `current_epoch` fencing, `command_receipts` idempotency, lexicographic optimistic locks, `[start, end)` `tstzrange` GiST exclusion, synchronous `search_chunks` supersession, and role-level `5s`/`15s` hard timeouts.
 
 <details>
 <summary>Formal definitions, boundary conditions &amp; production observation SQL (<code>readonly.py</code>)</summary>
@@ -360,7 +378,7 @@ Let $c'$ differ from $c$ only on an entity $e'$ inaccessible to principal $p$ at
 
 #### `5-in-1 ACID Kernel Commit` & `Zero-DB-During-LLM Barrier`
 
-Inside [`src/pgcompany/kernel/commit.py`](src/pgcompany/kernel/commit.py): (1) `current_epoch` fencing on `companies` (stale leaders raise `StaleEpochError`); (2) idempotent `command_receipts(company_id, command_id)` keyed by `payload_sha256`; (3) lexicographic multi-entity `expected_version` optimistic locks and `[start, end)` `tstzrange` GiST exclusion (`WHERE is_active`); (4) atomic writes across `entity_versions`, synchronous `search_chunks` supersession, `entity_edges`, `events`, `obligations`, `action_ledger`, and `outbox(topic='search_embed')`; (5) `DecisionBarrier` 3-phase execution, role-level `idle_in_transaction_session_timeout = '5s'`, `statement_timeout = '15s'`, PgBouncer transaction pooling, SHA-256 CAS for binaries `> 64 KiB`, and off-PG zstd `log_segments`.
+Inside [`src/pgcompany/kernel/commit.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/kernel/commit.py): (1) `current_epoch` fencing on `companies` (stale leaders raise `StaleEpochError`); (2) idempotent `command_receipts(company_id, command_id)` keyed by `payload_sha256`; (3) lexicographic multi-entity `expected_version` optimistic locks and `[start, end)` `tstzrange` GiST exclusion (`WHERE is_active`); (4) atomic writes across `entity_versions`, synchronous `search_chunks` supersession, `entity_edges`, `events`, `obligations`, `action_ledger`, and `outbox(topic='search_embed')`; (5) `DecisionBarrier` 3-phase execution, role-level `idle_in_transaction_session_timeout = '5s'`, `statement_timeout = '15s'`, PgBouncer transaction pooling, SHA-256 CAS for binaries `> 64 KiB`, and off-PG zstd `log_segments`.
 
 </details>
 
@@ -395,7 +413,7 @@ Workload: 10,000 documents ingested via `COPY` with `HALFVEC(384)` embeddings, p
 <details>
 <summary>Detailed benchmarks: Bitemporal <code>EXPLAIN ANALYZE</code>, 10k Zero-Copy Fork &amp; Live LLM Runtime Evidence</summary>
 
-#### Bitemporal Query Plans (5,000 Multi-Version Rows, [`test_observe_explain_plans.py`](tests/integration/test_observe_explain_plans.py))
+#### Bitemporal Query Plans (5,000 Multi-Version Rows, [`test_observe_explain_plans.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_observe_explain_plans.py))
 
 | Query Path | Primary Index Plan | `shared hit` | Execution Time | `Seq Scan` |
 |---|---|---:|---:|:---:|
@@ -403,7 +421,7 @@ Workload: 10,000 documents ingested via `COPY` with `HALFVEC(384)` embeddings, p
 | `LIVE_OBSERVE_SQL` | `Bitmap Index Scan` on `idx_ev_live_acl_gin` | 3 | `0.077 ms` | 0 |
 | `BITEMPORAL_OBSERVE_SQL` | `Index Scan` on `entity_versions_company_id_commit_seq_entity_id_key` | 12 | `0.157 ms` | 0 |
 
-#### Logical Snapshots & Zero-Copy Fork (10,000 Entities + 50 MiB CAS, [`test_snapshot_and_fork_pg.py`](tests/integration/test_snapshot_and_fork_pg.py))
+#### Logical Snapshots & Zero-Copy Fork (10,000 Entities + 50 MiB CAS, [`test_snapshot_and_fork_pg.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_snapshot_and_fork_pg.py))
 
 | Operation | Concurrency & Isolation Mechanism | Measured Latency | CAS Disk Delta |
 |---|---|---:|---:|
@@ -487,18 +505,19 @@ uv sync --python 3.12 --extra docs --extra llm && uv run mkdocs serve
 
 ```text
 PostgreSQLCompany/
-├── alembic/                 # 9 migrations (0001–0009): 28 tables, partitions, 5 trigger groups, BM25, HNSW & queue seq
+├── alembic/                 # 11 migrations (0001–0011): 28 core + 12 pooled UNLOGGED overlay tables (96 partitions), triggers, BM25 & HNSW
 ├── assets/                  # Editorial light/dark SVGs (wordmark, mechanism, architecture) & social-preview.png
-├── benchmarks/              # Cross-industry 36-task 5-category model failure diagnostics (cross_domain_model_diag.py)
+├── benchmarks/              # 36-task failure diagnostics, 64-concurrency overlay rollout & 3-ruler cross-domain transfer benchmarks
 ├── configs/                 # Strict versioned config templates (local.example.yaml, llm.example.yaml)
 ├── docs/                    # Bilingual MkDocs Material site (EN & 简体中文, published to GitHub Pages)
 ├── examples/                # Pure [core] 0.35s zero-key walkthrough (quickstart_2min.py)
 ├── infra/postgres/          # Extension bootstrap & role-level 5s/15s hard timeouts (init.sql)
 ├── mkdocs.yml               # MkDocs Material + mkdocstrings + static-i18n site configuration
 ├── src/pgcompany/
+│   ├── py.typed             # PEP 561 typed package marker
 │   ├── contracts/           # Pure contracts: config, kernel, observation, evidence, verification, llm, bootstrap, operations & 6-axis LHS sampler
 │   ├── prompts/             # 5 packaged external .md prompt assets + strict {{var}} loader (R10-PROMPTS-PURE)
-│   ├── store/               # Pool, kernel_repo, readonly, verify_queries, inspector_queries, snapshot_fork, bootstrap_repo, sim_queue_repo, CAS, log_segments
+│   ├── store/               # Pool, migrate (pgcompany-db-upgrade), kernel_repo, readonly, overlay store, verify/inspector queries, fork, CAS, log_segments
 │   ├── kernel/              # 5-in-1 ACID commit, fencing, INT4[] ACL, memories gate, tstzrange reservations, tool_compile
 │   ├── domains/             # 3 pluggable Domain Packs: knowledge_collab/ (14), software_eng/ (9), supply_chain/ (7) — 30 tools, 0 core edits
 │   ├── retrieval/           # PgHybridRetriever, _pg_sql, visible-set BM25, EmbedWorker, record_reader, EvidenceBundle, completeness
@@ -506,11 +525,11 @@ PostgreSQLCompany/
 │   ├── llm/                 # Optional [llm]: 5 httpx-only wire drivers, auth, budget/pin/cooldown middleware, pgcompany-llm-probe
 │   ├── agents/              # EnvSession, LocalEnvSession, reference LLMDecisionAdapter, 3-tier memory, context_builder, compaction
 │   ├── simulation/          # observe(), DiscreteEventScheduler, DecisionBarrier, NamedRNG, local_clock, work_supply, arrivals, bootstrap, continue_company
-│   ├── env_adapters/        # Track A [env]: procedural_synth, counterfactual_factory, PG task extractor, model_diagnostics (planned: UNLOGGED, OpenEnv/MCP, Parquet)
+│   ├── env_adapters/        # Track A [env]: procedural_synth, counterfactual_factory, OverlayStoreAdapter, OpenEnv/MCP servers, ToolShellRandomizer, Parquet/RFT/DPO factory
 │   └── operations/          # Restricted 3-stage director.py & Dual-Lens read-only inspector.py (planned: ETL, SKIP LOCKED, API)
 ├── scripts/                 # Unified CI runner (ci_local.py), 11-rule architecture checker (R1–R11), bench_retrieval.py
-├── tests/                   # unit/ (220), integration/ (138), acceptance/ (18 golden counterfactual & crash checks)
-└── .github/workflows/       # ci-fast.yml (static + wheel isolation + gitleaks), ci-pg.yml (live PG 17), docs.yml (GitHub Pages)
+├── tests/                   # unit/, integration/ (live PG 17), acceptance/ (18 golden counterfactual & crash checks)
+└── .github/workflows/       # ci-fast.yml (static + wheel/sdist build + isolation + gitleaks), ci-pg.yml (live PG 17), docs.yml (Pages), release.yml (OIDC PyPI)
 ```
 
 </details>
@@ -527,4 +546,4 @@ PostgreSQLCompany/
 }
 ```
 
-Licensed under the **Apache License 2.0**. See [`LICENSE`](LICENSE) for details.
+Licensed under the **Apache License 2.0**. See [`LICENSE`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/LICENSE) for details.

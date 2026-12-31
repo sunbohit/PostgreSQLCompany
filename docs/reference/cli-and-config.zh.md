@@ -16,6 +16,19 @@ PostgreSQLCompany 采用 fail-closed 的 Pydantic v2 配置校验（`extra="forb
 
 ## 2. 内置 CLI 入口
 
+### `pgcompany-db-upgrade`
+
+直接使用随 `pgcompany` wheel 打包的 Alembic 迁移脚本初始化、查看或升级 PostgreSQL 17 数据库（无需 `git clone`）：
+
+```bash
+# 升级 PostgreSQL 17 库表至随包最新修订（head）
+pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+
+# 查看随包最新 head（离线）或数据库当前修订版本
+pgcompany-db-upgrade heads
+pgcompany-db-upgrade current --config configs/local.example.yaml
+```
+
 ### `pgcompany-config-migrate`
 
 无损迁移旧版 YAML 配置（如 `v1 -> v2`），原样保留配置值并拒绝静默丢弃未识别键：

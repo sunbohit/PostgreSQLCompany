@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg" />
-    <img alt="PostgreSQLCompany — 在 PostgreSQL 17 内运行真实模拟公司，用于可验证的企业级 AI Agent 评测与 RLVR 训练" src="assets/wordmark-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/wordmark-light.svg" />
+    <img alt="PostgreSQLCompany — 在 PostgreSQL 17 内运行真实模拟公司，用于可验证的企业级 AI Agent 评测与 RLVR 训练" src="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/wordmark-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -11,9 +11,9 @@
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-pg.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-pg.yml?branch=main&label=ci-pg17" alt="CI PostgreSQL 17" /></a>
   <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/docs.yml?branch=main&label=docs" alt="在线文档站" /></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-3776AB" alt="Python 3.12+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="License: Apache-2.0" /></a>
+  <a href="https://github.com/sunbohit/PostgreSQLCompany/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563EB" alt="License: Apache-2.0" /></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="README.md">English</a> · <strong>简体中文</strong>
+  <a href="https://github.com/sunbohit/PostgreSQLCompany/blob/main/README.md">English</a> · <strong>简体中文</strong>
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@
 |---|---|---|---|
 | **PG 17 零 Key 极速体验**<br/><sub>`quickstart_2min.py` · `20` 家公司 `8.86 s`</sub> | **扩展新行业零内核改动**<br/><sub>`协作` · `研发` · `供应链` · `416` 项 CI 测试</sub> | **双时态权限与同库检索**<br/><sub>`0` 撤权回退 · `0.000000` BM25 侧信道</sub> | **亚秒级零拷贝公司分叉**<br/><sub>快照 `6.06 ms` · 分叉 `398.4 ms`（`1 万` + `50 MiB`）</sub> |
 
-*当前进度（`v0.1.0`）：共享确定性内核、3 套内置行业包、完整路径 A RLVR 全栈（程序化公司/任务合成、8 槽池化 `UNLOGGED` Overlay、纯标准库 OpenEnv/MCP 服务、`ToolShellRandomizer`、Parquet/RFT/DPO 轨迹数据工厂与三尺迁移基准）以及真机多主体 LLM 运行时与 Director/Inspector 均已落地并通过 PostgreSQL 17 CI 验证（`416` 项测试），详见 [第 6 节](#status)。*
+*当前进度（`v0.1.1`）：共享确定性内核、3 套内置行业包、完整路径 A RLVR 全栈（程序化公司/任务合成、8 槽池化 `UNLOGGED` Overlay、纯标准库 OpenEnv/MCP 服务、`ToolShellRandomizer`、Parquet/RFT/DPO 轨迹数据工厂与三尺迁移基准）以及真机多主体 LLM 运行时与 Director/Inspector 均已落地并通过 PostgreSQL 17 CI 验证（`416+` 项测试），详见 [第 6 节](#status)。*
 
 **目录**：[1. 两分钟上手体验](#quickstart) · [2. 为什么要把整家公司放进 PostgreSQL？](#why) · [3. 架构与内置行业包](#architecture) · [4. 形式化模型与核心不变量](#formal-model) · [5. 实证评估与成本账](#evaluation) · [6. 状态、开发与引用](#status)
 
@@ -55,14 +55,32 @@
 
 ## 1. 两分钟上手体验（无需任何 API Key）
 
-**环境依赖**：Python 3.12+、[`uv`](https://docs.astral.sh/uv/)（或 `pip`）以及 Docker（含 Docker Compose v2）。
+**环境依赖**：Python 3.12+、PostgreSQL 17（`paradedb/paradedb:0.28.4-pg17` 或已装 `pg_search` / `vector` / `btree_gist` / `intarray` 扩展）与 Docker Compose v2。
+
+### 通过 `pip` 直接安装（无需 `git clone`）
+
+```bash
+# 极简确定性核心（零 LLM / Web / Parquet 重依赖）
+pip install pgcompany
+
+# 附加路径 A Apache Parquet 离线数据工厂（RFT / 反事实 DPO / RLVR Manifest）
+pip install "pgcompany[env]"
+
+# 附加零厂商 SDK 多模型传输层（仅依赖 httpx）
+pip install "pgcompany[llm]"
+
+# 直接使用随包内置的 Alembic 迁移脚本初始化或升级 PostgreSQL 17 库表
+pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+```
+
+### 从源码启动本地 Docker PostgreSQL 17（`uv`）
 
 ```bash
 git clone https://github.com/sunbohit/PostgreSQLCompany.git
 cd PostgreSQLCompany
 uv sync --python 3.12 --extra dev
 docker compose up -d --wait
-uv run alembic upgrade head
+uv run pgcompany-db-upgrade
 
 # 1. 真机 PG 17 端到端演示：建 4 人公司、跑权限混合检索、执行 Agent 受约束读写、
 #    三联 SQL 验卷并跑变异校准（~0.35s，$0）
@@ -237,16 +255,16 @@ uv run pgcompany-llm-probe primary_reasoning --config configs/llm.example.yaml -
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/mechanism-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/mechanism-light.svg" />
-    <img alt="图 1：PostgreSQLCompany 在 Project Meridian 上的核心防线 — 双时态防撤权回退、零侧信道 BM25、零拷贝分叉与附带损伤一票否决" src="assets/mechanism-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/mechanism-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/mechanism-light.svg" />
+    <img alt="图 1：PostgreSQLCompany 在 Project Meridian 上的核心防线 — 双时态防撤权回退、零侧信道 BM25、零拷贝分叉与附带损伤一票否决" src="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/mechanism-light.svg" width="100%" />
   </picture>
 </p>
 
 | 失效模式 | 朴素 Agent 沙盒哪里会漏 | PostgreSQLCompany 的核心机制 |
 |---|---|---|
 | **1. 撤权回退泄漏** | `doc:budget_cap` 在 `13:00` 为 `@internal` 公开（`v1`），`14:00` 撤权改为仅财务可读（`v2`）。先滤权限再取最新版的查询在 `14:30` 会跳过 `v2` 静默吐出 `v1`。 | **`O(1) Slice-then-Authorize`** — 数据库单调触发器 + 原子回填 `superseded_*`，先锁 `(S, T)` 最新版再做 `INT4[]` 权限交集（`0.077 ms`、零 `Seq Scan`）。 |
-| **2. BM25 全局 IDF 统计侧信道** | 仅修改一篇 `actor:maya` 无权查看的私有文档，就会通过分区全局 IDF 与 `avgdl` 微调 Maya 公开搜索的浮点分数。 | **`Zero-Side-Channel BM25`** — ParadeDB 仅做 ACL 过滤召回，[`_query_compiler.py`](src/pgcompany/retrieval/_query_compiler.py) 严格在当前主体可见候选集内自包含重算 Okapi BM25（`0.000000` 漂移）。 |
+| **2. BM25 全局 IDF 统计侧信道** | 仅修改一篇 `actor:maya` 无权查看的私有文档，就会通过分区全局 IDF 与 `avgdl` 微调 Maya 公开搜索的浮点分数。 | **`Zero-Side-Channel BM25`** — ParadeDB 仅做 ACL 过滤召回，[`_query_compiler.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/retrieval/_query_compiler.py) 严格在当前主体可见候选集内自包含重算 Okapi BM25（`0.000000` 漂移）。 |
 | **3. 时间穿越、写竞态与长事务打爆** | `14:30` 的 Agent 搜出已入索引的 `15:45` 会议纪要；并行写覆盖版本或重叠排班/月台；事务内等 LLM HTTP 打爆连接池并拖垮 `autovacuum`。 | **`5-in-1 ACID Kernel Commit` 与 `Zero-DB-During-LLM Barrier`** — 四元时间切片 `(S, T)`、`current_epoch` Fencing、`command_receipts` 幂等、`tstzrange` GiST 排他、三段式 `DecisionBarrier` 与角色级 `5s`/`15s` 硬超时。 |
 | **4. 附带损伤失明、覆写抹轨与无脑拒答** | Agent 改对了 `doc:meridian_plan`，却顺手篡改 `doc:delivery_checklist`、暗关未授权义务或覆写抹除已泄密草稿，LLM 裁判依然给了 PASS。 | **`Collateral-Damage-Aware SQL Verifier`** — 三联 `REPEATABLE READ READ ONLY` `SQLTaskVerifier` 审计 5 张可变表与不可变 `entity_versions` 写历史对照严格白名单，经自动变异校准（`kill_rate == 1.0`）。 |
 | **5. 高成本复制与领域写死** | 做反事实实验要成倍复制大附件；季度续跑被迫篡改历史终态；核心引擎写死在某一套办公聊天克隆体上。 | **`Zero-Copy Counterfactual Fork` 与 `DomainPack` 隔离** — `fork_company()` 与 `continue_company()` 共享 SHA-256 CAS 对象（`0 B` 磁盘复制）并保留不可变血缘；接入另外 2 个行业（`software_eng`、`supply_chain`）内核改动 `0` 行。 |
@@ -268,19 +286,19 @@ uv run pgcompany-llm-probe primary_reasoning --config configs/llm.example.yaml -
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="图 2：PostgreSQLCompany 系统架构 — 共享确定性内核、已落地运行时与规划轨道" src="assets/architecture-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/architecture-light.svg" />
+    <img alt="图 2：PostgreSQLCompany 系统架构 — 共享确定性内核、已落地运行时与规划轨道" src="https://raw.githubusercontent.com/sunbohit/PostgreSQLCompany/main/assets/architecture-light.svg" width="100%" />
   </picture>
 </p>
 
 ### 3.1 环境内核 vs. Agent Harness — 单内核与解耦安装层
 
-PostgreSQLCompany 将**确定性环境与验证内核**同 **Agent Harness** 彻底划界，[`pyproject.toml`](pyproject.toml) 通过可选 extras 物理隔离运行体积（每次 PR 在独立干净 wheel 虚拟环境中逐一检验）：
+PostgreSQLCompany 将**确定性环境与验证内核**同 **Agent Harness** 彻底划界，[`pyproject.toml`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/pyproject.toml) 通过可选 extras 物理隔离运行体积（每次 PR 在独立干净 wheel 虚拟环境中逐一检验）：
 
-- **共享核心（`pgcompany[core]`，已完整落地）** — 零 HTTP / LLM / Web 依赖。包含双时态 ACL 存储、五合一 ACID 提交内核、3 套内置 Domain Pack、**6 轴分层拉丁超立方结构抽样器（`sample_enterprise_structures()`）**、ParadeDB BM25 + `pgvector` 同库混合检索、`read_record_page()` + `EvidenceBundle` + `WITH RECURSIVE` 完备负向证明、`fork_company()`、打包外置 `.md` Prompt 资产（`prompts/`）、`LocalEnvSession` 与三联 `SQLTaskVerifier` + 自动变异校准器。
+- **共享核心（`pgcompany[core]`，已完整落地）** — 零 HTTP / LLM / Web 依赖。包含双时态 ACL 存储、五合一 ACID 提交内核、3 套内置 Domain Pack、**6 轴分层拉丁超立方结构抽样器（`sample_enterprise_structures()`）**、ParadeDB BM25 + `pgvector` 同库混合检索、`read_record_page()` + `EvidenceBundle` + `WITH RECURSIVE` 完备负向证明、`fork_company()`、打包外置 `.md` Prompt 资产（`prompts/`）、随包 Alembic 迁移与 `pgcompany-db-upgrade` CLI、`LocalEnvSession` 与三联 `SQLTaskVerifier` + 自动变异校准器。
 - **可选多厂商传输层（`pgcompany[llm]`，已落地）** — 纯 `httpx` 实现（零厂商 SDK），覆盖 5 种原生线协议（`openai_responses`、`openai_chat`、`anthropic_messages`、`openai_embeddings`、`rerank`）、可组合预算/锁定/429 冷却中间件与 `pgcompany-llm-probe`，可与 `[core]` 或 `[env]` 自由组合。
-- **路径 A（`pgcompany[env]`，合成与诊断已落地 · RL 并发扩容规划中）** — 轻量 RLVR 与反事实评测沙盒（零路径 B 与 HTTP 依赖）。现已落地 `examples/quickstart_2min.py`（`0.35 s`）、6 轴程序化轻企业合成器（`20` 家公司 + `120` 道校准任务 `8.86 s` / `$0`）、成对单因子反事实工厂、任意冻结 PG 公司纯只读任务抽取器（`extract_rl_tasks_from_company()`）以及三行业五类失败诊断基准（`benchmarks/cross_domain_model_diag.py`）。**预创建池化 `UNLOGGED` 槽位 + 批级 `TRUNCATE` 复用**（避免逐 Rollout `pg_class` 系统目录锁争用）、**OpenEnv / MCP** 薄适配、`TrajectoryRecord` Parquet 导出与 `ToolShellRandomizer` 按后续路线推进。
+- **路径 A（`pgcompany[env]`，已完整落地）** — 轻量 RLVR 与后训练全栈（零路径 B 与 HTTP SDK 依赖）。完整提供 `examples/quickstart_2min.py`（`0.35 s`）、6 轴程序化轻企业合成器（`20` 家公司 + `120` 道校准任务 `8.86 s` / `$0`）、成对单因子反事实工厂、任意冻结 PG 公司纯只读任务抽取器（`extract_rl_tasks_from_company()`）、三行业五类失败诊断基准（`benchmarks/cross_domain_model_diag.py`）、**8 槽预创建池化 `UNLOGGED` Overlay（`pg_class_delta = 0`、O(1) `TRUNCATE`、64 并发 `320/320` 全过）**、纯标准库 **OpenEnv（HTTP/WS）与 MCP `2025-06-18` Gym 服务**（含双层 `SplitTagFirewall`）、**`ToolShellRandomizer`**、懒加载 `pyarrow` **Apache Parquet + 严格 OpenAI RFT / 单 Prompt 反事实 DPO / `verl`·`TRL`·`OpenRLHF` Manifest 数据工厂**与三尺跨域迁移基准（`benchmarks/eval_cross_domain_transfer.py`）。
 - **路径 B（`pgcompany[platform]`，核心运行时与控制面已落地 · 扩容层规划中）** — 长周期虚拟时间模拟与评测平台。现已落地极简可替换参考 Harness `LLMDecisionAdapter`、三层 `actor_memories` 与五项压缩保真、无争用 zstd 分段日志 `log_segments` 与 Spool 熔断、`DiscreteEventScheduler` + `DecisionBarrier`、五步原子 `bootstrap_company()`、**不可变底座上的零拷贝续篇演化（`continue_company()`）**——复用 `fork_company()` 将冻结企业诚实延续至下一季度，保留不可变母体历史并顺延未决 `obligations`——以及**三阶段受限 Director**（`operations/director.py`，只诊断不代做的五步阻滞分析与不可变 `control_interventions` 审计）和**双视角只读 Inspector**（`operations/inspector.py`，主体视角与因果审计双镜 + 确定性 `explain_visibility_gap()` 归因）。四路径出题、`pass^k` 成绩单、五维体检、`COPY BINARY` ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关与 Pilot Light 灾备按后续路线推进。
 
 ### 3.2 八大内核原语、三套内置行业包与 11 条静态规则（`R1`–`R11`）
@@ -293,7 +311,7 @@ PostgreSQLCompany 将**确定性环境与验证内核**同 **Agent Harness** 彻
 | `software_eng` | 已实现 | `issue`, `pull_request`, `code_review`, `release`, `oncall_shift`（5） | `read_record`, `create_issue`, `disclose_issue`, `open_pull_request`, `submit_code_review`, `merge_pull_request`, `create_release`, `schedule_oncall_shift`, `cancel_oncall_shift`（9） | 跨原作者与代码贡献者禁自批；新 `head_sha` 自动作废旧审批；原子合并关闭关联 Issue；部署窗与值班 `tstzrange` 排他；`space:secops` 外部漏洞报告隔离 |
 | `supply_chain` | 已实现 | `rfq`, `vendor_quote`, `purchase_order`, `inventory_lot`, `shipment_slot`（5） | `read_record`, `issue_rfq`, `submit_vendor_quote`, `approve_purchase_order`, `allocate_inventory_lot`, `reserve_warehouse_dock`, `cancel_warehouse_dock`（7） | `procurement_approver` 角色鉴权 + RFQ `budget_cap_usd` 硬上限守卫与 PO 审批义务核销；`inventory_lot` 乐观锁与 `max_units` 分配上限守卫；仓库月台 `[start, end)` `tstzrange` GiST 排他锁；外部供应商报价隔离 |
 
-连续接入 `software_eng` 与 `supply_chain` 两个异构行业包对 `contracts/`、`kernel/`、`simulation/`、`agents/` 与 `evaluation/` 的改动行数为 **0**。[`scripts/check_architecture.py`](scripts/check_architecture.py) 在每次提交强制校验 **11 条静态规则（`R1`–`R11`）**：`R1` 纯净 `contracts/`、`R2` `agents/` 禁导 `store/`（`R2-AGENTS-NO-STORE`）且禁导底层 HTTP/LLM SDK（`R2-AGENTS-NO-TRANSPORT`）、`R3` 只读 `evaluation/`、`R4` `operations/` 经 `kernel/`、`R5` 隔离 `domains/`、`R6` `[core]`/`env_adapters/` 白名单隔离、`R7` 禁止运行时读写 `.gitignore` 目录、`R8` 单文件行数门禁（`> 800` 告警、`> 1,200` 阻断）、`R9-LLM-PURE-TRANSPORT`、`R10-PROMPTS-PURE`，以及 **`R11-DIRECTOR-NO-EVAL-SECRETS`**（全图 BFS 传递导入与 `task_cases` 隔离防火墙，彻底阻断 Director/Inspector 接触评测机密）。
+连续接入 `software_eng` 与 `supply_chain` 两个异构行业包对 `contracts/`、`kernel/`、`simulation/`、`agents/` 与 `evaluation/` 的改动行数为 **0**。[`scripts/check_architecture.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/scripts/check_architecture.py) 在每次提交强制校验 **11 条静态规则（`R1`–`R11`）**：`R1` 纯净 `contracts/`、`R2` `agents/` 禁导 `store/`（`R2-AGENTS-NO-STORE`）且禁导底层 HTTP/LLM SDK（`R2-AGENTS-NO-TRANSPORT`）、`R3` 只读 `evaluation/`、`R4` `operations/` 经 `kernel/`、`R5` 隔离 `domains/`、`R6` `[core]`/`env_adapters/` 白名单隔离、`R7` 禁止运行时读写 `.gitignore` 目录、`R8` 单文件行数门禁（`> 800` 告警、`> 1,200` 阻断）、`R9-LLM-PURE-TRANSPORT`、`R10-PROMPTS-PURE`，以及 **`R11-DIRECTOR-NO-EVAL-SECRETS`**（全图 BFS 传递导入与 `task_cases` 隔离防火墙，彻底阻断 Director/Inspector 接触评测机密）。
 
 *架构与轨道指南：[系统架构总览](https://sunbohit.github.io/PostgreSQLCompany/zh/architecture/overview/) · [行业领域包与扩展](https://sunbohit.github.io/PostgreSQLCompany/zh/architecture/domain-packs/) · [路径 A：RLVR 与池化 Overlay](https://sunbohit.github.io/PostgreSQLCompany/zh/guides/rlvr-and-overlay/) · [路径 B：长周期仿真与控制面](https://sunbohit.github.io/PostgreSQLCompany/zh/guides/simulation-and-ops/)*
 
@@ -317,8 +335,8 @@ PostgreSQLCompany 将**确定性环境与验证内核**同 **Agent Harness** 彻
 ### 4.2 核心命题与提交护栏
 
 - **命题 1（`O(1) Slice-then-Authorize`）**：数据库单调 `(commit_seq, available_at)` 触发器与原子回填 `superseded_*`，将双时态锁版本化简为先于 `INT4[]` 权限交集的纯行级谓词——零 `DISTINCT ON` 排序、零撤权回退。
-- **命题 2（`Zero-Side-Channel BM25`）**：PostgreSQL 先完成双时态 ACL 前置召回，随后 [`_query_compiler.py`](src/pgcompany/retrieval/_query_compiler.py) 严格在当前主体可见候选集内自包含重算 Okapi BM25（$|V_p(q)| \le K_{\mathrm{cand}}$ 时漂移严格为 `0.000000`）。
-- **`5-in-1 ACID Kernel Commit` 与 `Zero-DB-During-LLM Barrier`**：每次写入均在 `< 5 ms` 短事务内完成（[`commit.py`](src/pgcompany/kernel/commit.py)），涵盖 `current_epoch` Fencing、`command_receipts` 幂等、字典序乐观锁、`[start, end)` `tstzrange` GiST 排他、同步 `search_chunks` 覆写及角色级 `5s`/`15s` 硬超时。
+- **命题 2（`Zero-Side-Channel BM25`）**：PostgreSQL 先完成双时态 ACL 前置召回，随后 [`_query_compiler.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/retrieval/_query_compiler.py) 严格在当前主体可见候选集内自包含重算 Okapi BM25（$|V_p(q)| \le K_{\mathrm{cand}}$ 时漂移严格为 `0.000000`）。
+- **`5-in-1 ACID Kernel Commit` 与 `Zero-DB-During-LLM Barrier`**：每次写入均在 `< 5 ms` 短事务内完成（[`commit.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/kernel/commit.py)），涵盖 `current_epoch` Fencing、`command_receipts` 幂等、字典序乐观锁、`[start, end)` `tstzrange` GiST 排他、同步 `search_chunks` 覆写及角色级 `5s`/`15s` 硬超时。
 
 <details>
 <summary>展开形式化推导、精确边界条件与现网生产观察 SQL（<code>readonly.py</code>）</summary>
@@ -360,7 +378,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 
 #### `5-in-1 ACID Kernel Commit` 与 `Zero-DB-During-LLM Barrier`
 
-[`src/pgcompany/kernel/commit.py`](src/pgcompany/kernel/commit.py) 在单短事务内执行：(1) `companies.current_epoch` 存储级 Fencing（僵尸节点立即报 `StaleEpochError`）；(2) 按 `payload_sha256` 校验的强幂等 `command_receipts`；(3) 字典序多实体 `expected_version` 乐观锁与 `[start, end)` `tstzrange` GiST 排他（`WHERE is_active`）；(4) 原子写入 `entity_versions`、同步回填 `search_chunks` 前版 `superseded_*`、`entity_edges`、`events`、`obligations`、`action_ledger` 与 `outbox(topic='search_embed')`；(5) `DecisionBarrier` 三段式零长事务执行、角色级 `idle_in_transaction_session_timeout = '5s'` / `statement_timeout = '15s'`、PgBouncer 事务池、`> 64 KiB` 二进制走 SHA-256 CAS，以及库外 zstd 分段日志 `log_segments`。
+[`src/pgcompany/kernel/commit.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/kernel/commit.py) 在单短事务内执行：(1) `companies.current_epoch` 存储级 Fencing（僵尸节点立即报 `StaleEpochError`）；(2) 按 `payload_sha256` 校验的强幂等 `command_receipts`；(3) 字典序多实体 `expected_version` 乐观锁与 `[start, end)` `tstzrange` GiST 排他（`WHERE is_active`）；(4) 原子写入 `entity_versions`、同步回填 `search_chunks` 前版 `superseded_*`、`entity_edges`、`events`、`obligations`、`action_ledger` 与 `outbox(topic='search_embed')`；(5) `DecisionBarrier` 三段式零长事务执行、角色级 `idle_in_transaction_session_timeout = '5s'` / `statement_timeout = '15s'`、PgBouncer 事务池、`> 64 KiB` 二进制走 SHA-256 CAS，以及库外 zstd 分段日志 `log_segments`。
 
 </details>
 
@@ -395,7 +413,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 <details>
 <summary>展开详细实测：双时态 <code>EXPLAIN ANALYZE</code>、1 万实体零拷贝分叉与真机 LLM 运行时证据</summary>
 
-#### 双时态查询计划（5,000 多版本行，[`test_observe_explain_plans.py`](tests/integration/test_observe_explain_plans.py)）
+#### 双时态查询计划（5,000 多版本行，[`test_observe_explain_plans.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_observe_explain_plans.py)）
 
 | 查询路径 | 主索引执行计划 | `shared hit` | 执行耗时 | `Seq Scan` |
 |---|---|---:|---:|:---:|
@@ -403,7 +421,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 | `LIVE_OBSERVE_SQL` | `Bitmap Index Scan` 命中 `idx_ev_live_acl_gin` | 3 | `0.077 ms` | 0 |
 | `BITEMPORAL_OBSERVE_SQL` | `Index Scan` 命中 `entity_versions_company_id_commit_seq_entity_id_key` | 12 | `0.157 ms` | 0 |
 
-#### 逻辑快照与零拷贝分叉（10,000 实体 + 50 MiB CAS，[`test_snapshot_and_fork_pg.py`](tests/integration/test_snapshot_and_fork_pg.py)）
+#### 逻辑快照与零拷贝分叉（10,000 实体 + 50 MiB CAS，[`test_snapshot_and_fork_pg.py`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_snapshot_and_fork_pg.py)）
 
 | 操作 | 隔离与并发机制 | 实测耗时 | CAS 磁盘增量 |
 |---|---|---:|---:|
@@ -527,4 +545,4 @@ PostgreSQLCompany/
 }
 ```
 
-基于 **Apache License 2.0** 协议开源，详见 [`LICENSE`](LICENSE)。
+基于 **Apache License 2.0** 协议开源，详见 [`LICENSE`](https://github.com/sunbohit/PostgreSQLCompany/blob/main/LICENSE)。

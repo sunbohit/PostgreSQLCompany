@@ -1,0 +1,152 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      skip_existing_testpypi:
+        description: "Skip TestPyPI upload if this version already exists on TestPyPI"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  UV_EXCLUDE_NEWER: "2026-12-30T23:59:59Z"
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Verify version matches tag (when triggered by v* tag)
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          init_text = Path("src/pgcompany/__init__.py").read_text(encoding="utf-8")
+          assert f'__version__ = "{pyproject_ver}"' in init_text, (
+              f"src/pgcompany/__init__.py does not match pyproject.toml version {pyproject_ver}"
+          )
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref.removeprefix("refs/tags/v")
+              assert tag_ver == pyproject_ver, (
+                  f"Git tag v{tag_ver} does not match pyproject.toml version {pyproject_ver}"
+              )
+          print(f"Version consistency verified: {pyproject_ver} (ref={ref})")
+          PY
+
+      - name: Build wheel and sdist with uv build
+        run: uv build --out-dir dist
+
+      - name: Audit wheel/sdist & run out-of-repo PEP 561 + CLI smoke test
+        run: |
+          python3 - <<'PY'
+          import re
+          import tarfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          whl = next(Path("dist").glob(f"pgcompany-{ver}-*.whl"))
+          sdist = next(Path("dist").glob(f"pgcompany-{ver}.tar.gz"))
+          forbidden = ("plans/", "reports/", "internal-docs/", "papers/", "tests/", ".env", ".git/")
+
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+              assert "pgcompany/py.typed" in names
+              assert "pgcompany/_migrations/env.py" in names
+              migs = [n for n in names if n.startswith("pgcompany/_migrations/versions/") and n.endswith(".py")]
+              assert len(migs) >= 11
+              for n in names:
+                  assert "__pycache__/" not in n and not n.endswith((".pyc", ".pyo"))
+                  for bad in forbidden:
+                      assert not n.startswith(bad) and f"/{bad}" not in n
+              meta = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
+              readme_body = meta.split("\n\n", 1)[1]
+              rel_hits = re.findall(r'(?:src|srcset|href)="[^h#][^"]*"|\]\([^h#][^)]*\)', readme_body)
+              assert not rel_hits, f"Relative URLs in PyPI README: {rel_hits[:5]}"
+
+          with tarfile.open(sdist, "r:gz") as tf:
+              snames = [m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name]
+              assert "src/pgcompany/py.typed" in snames
+              for n in snames:
+                  assert "__pycache__/" not in n and not n.endswith((".pyc", ".pyo"))
+                  for bad in forbidden:
+                      assert not n.startswith(bad)
+          print(f"Release audit passed for pgcompany=={ver}: {whl.name}, {sdist.name}")
+          PY
+          WHEEL_ABS="$(realpath dist/pgcompany-*.whl)"
+          SMOKE_DIR="$(mktemp -d)"
+          uv venv --python 3.12 "$SMOKE_DIR/venv"
+          uv pip install --python "$SMOKE_DIR/venv/bin/python" "$WHEEL_ABS" mypy==1.20.2
+          (
+            cd "$SMOKE_DIR"
+            "$SMOKE_DIR/venv/bin/pgcompany-db-upgrade" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/pgcompany-db-upgrade" heads
+            "$SMOKE_DIR/venv/bin/pgcompany-config-migrate" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/pgcompany-llm-probe" --help >/dev/null
+            printf 'import pgcompany\nfrom pgcompany.evaluation import SQLTaskVerifier\n_v: str = pgcompany.__version__\n' > "$SMOKE_DIR/consumer.py"
+            "$SMOKE_DIR/venv/bin/mypy" --strict "$SMOKE_DIR/consumer.py"
+          )
+          rm -rf "$SMOKE_DIR"
+
+      - name: Upload verified release distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+          retention-days: 30
+
+  publish-testpypi:
+    name: Publish to TestPyPI (OIDC)
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/pgcompany
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+      - name: Publish distributions to TestPyPI via Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: ${{ inputs.skip_existing_testpypi == true }}
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC + Manual Approval)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-and-verify, publish-testpypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pgcompany
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+      - name: Publish distributions to PyPI via Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1

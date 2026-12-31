@@ -1,6 +1,6 @@
 """Compact ``INT4[]`` ACL registry, bitemporal group snapshots, visibility receipts & revocation.
 
-Implements the frozen OQ-01 contract (TC-07):
+Revocation and visibility invariants:
 - Dynamic containers store their ``acl_token_id`` on entities; membership changes update
   ``principal_token_sets`` without rewriting historical entities.
 - Mail groups expand recursively at send time (``freeze_mail_group_recipient_tokens``) and

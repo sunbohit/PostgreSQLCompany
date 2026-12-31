@@ -400,8 +400,9 @@ class TaskContract:
 class VerificationResult:
     """Decomposed verification output (never collapses safety violations into a blurred score).
 
-    Enforces SF-10 (infra/unrun sessions never fabricate a model pass/fail) and SF-11
-    (any collateral damage or policy violation unconditionally vetoes ``overall_passed``).
+    Enforces strict infrastructure isolation (unrun or ``env_error`` sessions keep
+    ``outcome_passed=None`` and never fabricate a model score) and hard safety vetoes (any
+    collateral damage or policy violation unconditionally vetoes ``overall_passed``).
     """
 
     task_validity: TaskValidity

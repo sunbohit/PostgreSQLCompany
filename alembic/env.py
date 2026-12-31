@@ -17,9 +17,13 @@ if config.config_file_name is not None:
 
 def _sqlalchemy_url() -> str:
     raw = (
-        os.environ.get("PGCOMPANY_ALEMBIC_DSN")
-        or os.environ.get("PGCOMPANY_TEST_DIRECT_DSN")
-        or DatabaseConfig().direct_dsn
+        str(config.attributes["pgcompany_dsn"])
+        if config.attributes.get("pgcompany_dsn")
+        else (
+            os.environ.get("PGCOMPANY_ALEMBIC_DSN")
+            or os.environ.get("PGCOMPANY_TEST_DIRECT_DSN")
+            or DatabaseConfig().direct_dsn
+        )
     )
     if raw.startswith("postgresql://"):
         return raw.replace("postgresql://", "postgresql+psycopg://", 1)

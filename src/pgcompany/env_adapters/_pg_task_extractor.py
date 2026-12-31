@@ -178,7 +178,7 @@ def extract_rl_tasks_from_company(
                    required_artifact, obligation_kind, state
               FROM obligations
              WHERE company_id = %s
-               AND state IN ('open', 'in_progress')
+               AND state IN ('open', 'waiting')
                AND obligation_kind <> 'routine'
              ORDER BY obligation_id ASC
             """,
