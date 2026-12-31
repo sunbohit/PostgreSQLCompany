@@ -675,7 +675,8 @@ def build_evidence_bundle(
     """Freeze an immutable, hash-bound ``EvidenceBundle`` at ``(W, P, S, T, policy_version)``."""
     if branch is not None and branch.is_isolated:
         raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) EvidenceBundle is reserved for TC-P1."
+            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for EvidenceBundle; "
+            "query the frozen base snapshot or materialize via fork_company()."
         )
     if as_of.tzinfo is None:
         raise ValueError("build_evidence_bundle() requires timezone-aware as_of")

@@ -75,7 +75,8 @@ def _validate_common_args(
 ) -> None:
     if branch is not None and branch.is_isolated:
         raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) completeness check is reserved for TC-P1."
+            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for completeness check; "
+            "query the frozen base snapshot or materialize via fork_company()."
         )
     if type(snapshot_seq) is not int or snapshot_seq < 0:
         raise ValueError("snapshot_seq must be a non-negative int")

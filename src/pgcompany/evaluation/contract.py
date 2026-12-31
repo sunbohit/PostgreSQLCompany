@@ -122,7 +122,8 @@ def audit_asker_knowledge(
     """
     if branch is not None and branch.is_isolated:
         raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) asker audit is reserved for TC-P1."
+            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for asker audit; "
+            "query the frozen base snapshot or materialize via fork_company()."
         )
 
     asker_id = contract.effective_asker_id

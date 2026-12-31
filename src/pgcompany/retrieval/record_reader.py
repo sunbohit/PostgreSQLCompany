@@ -267,7 +267,8 @@ def read_record_page(
     """Read a short record in full or a positioned slice of a long record through ``observe()``."""
     if branch is not None and branch.is_isolated:
         raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) record_reader is reserved for TC-P1."
+            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for record_reader; "
+            "query the frozen base snapshot or materialize via fork_company()."
         )
 
     def _run(c: psycopg.Connection[Any]) -> RecordPage:
@@ -335,7 +336,8 @@ def read_record_spans(
     """Read multiple character-offset segments in one snapshot with merged ``ReadCoverage``."""
     if branch is not None and branch.is_isolated:
         raise UnsupportedBranchError(
-            f"Isolated BranchScope ({branch.branch_id!r}) record_reader is reserved for TC-P1."
+            f"Isolated BranchScope ({branch.branch_id!r}) is not supported for record_reader; "
+            "query the frozen base snapshot or materialize via fork_company()."
         )
     if not spans:
         raise ValueError("read_record_spans() requires at least one span")
