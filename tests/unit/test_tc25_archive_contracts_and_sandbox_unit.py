@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,13 +15,23 @@ import pytest
 
 from pgcompany.contracts.archive import (
     AUTHORITATIVE_ARCHIVE_TABLES,
+    BUILTIN_DOMAIN_PACK_VERSIONS,
+    ArchiveCompatibilityError,
     ArchiveFileEntry,
     ArchiveIntegrityError,
     ArchiveSecurityError,
     BulkCopyMonotonicityError,
+    CasPackMeta,
+    EmbeddingSidecarMeta,
     EnterpriseArchiveManifest,
     validate_archive_member_path,
     validate_safe_relative_path,
+)
+from pgcompany.domains import build_default_registry
+from pgcompany.store._archive_verify import (
+    check_domain_pack_compatibility,
+    iter_remapped_rows,
+    resolve_installed_pack_versions,
 )
 from pgcompany.store._parser_sandbox import (
     BuiltinTextDocumentParser,
@@ -30,8 +41,9 @@ from pgcompany.store._parser_sandbox import (
     _read_frame,
     _worker_main,
     _write_frame,
+    get_process_rss_bytes,
 )
-from pgcompany.store.archive_importer import _iter_remapped_rows, verify_enterprise_archive
+from pgcompany.store.archive_importer import verify_enterprise_archive
 from pgcompany.store.bulk_copy import (
     HalfvecValue,
     _coerce_tstzrange,
@@ -141,6 +153,14 @@ def test_path_and_archive_member_security_whitelist() -> None:
         "docs/../../etc/passwd",
         "/etc/passwd",
         "C:/Windows/win.ini",
+        "docs/file.txt:evil_ads",
+        "setup.py ",
+        "evil.bat.",
+        "dir /note.txt",
+        "shortcut.lnk",
+        "exploit.hta",
+        "registry.reg",
+        "applet.jar",
         "docs/foo\x00bar.txt",
         "setup.py",
         "subdir/setup.py",
@@ -157,6 +177,12 @@ def test_path_and_archive_member_security_whitelist() -> None:
     for bp in bad_paths:
         with pytest.raises(ArchiveSecurityError):
             validate_archive_member_path(bp)
+
+    # Also verify BUILTIN_DOMAIN_PACK_VERSIONS stays in lockstep with build_default_registry()
+    reg = build_default_registry()
+    assert {pid: reg.get(pid).pack_version for pid in reg.list_packs()} == dict(
+        BUILTIN_DOMAIN_PACK_VERSIONS
+    )
 
 
 def test_manifest_sha256_verify_and_tamper_detection() -> None:
@@ -244,9 +270,10 @@ def test_iter_validated_entity_versions_enforces_strict_monotonicity() -> None:
     t1 = t0 + timedelta(minutes=5)
 
     good = [
-        _make_ev_row(cid, "doc:a", 1, 1, t0),
-        _make_ev_row(cid, "doc:a", 2, 3, t1),
-        _make_ev_row(cid, "doc:b", 1, 2, t0),
+        _make_ev_row(cid, "doc:a_lower", 1, 1, t0),
+        _make_ev_row(cid, "doc:a_lower", 2, 3, t1),
+        # PG en_US.utf8 orders 'doc:a_lower' < 'doc:B_upper' even though Python ASCII has 'B' < 'a'
+        _make_ev_row(cid, "doc:B_upper", 1, 2, t0),
     ]
     assert len(list(iter_validated_entity_versions(good))) == 3
 
@@ -254,11 +281,15 @@ def test_iter_validated_entity_versions_enforces_strict_monotonicity() -> None:
     with pytest.raises(BulkCopyMonotonicityError, match="starts at version=2"):
         list(iter_validated_entity_versions([_make_ev_row(cid, "doc:a", 2, 2, t1)]))
 
-    # Out-of-order entity_id
-    with pytest.raises(BulkCopyMonotonicityError, match="not sorted"):
+    # Non-contiguous / interleaved entity_id versions MUST still be rejected!
+    with pytest.raises(BulkCopyMonotonicityError, match="non-contiguous"):
         list(
             iter_validated_entity_versions(
-                [_make_ev_row(cid, "doc:z", 1, 1, t0), _make_ev_row(cid, "doc:a", 1, 2, t0)]
+                [
+                    _make_ev_row(cid, "doc:a", 1, 1, t0),
+                    _make_ev_row(cid, "doc:B", 1, 2, t0),
+                    _make_ev_row(cid, "doc:a", 2, 3, t1),
+                ]
             )
         )
 
@@ -352,7 +383,7 @@ def test_iter_remapped_rows_blocks_cross_company_row_smuggling() -> None:
     )
     with pytest.raises(ArchiveIntegrityError, match="Cross-company row smuggling"):
         list(
-            _iter_remapped_rows(
+            iter_remapped_rows(
                 "actors",
                 [smuggled_actor],
                 source_company_id=src_cid,
@@ -363,7 +394,7 @@ def test_iter_remapped_rows_blocks_cross_company_row_smuggling() -> None:
     # Also blocked even when remapped=False!
     with pytest.raises(ArchiveIntegrityError, match="Cross-company row smuggling"):
         list(
-            _iter_remapped_rows(
+            iter_remapped_rows(
                 "actors",
                 [smuggled_actor],
                 source_company_id=src_cid,
@@ -384,6 +415,12 @@ def test_bulk_copy_coercion_and_sandbox_framing_edges() -> None:
     assert rg_map is not None and rg_map.lower == t0
     rg_str = _coerce_tstzrange(f"[{t0.isoformat()},{t1.isoformat()})")
     assert rg_str is not None and rg_str.upper == t1
+    rg_empty = _coerce_tstzrange("empty")
+    assert rg_empty is not None and rg_empty.isempty
+    rg_unb_hi = _coerce_tstzrange(f"[{t0.isoformat()},)")
+    assert rg_unb_hi is not None and rg_unb_hi.lower == t0 and rg_unb_hi.upper is None
+    rg_unb_lo = _coerce_tstzrange(f"(,{t1.isoformat()}]")
+    assert rg_unb_lo is not None and rg_unb_lo.lower is None and rg_unb_lo.upper == t1
     with pytest.raises(TypeError, match="tstzrange"):
         _coerce_tstzrange(12345)
 
@@ -448,3 +485,224 @@ def test_parser_sandbox_worker_main_in_process_protocol(
     assert r_hello["ok"] is True and r_hello["parser_version"] == "builtin-text-v1"
     assert r_parse["ok"] is True and r_parse["extracted_text"] == "Hello from in-process worker"
     assert r_bogus["ok"] is False and "Unknown op" in r_bogus["error"]
+
+
+def test_p0_parser_sandbox_timeout_stderr_flood_stdout_print_and_crash_recovery() -> None:
+    """P0 #1: HungParser times out cleanly (<3.5s, 0 deadlock); 144KiB stderr & print() safe."""
+    # 1. HungParser with 0.8s timeout MUST NOT deadlock parent & MUST respawn cleanly!
+    with IsolatedParserSandbox(
+        parser_factory_spec="tests.unit._tc25_noisy_parsers:hung_parser_factory",
+        per_file_timeout_seconds=0.8,
+    ) as sb_hang:
+        t0 = time.monotonic()
+        with pytest.raises(ParserSandboxError, match="timed out"):
+            sb_hang.parse_bytes(b"slow", mime_type="text/plain", filename="hang.txt")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.5, f"HungParser kill took {elapsed:.2f}s (deadlock risk!)"
+        assert sb_hang.recycle_count >= 1
+        # Fresh worker respawns and succeeds immediately on next non-hanging file
+        ok_res = sb_hang.parse_bytes(b"recovered!", mime_type="text/plain", filename="ok.txt")
+        assert ok_res.extracted_text == "recovered!"
+        assert sb_hang.spawn_count == 2
+
+    # 2. 144 KiB stderr flood (> OS pipe buffer) completes cleanly with bounded stderr_tail!
+    with IsolatedParserSandbox(
+        parser_factory_spec="tests.unit._tc25_noisy_parsers:stderr_flood_parser_factory",
+        per_file_timeout_seconds=5.0,
+    ) as sb_err:
+        res_err = sb_err.parse_bytes(b"clean payload", mime_type="text/plain", filename="noisy.txt")
+        assert res_err.extracted_text == "clean payload"
+        assert "WARNING pdfminer" in sb_err.stderr_tail
+
+    # 3. Python print() + C-level os.write(1, ...) never corrupts binary protocol frames!
+    with IsolatedParserSandbox(
+        parser_factory_spec="tests.unit._tc25_noisy_parsers:stdout_print_parser_factory",
+        per_file_timeout_seconds=5.0,
+    ) as sb_out:
+        res_out = sb_out.parse_bytes(b"1234567890", mime_type="text/plain", filename="banner.txt")
+        assert res_out.extracted_text == "1234567890"
+    assert "PDF library banner notice" in sb_out.stderr_tail
+    assert "C-EXTENSION FD1 BANNER NOTICE" in sb_out.stderr_tail
+
+    # 4. Hard child crash (os._exit(9)) surfaces cleanly and respawns fresh worker on retry!
+    with IsolatedParserSandbox(
+        parser_factory_spec="tests.unit._tc25_noisy_parsers:crashing_parser_factory",
+        per_file_timeout_seconds=5.0,
+    ) as sb_crash:
+        with pytest.raises(ParserSandboxError, match="crashed"):
+            sb_crash.parse_bytes(b"boom", mime_type="text/plain", filename="segfault.txt")
+        res_after = sb_crash.parse_bytes(b"alive", mime_type="text/plain", filename="good.txt")
+        assert res_after.extracted_text == "alive"
+        assert sb_crash.spawn_count == 2
+
+
+def test_p1_manifest_rejects_null_parquet_rows_and_inconsistent_sidecar_or_cas() -> None:
+    """P1 #3: Parquet rows=None, missing sidecar when included=True, or CAS count drift fail."""
+    sha = "a" * 64
+    with pytest.raises(ValueError, match="non-null rows count"):
+        ArchiveFileEntry(path="tables/actors.parquet", sha256=sha, bytes=10, rows=None)
+
+    base_files = (ArchiveFileEntry(path="tables/companies.parquet", sha256=sha, bytes=10, rows=1),)
+    # embedding_sidecar.included=True without embeddings/*.parquet -> ValueError
+    with pytest.raises(ValueError, match="search_chunks_384d.parquet"):
+        EnterpriseArchiveManifest(
+            pgcompany_version="0.1.1",
+            alembic_revision="0011_overlay_truncate_lock",
+            company_id=uuid.uuid4(),
+            company_slug="bad-sidecar",
+            org_name="Bad Sidecar",
+            domain_pack="knowledge_collab",
+            domain_pack_ver="0.1.0",
+            policy_version="v1",
+            split_tag="train",
+            final_snapshot_seq=1,
+            sim_clock_utc=datetime(2026, 9, 15, 13, 0, tzinfo=UTC),
+            actor_counts={"internal": 1, "external": 0},
+            entity_version_count=0,
+            embedding_sidecar=EmbeddingSidecarMeta(included=True, chunk_count=1),
+            files=base_files,
+        )
+
+    # cas_pack.included=True with blob_count mismatch -> ValueError
+    with pytest.raises(ValueError, match="cas_pack.blob_count"):
+        EnterpriseArchiveManifest(
+            pgcompany_version="0.1.1",
+            alembic_revision="0011_overlay_truncate_lock",
+            company_id=uuid.uuid4(),
+            company_slug="bad-cas",
+            org_name="Bad CAS",
+            domain_pack="knowledge_collab",
+            domain_pack_ver="0.1.0",
+            policy_version="v1",
+            split_tag="train",
+            final_snapshot_seq=1,
+            sim_clock_utc=datetime(2026, 9, 15, 13, 0, tzinfo=UTC),
+            actor_counts={"internal": 1, "external": 0},
+            entity_version_count=0,
+            cas_pack=CasPackMeta(included=True, blob_count=2, total_bytes=100),
+            files=base_files,
+        )
+
+
+def test_archive_verify_and_sandbox_error_edge_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover fail-closed error paths in _archive_verify & _parser_sandbox (per-file >= 85%)."""
+    import io
+    import struct
+
+    # --- _archive_verify error paths ---
+    with pytest.raises(ArchiveIntegrityError, match="does not exist"):
+        verify_enterprise_archive(tmp_path / "missing_dir")
+
+    a_file = tmp_path / "not_a_dir.txt"
+    a_file.write_text("x", encoding="utf-8")
+    with pytest.raises(ArchiveSecurityError, match="real directory"):
+        verify_enterprise_archive(a_file)
+
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    with pytest.raises(ArchiveIntegrityError, match="missing required manifest.json"):
+        verify_enterprise_archive(empty_dir)
+
+    (empty_dir / "manifest.json").write_text('{"x": NaN}', encoding="utf-8")
+    with pytest.raises(ArchiveIntegrityError, match="Non-finite JSON"):
+        verify_enterprise_archive(empty_dir)
+
+    (empty_dir / "manifest.json").write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ArchiveIntegrityError, match="JSON object"):
+        verify_enterprise_archive(empty_dir)
+
+    # Size mismatch & missing file on disk & undeclared whitelisted file
+    arch_edge = tmp_path / "arch_edge"
+    m_edge = _write_minimal_fake_archive(arch_edge)
+    (arch_edge / "embeddings").mkdir()
+    (arch_edge / "embeddings/company_index_watermarks.parquet").write_bytes(b"extra")
+    with pytest.raises(ArchiveSecurityError, match="Undeclared files"):
+        verify_enterprise_archive(arch_edge)
+    (arch_edge / "embeddings/company_index_watermarks.parquet").unlink()
+
+    (arch_edge / "tables/actors.parquet").unlink()
+    with pytest.raises(ArchiveIntegrityError, match="missing from archive"):
+        verify_enterprise_archive(arch_edge)
+
+    (arch_edge / "tables/actors.parquet").write_bytes(b"wrong-length-payload-1234567890")
+    with pytest.raises(ArchiveIntegrityError, match="byte size mismatch"):
+        verify_enterprise_archive(arch_edge)
+
+    # Pack version drift policy (strict vs allow_minor_pack_version_drift)
+    assert resolve_installed_pack_versions(
+        registry=None, installed_pack_versions={"custom": "1.2.0"}
+    ) == {"custom": "1.2.0"}
+    with pytest.raises(ArchiveCompatibilityError, match="domain_pack_ver mismatch"):
+        check_domain_pack_compatibility(m_edge, pack_versions={"knowledge_collab": "0.2.0"})
+    check_domain_pack_compatibility(
+        m_edge,
+        pack_versions={"knowledge_collab": "0.2.0"},
+        allow_minor_pack_version_drift=True,
+    )
+    with pytest.raises(ArchiveCompatibilityError, match="Major domain_pack_ver"):
+        check_domain_pack_compatibility(
+            m_edge,
+            pack_versions={"knowledge_collab": "2.0.0"},
+            allow_minor_pack_version_drift=True,
+        )
+
+    # --- _parser_sandbox validation, framing, & in-process error paths ---
+    with pytest.raises(ValueError, match="max_rss_bytes"):
+        IsolatedParserSandbox(max_rss_bytes=0)
+    with pytest.raises(ValueError, match="per_file_timeout_seconds"):
+        IsolatedParserSandbox(per_file_timeout_seconds=0.0)
+    with pytest.raises(ValueError, match="max_requests_per_worker"):
+        IsolatedParserSandbox(max_requests_per_worker=0)
+
+    # Oversized frame & non-dict frame
+    with pytest.raises(ParserSandboxError, match="too large"):
+        _read_frame(io.BytesIO(struct.pack("!I", 200 * 1024 * 1024)))
+    non_dict = b"[1,2]"
+    with pytest.raises(ParserSandboxError, match="JSON object"):
+        _read_frame(io.BytesIO(struct.pack("!I", len(non_dict)) + non_dict))
+
+    # _worker_main bad factory + parse error branch in-process
+    class _FakePipe:
+        def __init__(self, b: io.BytesIO) -> None:
+            self.buffer = b
+
+    in_bad = io.BytesIO()
+    _write_frame(in_bad, {"op": "hello"})
+    in_bad.seek(0)
+    out_bad = io.BytesIO()
+    monkeypatch.setattr(sys, "stdin", _FakePipe(in_bad))
+    monkeypatch.setattr(sys, "stdout", _FakePipe(out_bad))
+    assert _worker_main(["--factory", "pgcompany.store._nonexistent:fn"]) == 1
+    out_bad.seek(0)
+    assert _read_frame(out_bad)["ok"] is False
+
+    in_perr = io.BytesIO()
+    _write_frame(in_perr, {"op": "parse", "data_b64": "!!!NOT-VALID-BASE64!!!"})
+    in_perr.seek(0)
+    out_perr = io.BytesIO()
+    monkeypatch.setattr(sys, "stdin", _FakePipe(in_perr))
+    monkeypatch.setattr(sys, "stdout", _FakePipe(out_perr))
+    assert (
+        _worker_main(["--factory", "pgcompany.store._parser_sandbox:builtin_text_parser_factory"])
+        == 0
+    )
+    out_perr.seek(0)
+    assert _read_frame(out_perr)["ok"] is False
+
+    # Linux /proc RSS parsing branch verified cross-platform via monkeypatch
+    fake_proc = tmp_path / "status"
+    fake_proc.write_text("Name:\tpython\nVmRSS:\t   10240 kB\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "linux")
+    real_open = open
+
+    def _fake_open(path: str, encoding: str = "utf-8") -> object:
+        if path == "/proc/99999/status":
+            return real_open(fake_proc, encoding=encoding)
+        return real_open(path, encoding=encoding)
+
+    monkeypatch.setattr("builtins.open", _fake_open)
+    assert get_process_rss_bytes(99999) == 10240 * 1024
+    assert get_process_rss_bytes(88888) is None

@@ -228,6 +228,19 @@ def iter_parquet_table_rows(
             yield tuple(col_lists[c_idx][r_idx] for c_idx in range(len(expected_cols)))
 
 
+def _iter_cursor_batches(
+    cur: psycopg.Cursor[Any],
+    *,
+    batch_size: int = 4_096,
+) -> Iterator[tuple[Any, ...]]:
+    """Stream rows from a psycopg cursor in ``O(batch_size)`` RAM via ``fetchmany``."""
+    while True:
+        chunk = cur.fetchmany(batch_size)
+        if not chunk:
+            break
+        yield from chunk
+
+
 def dump_company_to_archive_dir(
     conn: psycopg.Connection[Any],
     *,
@@ -242,13 +255,16 @@ def dump_company_to_archive_dir(
     pack_manifest_sha256: str | None = None,
     generation_mode: str = "simulation",
     models_used: Sequence[str] = (),
+    allow_non_terminal_lifecycle: bool = False,
+    stream_batch_size: int = 4_096,
 ) -> EnterpriseArchiveManifest:
-    """Serialize one company from PG 17 into a verified ``Plan 13`` Enterprise Archive directory.
+    """Stream one company from PG 17 into a verified ``Plan 13`` Enterprise Archive directory.
 
-    Runs strictly inside a ``SET LOCAL TRANSACTION READ ONLY`` snapshot, writing the 17
-    authoritative tables in canonical sort order (zero ``control_interventions``, zero
-    ``action_ledger``, zero ``task_cases``), optional ``embeddings/`` sidecar, optional
-    deduplicated ``cas/`` blobs, and signed ``manifest.json``.
+    Runs strictly inside a ``SET LOCAL TRANSACTION READ ONLY`` snapshot using ``O(batch)``
+    ``fetchmany()`` streaming, writing the 17 authoritative tables in canonical ``COLLATE "C"``
+    order (zero ``control_interventions``, zero ``action_ledger``, zero ``task_cases``),
+    optional ``embeddings/`` sidecar, optional deduplicated ``cas/`` blobs, and signed
+    ``manifest.json``. Refuses non-terminal companies unless ``allow_non_terminal_lifecycle=True``.
     """
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -294,12 +310,20 @@ def dump_company_to_archive_dir(
             else ("val" if cfg_json.get("split_tag") == "val" else "eval_holdout")
         )
         eff_lifecycle: Literal["finished", "stopped", "archived"]
-        if lifecycle_raw == "stopped":
+        if lifecycle_raw == "finished":
+            eff_lifecycle = "finished"
+        elif lifecycle_raw == "stopped":
             eff_lifecycle = "stopped"
         elif lifecycle_raw == "archived":
             eff_lifecycle = "archived"
-        else:
+        elif allow_non_terminal_lifecycle:
             eff_lifecycle = "finished"
+        else:
+            raise ArchiveIntegrityError(
+                f"Refusing to archive non-terminal company {company_id} in "
+                f"lifecycle_state={lifecycle_raw!r}; freeze/finish the company first or pass "
+                "allow_non_terminal_lifecycle=True explicitly"
+            )
 
         cur.execute(
             """
@@ -335,7 +359,7 @@ def dump_company_to_archive_dir(
                        AND ev.company_id = %s
                      GROUP BY b.binary_sha256, b.byte_size, b.mime_type,
                               b.storage_uri, b.created_at
-                     ORDER BY b.binary_sha256 ASC
+                     ORDER BY b.binary_sha256 COLLATE "C" ASC
                     """,
                     (company_id,),
                 )
@@ -346,24 +370,44 @@ def dump_company_to_archive_dir(
                     ),
                     (company_id,),
                 )
-            fetched = cur.fetchall()
-            if tbl == "companies" and fetched:
-                # Normalize exported lifecycle_state to terminal snapshot state
-                c_list = list(fetched[0])
-                c_list[4] = eff_lifecycle
-                fetched = [tuple(c_list)]
-            elif tbl == "blob_objects":
-                referenced_blobs = [str(r[0]).strip() for r in fetched]
-            elif tbl == "entity_versions":
-                ev_count = len(fetched)
 
             rel = f"tables/{tbl}.parquet"
-            n_rows, n_bytes, sha = write_parquet_table(out_root / rel, tbl, fetched)
+            if tbl == "companies":
+                comp_rows: list[tuple[Any, ...]] = []
+                for crow in _iter_cursor_batches(cur, batch_size=stream_batch_size):
+                    c_list = list(crow)
+                    c_list[4] = eff_lifecycle
+                    comp_rows.append(tuple(c_list))
+                n_rows, n_bytes, sha = write_parquet_table(
+                    out_root / rel, tbl, comp_rows, batch_size=stream_batch_size
+                )
+            elif tbl == "blob_objects":
+
+                def _stream_blobs() -> Iterator[tuple[Any, ...]]:
+                    for brow in _iter_cursor_batches(cur, batch_size=stream_batch_size):
+                        referenced_blobs.append(str(brow[0]).strip())
+                        yield brow
+
+                n_rows, n_bytes, sha = write_parquet_table(
+                    out_root / rel, tbl, _stream_blobs(), batch_size=stream_batch_size
+                )
+            else:
+                n_rows, n_bytes, sha = write_parquet_table(
+                    out_root / rel,
+                    tbl,
+                    _iter_cursor_batches(cur, batch_size=stream_batch_size),
+                    batch_size=stream_batch_size,
+                )
+                if tbl == "entity_versions":
+                    ev_count = n_rows
+
             file_entries.append(ArchiveFileEntry(path=rel, sha256=sha, bytes=n_bytes, rows=n_rows))
 
-        # Optional embeddings sidecar
+        # Optional embeddings sidecar (true O(batch) streaming!)
         emb_meta = EmbeddingSidecarMeta(included=False)
         if include_embeddings:
+            emb_dir = out_root / "embeddings"
+            emb_dir.mkdir(parents=True, exist_ok=True)
             cur.execute(
                 """
                 SELECT company_id, entity_id, version, chunk_ordinal, entity_type,
@@ -372,11 +416,19 @@ def dump_company_to_archive_dir(
                        char_start, char_end, title_text, chunk_text, embedding::text
                   FROM search_chunks
                  WHERE company_id = %s
-                 ORDER BY entity_id ASC, version ASC, chunk_ordinal ASC
+                 ORDER BY entity_id COLLATE "C" ASC, version ASC, chunk_ordinal ASC
                 """,
                 (company_id,),
             )
-            chunk_rows = cur.fetchall()
+            rel_sc = "embeddings/search_chunks_384d.parquet"
+            n_sc, b_sc, s_sc = write_parquet_table(
+                out_root / rel_sc,
+                "search_chunks",
+                _iter_cursor_batches(cur, batch_size=stream_batch_size),
+                batch_size=stream_batch_size,
+            )
+            file_entries.append(ArchiveFileEntry(path=rel_sc, sha256=s_sc, bytes=b_sc, rows=n_sc))
+
             cur.execute(
                 """
                 SELECT company_id, bm25_seq, embed_seq, updated_at
@@ -385,15 +437,12 @@ def dump_company_to_archive_dir(
                 """,
                 (company_id,),
             )
-            wm_rows = cur.fetchall()
-            emb_dir = out_root / "embeddings"
-            emb_dir.mkdir(parents=True, exist_ok=True)
-            rel_sc = "embeddings/search_chunks_384d.parquet"
-            n_sc, b_sc, s_sc = write_parquet_table(out_root / rel_sc, "search_chunks", chunk_rows)
-            file_entries.append(ArchiveFileEntry(path=rel_sc, sha256=s_sc, bytes=b_sc, rows=n_sc))
             rel_wm = "embeddings/company_index_watermarks.parquet"
             n_wm, b_wm, s_wm = write_parquet_table(
-                out_root / rel_wm, "company_index_watermarks", wm_rows
+                out_root / rel_wm,
+                "company_index_watermarks",
+                _iter_cursor_batches(cur, batch_size=stream_batch_size),
+                batch_size=stream_batch_size,
             )
             file_entries.append(ArchiveFileEntry(path=rel_wm, sha256=s_wm, bytes=b_wm, rows=n_wm))
             emb_meta = EmbeddingSidecarMeta(

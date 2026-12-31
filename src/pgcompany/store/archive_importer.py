@@ -8,11 +8,10 @@ immutability or monotonicity trigger.
 
 from __future__ import annotations
 
-import json
-import os
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -21,28 +20,30 @@ import psycopg
 from psycopg import sql
 
 from pgcompany.contracts.archive import (
-    ARCHIVE_TABLE_COLUMNS,
     AUTHORITATIVE_ARCHIVE_TABLES,
-    KNOWN_ALEMBIC_REVISIONS,
-    MINIMUM_ARCHIVE_ALEMBIC_REVISION,
-    ArchiveCompatibilityError,
     ArchiveFileEntry,
     ArchiveIntegrityError,
     ArchivePostImportChecks,
     ArchiveRestoreResult,
-    ArchiveSecurityError,
     BulkCopyStats,
+    DomainPackCatalog,
     EnterpriseArchiveManifest,
-    validate_archive_member_path,
 )
 from pgcompany.contracts.hashing import canonical_sha256
-from pgcompany.domains import build_default_registry
-from pgcompany.kernel.domain_pack import DomainPackRegistry
-from pgcompany.simulation.observe import observe
 from pgcompany.store import health_queries, readonly
-from pgcompany.store._archive_parquet import (
-    compute_file_sha256_and_size,
-    iter_parquet_table_rows,
+from pgcompany.store._archive_parquet import iter_parquet_table_rows
+from pgcompany.store._archive_verify import (
+    build_reservation_id_map,
+    check_alembic_compatibility,
+    check_domain_pack_compatibility,
+    remap_company_row,
+    resolve_installed_pack_versions,
+)
+from pgcompany.store._archive_verify import (
+    iter_remapped_rows as _iter_remapped_rows,
+)
+from pgcompany.store._archive_verify import (
+    verify_enterprise_archive as verify_enterprise_archive,
 )
 from pgcompany.store.bulk_copy import (
     copy_entity_versions_binary,
@@ -53,255 +54,7 @@ from pgcompany.store.bulk_copy import (
 from pgcompany.store.cas import LocalCASStore
 
 ExistingCompanyPolicy = Literal["skip", "error"]
-
-
-def _reject_non_finite(token: str) -> Any:
-    raise ArchiveIntegrityError(f"Non-finite JSON constant in manifest.json: {token!r}")
-
-
-def _scan_archive_directory_fail_closed(archive_root: Path) -> set[str]:
-    """Walk ``archive_root`` without following symlinks and whitelist every physical file."""
-    if not archive_root.exists():
-        raise ArchiveIntegrityError(f"Archive directory does not exist: {archive_root}")
-    if archive_root.is_symlink() or not archive_root.is_dir():
-        raise ArchiveSecurityError(
-            f"Archive root must be a real directory (symlinks forbidden): {archive_root}"
-        )
-    resolved_root = archive_root.resolve()
-    found_files: set[str] = set()
-
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        cur_dir = Path(dirpath)
-        for dname in dirnames:
-            dpath = cur_dir / dname
-            if dpath.is_symlink():
-                raise ArchiveSecurityError(f"Symlink directory rejected in archive: {dpath}")
-        for fname in filenames:
-            fpath = cur_dir / fname
-            if fpath.is_symlink():
-                raise ArchiveSecurityError(f"Symlink file rejected in archive: {fpath}")
-            resolved_f = fpath.resolve()
-            if not resolved_f.is_relative_to(resolved_root):
-                raise ArchiveSecurityError(f"Path escape outside archive root rejected: {fpath}")
-            rel_posix = resolved_f.relative_to(resolved_root).as_posix()
-            # Rejects executable scripts (setup.py, *.sh, etc.), forbidden tables, traversal
-            validated = validate_archive_member_path(rel_posix)
-            found_files.add(validated)
-
-    return found_files
-
-
-def verify_enterprise_archive(
-    archive_dir: str | Path,
-    *,
-    expected_manifest_sha256: str | None = None,
-) -> EnterpriseArchiveManifest:
-    """Steps 0–1: Fail-closed directory scan, ``manifest_sha256``, and per-file SHA-256 check."""
-    root = Path(archive_dir)
-    disk_files = _scan_archive_directory_fail_closed(root)
-    if "manifest.json" not in disk_files:
-        raise ArchiveIntegrityError(f"Archive missing required manifest.json: {root}")
-
-    manifest_path = root.resolve() / "manifest.json"
-    try:
-        raw_obj = json.loads(
-            manifest_path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite,
-        )
-    except ArchiveIntegrityError:
-        raise
-    except Exception as exc:
-        raise ArchiveIntegrityError(f"Failed to parse manifest.json: {exc}") from exc
-
-    if not isinstance(raw_obj, dict):
-        raise ArchiveIntegrityError("manifest.json top-level payload must be a JSON object")
-
-    # Pre-validate raw file paths before Pydantic so path traversal / scripts surface as
-    # ArchiveSecurityError cleanly.
-    raw_files = raw_obj.get("files")
-    if isinstance(raw_files, list):
-        for item in raw_files:
-            if isinstance(item, dict) and isinstance(item.get("path"), str):
-                validate_archive_member_path(item["path"])
-
-    try:
-        manifest = EnterpriseArchiveManifest.model_validate(raw_obj)
-    except ArchiveSecurityError:
-        raise
-    except Exception as exc:
-        raise ArchiveIntegrityError(f"Invalid manifest.json schema: {exc}") from exc
-
-    manifest.verify_manifest_sha256(expected_sha256=expected_manifest_sha256)
-
-    declared_paths = {e.path for e in manifest.files}
-    disk_non_manifest = disk_files - {"manifest.json"}
-    extra_on_disk = sorted(disk_non_manifest - declared_paths)
-    if extra_on_disk:
-        raise ArchiveSecurityError(
-            f"Undeclared files found inside archive directory: {extra_on_disk}"
-        )
-    missing_on_disk = sorted(declared_paths - disk_non_manifest)
-    if missing_on_disk:
-        raise ArchiveIntegrityError(
-            f"Manifest declares files missing from archive directory: {missing_on_disk}"
-        )
-
-    for tbl in AUTHORITATIVE_ARCHIVE_TABLES:
-        expected_rel = f"tables/{tbl}.parquet"
-        if expected_rel not in declared_paths:
-            raise ArchiveIntegrityError(
-                f"Archive missing mandatory authoritative table file: {expected_rel!r}"
-            )
-
-    resolved_root = root.resolve()
-    for entry in manifest.files:
-        fpath = resolved_root / entry.path
-        actual_sha, actual_size = compute_file_sha256_and_size(fpath)
-        if actual_size != entry.bytes:
-            raise ArchiveIntegrityError(
-                f"File byte size mismatch for {entry.path!r}: "
-                f"declared={entry.bytes} != actual={actual_size}"
-            )
-        if actual_sha != entry.sha256:
-            raise ArchiveIntegrityError(
-                f"SHA-256 tamper detected for {entry.path!r}: "
-                f"declared={entry.sha256} != actual={actual_sha}"
-            )
-
-    return manifest
-
-
-def _check_alembic_compatibility(
-    cur: psycopg.Cursor[Any],
-    *,
-    archive_revision: str,
-) -> None:
-    cur.execute("SELECT version_num FROM alembic_version LIMIT 1")
-    row = cur.fetchone()
-    if row is None:
-        raise ArchiveCompatibilityError("Target database has no alembic_version row")
-    db_rev = str(row[0])
-
-    if archive_revision not in KNOWN_ALEMBIC_REVISIONS:
-        raise ArchiveCompatibilityError(
-            f"Archive alembic_revision={archive_revision!r} is unknown to this pgcompany version"
-        )
-    if db_rev not in KNOWN_ALEMBIC_REVISIONS:
-        raise ArchiveCompatibilityError(
-            f"Target DB alembic_version={db_rev!r} is not in KNOWN_ALEMBIC_REVISIONS"
-        )
-    min_idx = KNOWN_ALEMBIC_REVISIONS.index(MINIMUM_ARCHIVE_ALEMBIC_REVISION)
-    arch_idx = KNOWN_ALEMBIC_REVISIONS.index(archive_revision)
-    db_idx = KNOWN_ALEMBIC_REVISIONS.index(db_rev)
-    if arch_idx < min_idx:
-        raise ArchiveCompatibilityError(
-            f"Archive revision {archive_revision!r} predates minimum supported "
-            f"{MINIMUM_ARCHIVE_ALEMBIC_REVISION!r}"
-        )
-    if arch_idx > db_idx:
-        raise ArchiveCompatibilityError(
-            f"Archive revision {archive_revision!r} is newer than target DB {db_rev!r}; "
-            "run pgcompany-db-upgrade first"
-        )
-
-
-def _check_domain_pack_compatibility(
-    manifest: EnterpriseArchiveManifest,
-    *,
-    registry: DomainPackRegistry,
-    expected_pack_manifest_sha256: str | None = None,
-    allow_minor_pack_version_drift: bool = False,
-) -> None:
-    if manifest.domain_pack not in registry.list_packs():
-        raise ArchiveCompatibilityError(
-            f"Archive domain_pack={manifest.domain_pack!r} is not registered "
-            f"(available: {list(registry.list_packs())})"
-        )
-    pack = registry.get(manifest.domain_pack)
-    if pack.pack_version != manifest.domain_pack_ver:
-        if allow_minor_pack_version_drift:
-            m_maj = manifest.domain_pack_ver.split(".", 1)[0]
-            p_maj = pack.pack_version.split(".", 1)[0]
-            if m_maj != p_maj:
-                raise ArchiveCompatibilityError(
-                    f"Major domain_pack_ver mismatch for {manifest.domain_pack!r}: "
-                    f"archive={manifest.domain_pack_ver!r} vs installed={pack.pack_version!r}"
-                )
-        else:
-            raise ArchiveCompatibilityError(
-                f"domain_pack_ver mismatch for {manifest.domain_pack!r}: "
-                f"archive={manifest.domain_pack_ver!r} vs installed={pack.pack_version!r}"
-            )
-    if expected_pack_manifest_sha256 is not None:
-        exp = expected_pack_manifest_sha256.strip().lower()
-        if manifest.pack_manifest_sha256 != exp:
-            raise ArchiveCompatibilityError(
-                f"pack_manifest_sha256 mismatch: archive={manifest.pack_manifest_sha256!r} "
-                f"!= expected={exp!r}"
-            )
-
-
-def _remap_company_row(
-    row: Sequence[Any],
-    *,
-    target_company_id: UUID,
-    manifest: EnterpriseArchiveManifest,
-    parent_exists: bool,
-) -> tuple[Any, ...]:
-    vals = list(row)
-    vals[0] = target_company_id
-    # Isolate during load; flipped to terminal state only after all 4 post-import checks pass
-    vals[4] = "initializing"
-    vals[6] = None  # lease_holder
-    vals[7] = None  # lease_expires_at
-    cfg_raw = vals[17]
-    cfg: dict[str, Any] = (
-        json.loads(cfg_raw)
-        if isinstance(cfg_raw, str)
-        else (dict(cfg_raw) if isinstance(cfg_raw, Mapping) else {})
-    )
-    cfg.setdefault("split_tag", manifest.split_tag)
-    if target_company_id != manifest.company_id:
-        cfg["archive_source_company_id"] = str(manifest.company_id)
-    old_parent = vals[13]
-    if old_parent is not None and not parent_exists:
-        cfg["archive_original_parent_company_id"] = str(old_parent)
-        vals[13] = None
-    vals[17] = cfg
-    return tuple(vals)
-
-
-def _iter_remapped_rows(
-    table_name: str,
-    rows: Iterable[tuple[Any, ...]],
-    *,
-    source_company_id: UUID,
-    target_company_id: UUID,
-    remapped: bool,
-) -> Iterator[tuple[Any, ...]]:
-    cols = ARCHIVE_TABLE_COLUMNS[table_name]
-    cid_idx = cols.index("company_id") if "company_id" in cols else -1
-    for row in rows:
-        if cid_idx >= 0:
-            raw_cid = row[cid_idx]
-            row_cid = raw_cid if isinstance(raw_cid, UUID) else UUID(str(raw_cid))
-            if row_cid != source_company_id:
-                raise ArchiveIntegrityError(
-                    f"Cross-company row smuggling detected in table {table_name!r}: "
-                    f"row company_id={row_cid} != manifest.company_id={source_company_id}"
-                )
-        if not remapped:
-            yield row
-            continue
-        vals = list(row)
-        if cid_idx >= 0:
-            vals[cid_idx] = target_company_id
-        # Remap globally-unique UUID primary keys so multiple restored copies coexist cleanly
-        if table_name == "resource_reservations":
-            vals[0] = uuid.uuid5(target_company_id, f"res:{vals[0]}")
-        elif table_name == "company_snapshots":
-            vals[0] = uuid.uuid5(target_company_id, f"snap:{vals[0]}")
-        yield tuple(vals)
+ObserveSmokeCallback = Callable[[psycopg.Connection[Any], UUID, str, int, datetime], Any]
 
 
 def _hydrate_cas_blobs(
@@ -337,13 +90,18 @@ def _run_in_txn_post_import_checks(
     loaded_sidecar: bool,
     content_sha_sample_size: int,
 ) -> tuple[ArchivePostImportChecks, str | None]:
-    # Check 1: commit_seq & exact row counts across all company-scoped authoritative tables
+    # Check 1: commit_seq, sim_clock & exact row counts across all company-scoped tables
     cur.execute(
-        "SELECT current_commit_seq FROM companies WHERE company_id = %s",
+        "SELECT current_commit_seq, sim_clock FROM companies WHERE company_id = %s",
         (company_id,),
     )
     c_row = cur.fetchone()
     commit_seq_ok = c_row is not None and int(c_row[0]) == manifest.final_snapshot_seq
+    sim_clock_ok = (
+        c_row is not None
+        and isinstance(c_row[1], datetime)
+        and abs((c_row[1].astimezone(UTC) - manifest.sim_clock_utc).total_seconds()) <= 1e-6
+    )
 
     verified_counts: dict[str, int] = {}
     row_counts_ok = True
@@ -360,7 +118,7 @@ def _run_in_txn_post_import_checks(
         cnt = int(cnt_row[0]) if cnt_row is not None else 0
         verified_counts[tbl] = cnt
         declared = file_index[f"tables/{tbl}.parquet"].rows
-        if declared is not None and cnt != declared:
+        if declared is None or cnt != declared:
             row_counts_ok = False
     if verified_counts.get("entity_versions", 0) != manifest.entity_version_count:
         row_counts_ok = False
@@ -373,8 +131,10 @@ def _run_in_txn_post_import_checks(
         sc_cnt = int(sc_row[0]) if sc_row is not None else 0
         verified_counts["search_chunks"] = sc_cnt
         declared_sc = file_index["embeddings/search_chunks_384d.parquet"].rows
-        if (declared_sc is not None and sc_cnt != declared_sc) or (
-            sc_cnt != manifest.embedding_sidecar.chunk_count
+        if (
+            declared_sc is None
+            or sc_cnt != declared_sc
+            or (sc_cnt != manifest.embedding_sidecar.chunk_count)
         ):
             row_counts_ok = False
 
@@ -384,11 +144,12 @@ def _run_in_txn_post_import_checks(
     )
     reporting_tree_acyclic = cycle_actors == 0
 
-    # Check 3: Zero dangling CAS binary_sha256 references
-    dangling_blobs, _bin_cnt, _dangling_obs, _tot_obs = (
+    # Check 3: Zero dangling CAS binary_sha256 & zero dangling obligation owner/source refs
+    dangling_blobs, _bin_cnt, dangling_obs, _tot_obs = (
         health_queries.fetch_s4_cas_and_obligation_integrity(cur, company_id=company_id)
     )
     cas_zero_dangling = dangling_blobs == 0
+    obligations_zero_dangling = dangling_obs == 0
 
     # Check 4a: Spot-check entity_versions.content_sha256 integrity
     cur.execute(
@@ -456,8 +217,10 @@ def _run_in_txn_post_import_checks(
     checks = ArchivePostImportChecks(
         row_counts_ok=row_counts_ok,
         commit_seq_ok=commit_seq_ok,
+        sim_clock_ok=sim_clock_ok,
         reporting_tree_acyclic=reporting_tree_acyclic,
         cas_zero_dangling=cas_zero_dangling,
+        obligations_zero_dangling=obligations_zero_dangling,
         content_sha_sample_ok=content_sha_ok,
         observe_smoke_ok=observe_pre_ok,
         verified_row_counts=verified_counts,
@@ -470,7 +233,8 @@ def restore_enterprise_archive(
     conn: psycopg.Connection[Any],
     archive_dir: str | Path,
     *,
-    registry: DomainPackRegistry | None = None,
+    registry: DomainPackCatalog | None = None,
+    installed_pack_versions: Mapping[str, str] | None = None,
     remap_company_id: bool = False,
     target_company_id: UUID | None = None,
     load_embeddings: bool = True,
@@ -481,17 +245,20 @@ def restore_enterprise_archive(
     expected_pack_manifest_sha256: str | None = None,
     allow_minor_pack_version_drift: bool = False,
     content_sha_sample_size: int = 16,
+    observe_smoke_fn: ObserveSmokeCallback | None = None,
 ) -> ArchiveRestoreResult:
     """Restore a ``Plan 13`` Enterprise Archive atomically into PostgreSQL 17 via ``COPY BINARY``.
 
     Follows the 6-step deterministic pipeline:
     0–1. Fail-closed directory/script/symlink scan + ``manifest_sha256`` + per-file SHA-256.
     2. ``alembic_version`` + ``DomainPack`` + ``pack_manifest_sha256`` + existing-company gate.
-    3. ``initializing`` transient isolation + topological ``COPY BINARY`` (triggers stay ON).
+    3. ``initializing`` transient isolation + topological ``COPY BINARY`` (triggers stay ON;
+       remaps reservation UUIDs across ``resource_reservations``, ``entity_versions.metadata_json``,
+       and ``sim_event_queue.payload_json`` with canonical ``content_sha256`` recomputation).
     4. Optional 384d ``search_chunks`` sidecar ``COPY BINARY`` or deterministic BM25 rebuild.
-    5. Deduplicated local CAS hydration (when ``cas_root`` & ``load_cas`` are enabled).
-    6. Four deterministic post-import checks -> atomic switch to terminal ``lifecycle_state``
-       + live ``READ ONLY`` ``observe()`` smoke verification.
+    5. Deduplicated local CAS hydration (strictly after DB commit).
+    6. Deterministic post-import checks -> atomic switch to terminal ``lifecycle_state``
+       + live ``READ ONLY`` smoke verification.
     """
     t0 = time.perf_counter()
     if type(content_sha_sample_size) is not int or content_sha_sample_size < 1:
@@ -504,10 +271,12 @@ def restore_enterprise_archive(
     manifest = verify_enterprise_archive(
         resolved_root, expected_manifest_sha256=expected_manifest_sha256
     )
-    eff_registry = registry if registry is not None else build_default_registry()
-    _check_domain_pack_compatibility(
+    pack_versions = resolve_installed_pack_versions(
+        registry=registry, installed_pack_versions=installed_pack_versions
+    )
+    check_domain_pack_compatibility(
         manifest,
-        registry=eff_registry,
+        pack_versions=pack_versions,
         expected_pack_manifest_sha256=expected_pack_manifest_sha256,
         allow_minor_pack_version_drift=allow_minor_pack_version_drift,
     )
@@ -523,6 +292,15 @@ def restore_enterprise_archive(
         remapped = False
 
     file_index = {e.path: e for e in manifest.files}
+    res_id_map: dict[str, str] = (
+        build_reservation_id_map(
+            resolved_root,
+            source_company_id=manifest.company_id,
+            target_company_id=eff_company_id,
+        )
+        if remapped
+        else {}
+    )
     copy_stats: list[BulkCopyStats] = []
     cas_restored = 0
     cas_deduped = 0
@@ -535,7 +313,7 @@ def restore_enterprise_archive(
 
     with conn.transaction(), conn.cursor() as cur:
         # Step 2: DB revision & existing-company gate
-        _check_alembic_compatibility(cur, archive_revision=manifest.alembic_revision)
+        check_alembic_compatibility(cur, archive_revision=manifest.alembic_revision)
         cur.execute(
             "SELECT lifecycle_state, current_commit_seq FROM companies WHERE company_id = %s",
             (eff_company_id,),
@@ -585,7 +363,7 @@ def restore_enterprise_archive(
             cur.execute("SELECT 1 FROM companies WHERE company_id = %s", (p_uuid,))
             parent_exists = cur.fetchone() is not None
 
-        comp_row_ready = _remap_company_row(
+        comp_row_ready = remap_company_row(
             comp_rows[0],
             target_company_id=eff_company_id,
             manifest=manifest,
@@ -597,7 +375,21 @@ def restore_enterprise_archive(
             p_path = resolved_root / f"tables/{tbl}.parquet"
             raw_stream = iter_parquet_table_rows(p_path, tbl)
             if tbl == "blob_objects":
-                b_stats, _ins, _ded = upsert_blob_objects_binary(cur, raw_stream)
+
+                def _checked_blobs(
+                    src: Iterable[tuple[Any, ...]] = raw_stream,
+                ) -> Iterator[tuple[Any, ...]]:
+                    for brow in src:
+                        if manifest.cas_pack.included:
+                            bsha = str(brow[0]).strip().lower()
+                            exp_cas = f"cas/blobs/{bsha[:2]}/{bsha[2:4]}/{bsha}"
+                            if exp_cas not in file_index:
+                                raise ArchiveIntegrityError(
+                                    f"blob_objects references {bsha} missing from cas/blobs/ pack"
+                                )
+                        yield brow
+
+                b_stats, _ins, _ded = upsert_blob_objects_binary(cur, _checked_blobs())
                 copy_stats.append(b_stats)
             elif tbl == "entity_versions":
                 remapped_ev = _iter_remapped_rows(
@@ -606,6 +398,7 @@ def restore_enterprise_archive(
                     source_company_id=manifest.company_id,
                     target_company_id=eff_company_id,
                     remapped=remapped,
+                    res_id_map=res_id_map,
                 )
                 copy_stats.append(
                     copy_entity_versions_binary(cur, remapped_ev, validate_monotonic=True)
@@ -617,6 +410,7 @@ def restore_enterprise_archive(
                     source_company_id=manifest.company_id,
                     target_company_id=eff_company_id,
                     remapped=remapped,
+                    res_id_map=res_id_map,
                 )
                 copy_stats.append(copy_table_binary(cur, tbl, remapped_stream))
 
@@ -637,12 +431,13 @@ def restore_enterprise_archive(
         )
 
         # Step 4: Retrieval layer — load 384d sidecar OR deterministically rebuild BM25 chunks
-        has_sidecar = (
-            load_embeddings
-            and manifest.embedding_sidecar.included
-            and "embeddings/search_chunks_384d.parquet" in file_index
-        )
+        has_sidecar = load_embeddings and manifest.embedding_sidecar.included
         if has_sidecar:
+            if "embeddings/search_chunks_384d.parquet" not in file_index:
+                raise ArchiveIntegrityError(
+                    "manifest.embedding_sidecar.included=True but "
+                    "embeddings/search_chunks_384d.parquet is absent"
+                )
             sc_stream = _iter_remapped_rows(
                 "search_chunks",
                 iter_parquet_table_rows(
@@ -653,27 +448,17 @@ def restore_enterprise_archive(
                 remapped=remapped,
             )
             copy_stats.append(copy_table_binary(cur, "search_chunks", sc_stream))
-            if "embeddings/company_index_watermarks.parquet" in file_index:
-                wm_stream = _iter_remapped_rows(
+            wm_stream = _iter_remapped_rows(
+                "company_index_watermarks",
+                iter_parquet_table_rows(
+                    resolved_root / "embeddings/company_index_watermarks.parquet",
                     "company_index_watermarks",
-                    iter_parquet_table_rows(
-                        resolved_root / "embeddings/company_index_watermarks.parquet",
-                        "company_index_watermarks",
-                    ),
-                    source_company_id=manifest.company_id,
-                    target_company_id=eff_company_id,
-                    remapped=remapped,
-                )
-                copy_stats.append(copy_table_binary(cur, "company_index_watermarks", wm_stream))
-            else:
-                cur.execute(
-                    """
-                    INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (company_id) DO NOTHING
-                    """,
-                    (eff_company_id, manifest.final_snapshot_seq, manifest.final_snapshot_seq),
-                )
+                ),
+                source_company_id=manifest.company_id,
+                target_company_id=eff_company_id,
+                remapped=remapped,
+            )
+            copy_stats.append(copy_table_binary(cur, "company_index_watermarks", wm_stream))
             embeddings_mode = "sidecar_384d"
         else:
             copy_stats.append(
@@ -685,7 +470,7 @@ def restore_enterprise_archive(
             )
             embeddings_mode = "rebuilt_bm25_only"
 
-        # Step 6a: Run all 4 post-import checks BEFORE flipping lifecycle_state -> terminal
+        # Step 6a: Run all post-import checks BEFORE flipping lifecycle_state -> terminal
         checks, smoke_actor = _run_in_txn_post_import_checks(
             cur,
             company_id=eff_company_id,
@@ -715,19 +500,41 @@ def restore_enterprise_archive(
             resolved_root, manifest, LocalCASStore(cas_root)
         )
 
-    # Step 6b: Live READ ONLY observe() smoke verification once outer connection is IDLE
+    # Step 6b: Live READ ONLY smoke verification once outer connection is IDLE
     if (
         smoke_actor is not None
         and conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
     ):
-        observe(
-            conn,
-            company_id=eff_company_id,
-            principal_id=smoke_actor,
-            snapshot_seq=manifest.final_snapshot_seq,
-            as_of=manifest.sim_clock_utc,
-            limit=5,
-        )
+        if observe_smoke_fn is not None:
+            observe_smoke_fn(
+                conn,
+                eff_company_id,
+                smoke_actor,
+                manifest.final_snapshot_seq,
+                manifest.sim_clock_utc,
+            )
+        else:
+            with conn.transaction(), conn.cursor() as rcur:
+                rcur.execute("SET LOCAL TRANSACTION READ ONLY")
+                frontier = readonly.fetch_company_frontier_state(
+                    rcur, company_id=eff_company_id, as_of=manifest.sim_clock_utc
+                )
+                if frontier is None:
+                    raise ArchiveIntegrityError(
+                        f"Post-commit smoke check failed: company {eff_company_id} not visible"
+                    )
+                toks = readonly.fetch_live_principal_tokens(
+                    rcur, company_id=eff_company_id, principal_id=smoke_actor
+                )
+                readonly.query_visible_entity_rows(
+                    rcur,
+                    company_id=eff_company_id,
+                    principal_tokens=toks,
+                    snapshot_seq=manifest.final_snapshot_seq,
+                    as_of=manifest.sim_clock_utc,
+                    limit=5,
+                    use_live_fast_path=True,
+                )
 
     return ArchiveRestoreResult(
         company_id=eff_company_id,

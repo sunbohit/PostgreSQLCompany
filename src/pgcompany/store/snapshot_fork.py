@@ -263,14 +263,20 @@ def _build_remapped_reservation_overrides(
         bin_sha = str(row[7]) if row[7] is not None else None
         is_del = bool(row[8])
 
+        changed = False
         raw_ids = meta.get("reservation_ids")
-        if not isinstance(raw_ids, list):
-            continue
-        remapped = [res_id_map.get(str(item), str(item)) for item in raw_ids]
-        if remapped == raw_ids:
+        if isinstance(raw_ids, list):
+            remapped = [res_id_map.get(str(item), str(item)) for item in raw_ids]
+            if remapped != raw_ids:
+                meta["reservation_ids"] = remapped
+                changed = True
+        raw_single = meta.get("reservation_id")
+        if isinstance(raw_single, str) and raw_single in res_id_map:
+            meta["reservation_id"] = res_id_map[raw_single]
+            changed = True
+        if not changed:
             continue
 
-        meta["reservation_ids"] = remapped
         new_sha = canonical_sha256(
             {
                 "entity_type": etype,

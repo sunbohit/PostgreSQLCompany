@@ -24,6 +24,7 @@ import struct
 import subprocess
 import sys
 import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -217,6 +218,8 @@ class IsolatedParserSandbox:
         self._timeout = per_file_timeout_seconds
         self._max_reqs = max_requests_per_worker
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_chunks: deque[bytes] = deque(maxlen=32)
+        self._stderr_thread: threading.Thread | None = None
         self._reqs_on_current: int = 0
         self._recycle_count: int = 0
         self._spawn_count: int = 0
@@ -240,6 +243,34 @@ class IsolatedParserSandbox:
     def current_worker_pid(self) -> int | None:
         return self._proc.pid if self._proc is not None and self._proc.poll() is None else None
 
+    @property
+    def stderr_tail(self) -> str:
+        """Return bounded recent stderr output captured from the parser child process."""
+        return b"".join(self._stderr_chunks).decode("utf-8", errors="replace")[-1024:]
+
+    def _start_stderr_drainer(self, proc: subprocess.Popen[bytes]) -> None:
+        self._stderr_chunks = deque(maxlen=32)
+        stderr_pipe = proc.stderr
+        if stderr_pipe is None:
+            self._stderr_thread = None
+            return
+        ring = self._stderr_chunks
+
+        def _drain() -> None:
+            read_chunk = getattr(stderr_pipe, "read1", stderr_pipe.read)
+            try:
+                while True:
+                    chunk = read_chunk(4096)
+                    if not chunk:
+                        break
+                    ring.append(chunk)
+            except (OSError, ValueError):
+                return
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        self._stderr_thread = t
+
     def _ensure_worker(self) -> subprocess.Popen[bytes]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
@@ -260,6 +291,7 @@ class IsolatedParserSandbox:
             env=env,
         )
         self._proc = proc
+        self._start_stderr_drainer(proc)
         self._reqs_on_current = 0
         self._spawn_count += 1
         # Handshake to confirm factory loaded & learn exact parser_version
@@ -289,43 +321,47 @@ class IsolatedParserSandbox:
         t.start()
         t.join(timeout=self._timeout)
         if t.is_alive():
-            self._kill_worker()
-            t.join(timeout=1.0)
+            # Terminate child FIRST so OS closes child stdout/stderr and wakes _io thread,
+            # join _io thread BEFORE closing pipe handles to eliminate BufferedReader deadlock!
+            self._kill_worker(io_thread=t)
+            self._recycle_count += 1
             raise ParserSandboxError(
                 f"Parser sandbox timed out after {self._timeout:.1f}s and was recycled"
             )
         if err_box:
-            stderr_tail = ""
-            if proc.stderr is not None:
-                try:
-                    proc.poll()
-                    if proc.returncode is not None:
-                        stderr_tail = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
-                except Exception:
-                    stderr_tail = ""
-            self._kill_worker()
+            self._kill_worker(io_thread=t)
+            tail = self.stderr_tail[-400:]
             raise ParserSandboxError(
-                f"Parser sandbox child crashed ({err_box[0]}): {stderr_tail}"
+                f"Parser sandbox child crashed ({err_box[0]}): {tail}"
             ) from err_box[0]
         return result_box[0]
 
-    def _kill_worker(self) -> None:
+    def _kill_worker(self, *, io_thread: threading.Thread | None = None) -> None:
         proc = self._proc
         self._proc = None
+        stderr_t = self._stderr_thread
+        self._stderr_thread = None
         if proc is None:
             return
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
+        # Step 1: Terminate/kill child process FIRST so pipes reach EOF without lock contention
         if proc.poll() is None:
             try:
                 proc.terminate()
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=1.5)
             except (OSError, subprocess.SubprocessError):
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.kill()
                     proc.wait(timeout=2.0)
+        # Step 2: Join reader threads now that child is gone and pipes have EOF
+        if io_thread is not None and io_thread.is_alive():
+            io_thread.join(timeout=2.0)
+        if stderr_t is not None and stderr_t.is_alive():
+            stderr_t.join(timeout=2.0)
+        # Step 3: Close parent pipe ends cleanly after all reader threads have exited
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
 
     def parse_bytes_with_telemetry(
         self,
@@ -390,6 +426,25 @@ class IsolatedParserSandbox:
         self.close()
 
 
+def _isolate_protocol_stdout() -> tuple[Any, bool]:
+    """Detach binary frame protocol from stdout so plugin ``print()``/C ``printf()`` go to stderr.
+
+    Returns ``(binary_stream, owns_stream)``. Falls back to ``sys.stdout.buffer`` when
+    ``sys.stdout`` is an in-process test double without a real OS file descriptor.
+    """
+    if not hasattr(sys.stdout, "fileno") or not hasattr(sys.stderr, "fileno"):
+        return sys.stdout.buffer, False
+    try:
+        out_fd = sys.stdout.fileno()
+        err_fd = sys.stderr.fileno()
+    except (OSError, ValueError):
+        return sys.stdout.buffer, False
+    proto_fd = os.dup(out_fd)
+    os.dup2(err_fd, out_fd)
+    sys.stdout = sys.stderr
+    return os.fdopen(proto_fd, "wb", closefd=True), True
+
+
 def _worker_main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if len(args) != 2 or args[0] != "--factory":
@@ -397,53 +452,58 @@ def _worker_main(argv: list[str] | None = None) -> int:
         return 2
     factory_spec = args[1]
     stdin_bin = sys.stdin.buffer
-    stdout_bin = sys.stdout.buffer
+    stdout_bin, owns_stdout = _isolate_protocol_stdout()
 
     try:
-        plugin = _load_trusted_parser_factory(factory_spec)
-    except Exception as exc:
-        with contextlib.suppress(OSError, EOFError, ValueError, ParserSandboxError):
-            _ = _read_frame(stdin_bin)
-            _write_frame(stdout_bin, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        return 1
-
-    while True:
         try:
-            req = _read_frame(stdin_bin)
-        except EOFError:
-            return 0
+            plugin = _load_trusted_parser_factory(factory_spec)
         except Exception as exc:
-            _write_frame(stdout_bin, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            with contextlib.suppress(OSError, EOFError, ValueError, ParserSandboxError):
+                _ = _read_frame(stdin_bin)
+                _write_frame(stdout_bin, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return 1
 
-        op = req.get("op")
-        if op == "hello":
-            _write_frame(stdout_bin, {"ok": True, "parser_version": plugin.parser_version})
-            continue
-        if op == "parse":
+        while True:
             try:
-                raw = base64.b64decode(str(req["data_b64"]))
-                res = plugin.parse_bytes(
-                    raw,
-                    mime_type=str(req.get("mime_type", "application/octet-stream")),
-                    filename=str(req.get("filename", "")),
-                )
-                rss = get_process_rss_bytes(os.getpid())
-                _write_frame(
-                    stdout_bin,
-                    {
-                        "ok": True,
-                        "extracted_text": res.extracted_text,
-                        "page_count": res.page_count,
-                        "page_offsets": [dict(p) for p in res.page_offsets],
-                        "parser_version": res.parser_version,
-                        "rss_bytes": rss,
-                    },
-                )
+                req = _read_frame(stdin_bin)
+            except EOFError:
+                return 0
             except Exception as exc:
                 _write_frame(stdout_bin, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-            continue
-        _write_frame(stdout_bin, {"ok": False, "error": f"Unknown op: {op!r}"})
+                return 1
+
+            op = req.get("op")
+            if op == "hello":
+                _write_frame(stdout_bin, {"ok": True, "parser_version": plugin.parser_version})
+                continue
+            if op == "parse":
+                try:
+                    raw = base64.b64decode(str(req["data_b64"]))
+                    res = plugin.parse_bytes(
+                        raw,
+                        mime_type=str(req.get("mime_type", "application/octet-stream")),
+                        filename=str(req.get("filename", "")),
+                    )
+                    rss = get_process_rss_bytes(os.getpid())
+                    _write_frame(
+                        stdout_bin,
+                        {
+                            "ok": True,
+                            "extracted_text": res.extracted_text,
+                            "page_count": res.page_count,
+                            "page_offsets": [dict(p) for p in res.page_offsets],
+                            "parser_version": res.parser_version,
+                            "rss_bytes": rss,
+                        },
+                    )
+                except Exception as exc:
+                    _write_frame(stdout_bin, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            _write_frame(stdout_bin, {"ok": False, "error": f"Unknown op: {op!r}"})
+    finally:
+        if owns_stdout:
+            with contextlib.suppress(OSError):
+                stdout_bin.close()
 
 
 if __name__ == "__main__":

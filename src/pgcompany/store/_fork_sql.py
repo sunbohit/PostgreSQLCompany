@@ -130,8 +130,16 @@ SELECT entity_id, version, entity_type, parent_entity_id,
   FROM entity_versions
  WHERE company_id = %s
    AND commit_seq <= %s
-   AND (metadata_json ? 'reservation_ids')
-   AND jsonb_typeof(metadata_json->'reservation_ids') = 'array'
+   AND (
+       (
+           (metadata_json ? 'reservation_ids')
+           AND jsonb_typeof(metadata_json->'reservation_ids') = 'array'
+       )
+       OR (
+           (metadata_json ? 'reservation_id')
+           AND jsonb_typeof(metadata_json->'reservation_id') = 'string'
+       )
+   )
 """
 
 COPY_ENTITY_VERSIONS_PLAIN_SQL = """

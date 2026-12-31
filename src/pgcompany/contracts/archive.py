@@ -17,328 +17,48 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from pgcompany.contracts._archive_tables import (
+    ARCHIVE_FORMAT_VERSION as ARCHIVE_FORMAT_VERSION,
+)
+from pgcompany.contracts._archive_tables import (
+    ARCHIVE_TABLE_COLUMNS as ARCHIVE_TABLE_COLUMNS,
+)
+from pgcompany.contracts._archive_tables import (
+    ARCHIVE_TABLE_ORDER_BY as ARCHIVE_TABLE_ORDER_BY,
+)
+from pgcompany.contracts._archive_tables import (
+    AUTHORITATIVE_ARCHIVE_TABLES as AUTHORITATIVE_ARCHIVE_TABLES,
+)
+from pgcompany.contracts._archive_tables import (
+    BUILTIN_DOMAIN_PACK_VERSIONS as BUILTIN_DOMAIN_PACK_VERSIONS,
+)
+from pgcompany.contracts._archive_tables import (
+    DEFAULT_PARSER_SANDBOX_MAX_RSS_BYTES as DEFAULT_PARSER_SANDBOX_MAX_RSS_BYTES,
+)
+from pgcompany.contracts._archive_tables import (
+    FORBIDDEN_ARCHIVE_TABLES as FORBIDDEN_ARCHIVE_TABLES,
+)
+from pgcompany.contracts._archive_tables import (
+    KNOWN_ALEMBIC_REVISIONS as KNOWN_ALEMBIC_REVISIONS,
+)
+from pgcompany.contracts._archive_tables import (
+    MINIMUM_ARCHIVE_ALEMBIC_REVISION as MINIMUM_ARCHIVE_ALEMBIC_REVISION,
+)
+from pgcompany.contracts._archive_tables import (
+    OPTIONAL_SIDECAR_TABLES as OPTIONAL_SIDECAR_TABLES,
+)
 from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.verification import SplitTag
 
-ARCHIVE_FORMAT_VERSION: int = 1
-DEFAULT_PARSER_SANDBOX_MAX_RSS_BYTES: int = 405 * 1024 * 1024  # 405 MiB recycle ceiling
 
-# Ordered migration chain through current HEAD so restore gates can verify forward/backward
-# compatibility without hardcoding a single revision string.
-KNOWN_ALEMBIC_REVISIONS: tuple[str, ...] = (
-    "0001_core_schema",
-    "0002_hardening",
-    "0003_bitemporal_frontier_indexes",
-    "0004_tool_compile_indexes",
-    "0005_unique_live_path_index",
-    "0006_fork_causal_seq_columns",
-    "0007_retrieval_indexes",
-    "0008_edge_bitemporal_index",
-    "0009_sim_queue_seq_and_index",
-    "0010_unlogged_overlay_pool",
-    "0011_overlay_truncate_lock",
-)
-MINIMUM_ARCHIVE_ALEMBIC_REVISION: str = "0009_sim_queue_seq_and_index"
+@runtime_checkable
+class DomainPackCatalog(Protocol):
+    """Structural protocol satisfied by ``DomainPackRegistry`` without importing ``kernel/``."""
 
-# Strict topological order for the 17 authoritative Plan 13 Enterprise Archive tables.
-# Satisfies all foreign keys and trg_entity_versions_monotonic without disabling any trigger.
-AUTHORITATIVE_ARCHIVE_TABLES: tuple[str, ...] = (
-    "companies",
-    "actors",
-    "org_groups",
-    "acl_token_dict",
-    "principal_token_sets",
-    "group_memberships",
-    "blob_objects",
-    "entity_versions",
-    "entity_edges",
-    "obligations",
-    "resource_reservations",
-    "events",
-    "command_receipts",
-    "visibility_receipts",
-    "sim_event_queue",
-    "actor_memories",
-    "company_snapshots",
-)
+    def list_packs(self) -> tuple[str, ...]: ...
 
-OPTIONAL_SIDECAR_TABLES: tuple[str, ...] = (
-    "search_chunks",
-    "company_index_watermarks",
-)
+    def get(self, pack_id: str) -> Any: ...
 
-# Tables that MUST NEVER appear inside a business Enterprise Archive (Plan 13 §3.3 & R11).
-FORBIDDEN_ARCHIVE_TABLES: frozenset[str] = frozenset(
-    {
-        "control_interventions",
-        "action_ledger",
-        "task_cases",
-        "outbox",
-        "jobs",
-        "capacity_reservations",
-        "llm_usage_buckets",
-        "parsed_artifact_cache",
-        "query_embedding_cache",
-    }
-)
-
-# Canonical column order & PostgreSQL COPY BINARY wire types for all 17 + 2 archive tables.
-# Matches migrations 0001..0011 verbatim.
-ARCHIVE_TABLE_COLUMNS: Mapping[str, tuple[str, ...]] = {
-    "companies": (
-        "company_id",
-        "org_name",
-        "domain_pack",
-        "domain_pack_ver",
-        "lifecycle_state",
-        "current_epoch",
-        "lease_holder",
-        "lease_expires_at",
-        "fenced_out_holders",
-        "current_commit_seq",
-        "next_event_seq",
-        "sim_clock",
-        "horizon_end",
-        "parent_company_id",
-        "fork_snapshot_seq",
-        "schema_version",
-        "policy_version",
-        "config_json",
-        "created_at",
-        "updated_at",
-    ),
-    "actors": (
-        "company_id",
-        "actor_id",
-        "actor_kind",
-        "display_name",
-        "role_title",
-        "timezone",
-        "work_schedule_json",
-        "profile_json",
-        "is_active",
-    ),
-    "org_groups": (
-        "company_id",
-        "group_id",
-        "group_kind",
-        "display_name",
-        "acl_token_id",
-        "rules_json",
-    ),
-    "acl_token_dict": (
-        "company_id",
-        "token_id",
-        "token_kind",
-        "token_key",
-    ),
-    "principal_token_sets": (
-        "company_id",
-        "principal_id",
-        "token_ids",
-        "policy_seq",
-        "updated_at",
-    ),
-    "group_memberships": (
-        "company_id",
-        "group_id",
-        "member_id",
-        "member_kind",
-        "role_in_group",
-        "commit_seq",
-        "available_at",
-        "superseded_seq",
-        "superseded_available_at",
-        "is_active",
-    ),
-    "blob_objects": (
-        "binary_sha256",
-        "byte_size",
-        "mime_type",
-        "storage_uri",
-        "ref_count",
-        "created_at",
-    ),
-    "entity_versions": (
-        "company_id",
-        "entity_id",
-        "version",
-        "entity_type",
-        "parent_entity_id",
-        "commit_seq",
-        "occurred_at",
-        "available_at",
-        "effective_time",
-        "superseded_seq",
-        "superseded_available_at",
-        "acl_tokens",
-        "origin_kind",
-        "actor_id",
-        "actor_kind",
-        "title",
-        "body_text",
-        "metadata_json",
-        "binary_sha256",
-        "content_sha256",
-        "command_id",
-        "is_deleted",
-    ),
-    "entity_edges": (
-        "company_id",
-        "src_entity_id",
-        "edge_kind",
-        "dst_entity_id",
-        "commit_seq",
-        "available_at",
-        "superseded_seq",
-        "superseded_available_at",
-        "is_active",
-        "metadata_json",
-    ),
-    "obligations": (
-        "company_id",
-        "obligation_id",
-        "owner_id",
-        "requester_id",
-        "source_entity_id",
-        "obligation_kind",
-        "state",
-        "due_at",
-        "required_artifact",
-        "witness_commit_seq",
-        "cadence_json",
-        "updated_at",
-    ),
-    "resource_reservations": (
-        "reservation_id",
-        "company_id",
-        "resource_id",
-        "occupied_range",
-        "activity_kind",
-        "owner_event_id",
-        "is_active",
-        "created_commit_seq",
-        "cancelled_commit_seq",
-    ),
-    "events": (
-        "company_id",
-        "commit_seq",
-        "event_ordinal",
-        "event_type",
-        "command_id",
-        "actor_id",
-        "observed_seq",
-        "origin_kind",
-        "entity_refs",
-        "payload_json",
-        "occurred_at",
-        "committed_at",
-    ),
-    "command_receipts": (
-        "company_id",
-        "command_id",
-        "payload_sha256",
-        "status",
-        "commit_seq",
-        "error_code",
-        "result_json",
-        "created_at",
-    ),
-    "visibility_receipts": (
-        "company_id",
-        "principal_id",
-        "entity_id",
-        "version",
-        "receipt_kind",
-        "at_sim_time",
-        "commit_seq",
-    ),
-    "sim_event_queue": (
-        "company_id",
-        "scheduled_time",
-        "phase",
-        "reserved_seq",
-        "event_kind",
-        "actor_id",
-        "dedup_token",
-        "payload_json",
-        "status",
-        "created_commit_seq",
-        "completed_commit_seq",
-    ),
-    "actor_memories": (
-        "memory_id",
-        "company_id",
-        "actor_id",
-        "memory_kind",
-        "content_text",
-        "confidence",
-        "observed_seq",
-        "observed_at",
-        "source_entity_refs",
-        "invalidated_at_seq",
-        "invalidated_at_time",
-        "metadata_json",
-    ),
-    "company_snapshots": (
-        "snapshot_id",
-        "company_id",
-        "snapshot_kind",
-        "snapshot_seq",
-        "sim_clock",
-        "created_at",
-    ),
-    "search_chunks": (
-        "company_id",
-        "entity_id",
-        "version",
-        "chunk_ordinal",
-        "entity_type",
-        "parent_entity_id",
-        "parent_title",
-        "owner_actor_id",
-        "commit_seq",
-        "available_at",
-        "superseded_seq",
-        "superseded_available_at",
-        "acl_tokens",
-        "char_start",
-        "char_end",
-        "title_text",
-        "chunk_text",
-        "embedding",
-    ),
-    "company_index_watermarks": (
-        "company_id",
-        "bm25_seq",
-        "embed_seq",
-        "updated_at",
-    ),
-}
-
-ARCHIVE_TABLE_ORDER_BY: Mapping[str, str] = {
-    "companies": "company_id ASC",
-    "actors": "actor_id ASC",
-    "org_groups": "group_id ASC",
-    "acl_token_dict": "token_id ASC",
-    "principal_token_sets": "principal_id ASC",
-    "group_memberships": "group_id ASC, member_id ASC, commit_seq ASC",
-    "blob_objects": "binary_sha256 ASC",
-    "entity_versions": "entity_id ASC, version ASC",
-    "entity_edges": "commit_seq ASC, src_entity_id ASC, edge_kind ASC, dst_entity_id ASC",
-    "obligations": "obligation_id ASC",
-    "resource_reservations": "created_commit_seq ASC, reservation_id ASC",
-    "events": "commit_seq ASC, event_ordinal ASC",
-    "command_receipts": "command_id ASC",
-    "visibility_receipts": (
-        "commit_seq ASC, principal_id ASC, entity_id ASC, version ASC, receipt_kind ASC"
-    ),
-    "sim_event_queue": "scheduled_time ASC, phase ASC, reserved_seq ASC",
-    "actor_memories": "actor_id ASC, observed_seq ASC, memory_id ASC",
-    "company_snapshots": "snapshot_seq ASC, snapshot_id ASC",
-    "search_chunks": "entity_id ASC, version ASC, chunk_ordinal ASC",
-    "company_index_watermarks": "company_id ASC",
-}
 
 FORBIDDEN_EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -353,6 +73,9 @@ FORBIDDEN_EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
         ".cmd",
         ".ps1",
         ".vbs",
+        ".vbe",
+        ".wsf",
+        ".jse",
         ".js",
         ".mjs",
         ".cjs",
@@ -363,17 +86,16 @@ FORBIDDEN_EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
         ".msi",
         ".com",
         ".scr",
+        ".lnk",
+        ".hta",
+        ".reg",
+        ".jar",
+        ".pif",
+        ".cpl",
     }
 )
 FORBIDDEN_SCRIPT_FILENAMES: frozenset[str] = frozenset(
-    {
-        "setup.py",
-        "install.sh",
-        "makefile",
-        "autorun.inf",
-        "postinstall.sh",
-        "preinstall.sh",
-    }
+    {"setup.py", "install.sh", "makefile", "autorun.inf", "postinstall.sh", "preinstall.sh"}
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -414,7 +136,7 @@ def validate_safe_relative_path(
     *,
     forbid_scripts: bool = True,
 ) -> str:
-    """Validate and normalize a relative POSIX path (rejects traversal, drives, scripts)."""
+    """Validate and normalize a relative POSIX path (blocks traversal, ADS, trailing dot/ws)."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ArchiveSecurityError(f"Empty or non-string relative path rejected: {rel_path!r}")
     if "\x00" in rel_path:
@@ -422,14 +144,22 @@ def validate_safe_relative_path(
     raw = rel_path.replace("\\", "/")
     if raw.startswith("/") or raw.startswith("~"):
         raise ArchiveSecurityError(f"Absolute or home-prefixed path rejected: {rel_path!r}")
-    first_seg = raw.split("/", 1)[0]
-    if ":" in first_seg:
-        raise ArchiveSecurityError(f"Drive-prefixed path rejected: {rel_path!r}")
-    raw_segments = [seg for seg in raw.split("/") if seg != ""]
-    if any(seg in {".", ".."} for seg in raw_segments):
-        raise ArchiveSecurityError(f"Dot/parent directory traversal rejected: {rel_path!r}")
     if raw.endswith("/"):
         raise ArchiveSecurityError(f"Directory path rejected where file expected: {rel_path!r}")
+    raw_segments = [seg for seg in raw.split("/") if seg != ""]
+    if not raw_segments:
+        raise ArchiveSecurityError(f"Empty relative path rejected: {rel_path!r}")
+    for seg in raw_segments:
+        if seg in {".", ".."}:
+            raise ArchiveSecurityError(f"Dot/parent directory traversal rejected: {rel_path!r}")
+        if ":" in seg:
+            raise ArchiveSecurityError(
+                f"Colon (drive prefix or NTFS alternate data stream) rejected: {rel_path!r}"
+            )
+        if seg != seg.rstrip() or seg.endswith("."):
+            raise ArchiveSecurityError(
+                f"Path segment with trailing whitespace or dot rejected: {rel_path!r}"
+            )
     posix = PurePosixPath(*raw_segments)
     normalized = posix.as_posix()
 
@@ -500,6 +230,14 @@ class ArchiveFileEntry(_StrictArchiveModel):
         if _SHA256_RE.fullmatch(cleaned) is None:
             raise ValueError(f"Invalid SHA-256 hex digest: {val!r}")
         return cleaned
+
+    @model_validator(mode="after")
+    def _check_parquet_rows_present(self) -> ArchiveFileEntry:
+        if self.path.startswith(("tables/", "embeddings/")) and self.rows is None:
+            raise ValueError(
+                f"Parquet archive entry {self.path!r} must declare explicit non-null rows count"
+            )
+        return self
 
 
 class EmbeddingSidecarMeta(_StrictArchiveModel):
@@ -574,11 +312,30 @@ class EnterpriseArchiveManifest(_StrictArchiveModel):
 
     @model_validator(mode="after")
     def _check_unique_files(self) -> EnterpriseArchiveManifest:
-        seen: set[str] = set()
+        by_path: dict[str, ArchiveFileEntry] = {}
         for entry in self.files:
-            if entry.path in seen:
+            if entry.path in by_path:
                 raise ValueError(f"Duplicate file path in manifest.files: {entry.path!r}")
-            seen.add(entry.path)
+            by_path[entry.path] = entry
+        if self.embedding_sidecar.included:
+            for req in (
+                "embeddings/search_chunks_384d.parquet",
+                "embeddings/company_index_watermarks.parquet",
+            ):
+                if req not in by_path:
+                    raise ValueError(
+                        f"embedding_sidecar.included=True requires {req!r} in manifest.files"
+                    )
+        if self.cas_pack.included:
+            cas_entries = [e for p, e in by_path.items() if p.startswith("cas/blobs/")]
+            if len(cas_entries) != self.cas_pack.blob_count:
+                raise ValueError(
+                    f"cas_pack.blob_count={self.cas_pack.blob_count} != "
+                    f"{len(cas_entries)} CAS entries in manifest.files"
+                )
+            tot_bytes = sum(e.bytes for e in cas_entries)
+            if tot_bytes != self.cas_pack.total_bytes:
+                raise ValueError(f"cas_pack.total_bytes={self.cas_pack.total_bytes} != {tot_bytes}")
         return self
 
     def fingerprint_payload(self) -> dict[str, Any]:
@@ -628,12 +385,14 @@ class BulkCopyStats:
 
 @dataclass(frozen=True)
 class ArchivePostImportChecks:
-    """Outcome of the 4 mandatory deterministic post-import self-checks (Plan 13 §4 step 6)."""
+    """Outcome of the mandatory deterministic post-import self-checks (Plan 13 §4 step 6)."""
 
     row_counts_ok: bool
     commit_seq_ok: bool
+    sim_clock_ok: bool
     reporting_tree_acyclic: bool
     cas_zero_dangling: bool
+    obligations_zero_dangling: bool
     content_sha_sample_ok: bool
     observe_smoke_ok: bool
     verified_row_counts: Mapping[str, int]
@@ -644,8 +403,10 @@ class ArchivePostImportChecks:
         return (
             self.row_counts_ok
             and self.commit_seq_ok
+            and self.sim_clock_ok
             and self.reporting_tree_acyclic
             and self.cas_zero_dangling
+            and self.obligations_zero_dangling
             and self.content_sha_sample_ok
             and self.observe_smoke_ok
         )
@@ -745,6 +506,7 @@ __all__ = [
     "ARCHIVE_TABLE_COLUMNS",
     "ARCHIVE_TABLE_ORDER_BY",
     "AUTHORITATIVE_ARCHIVE_TABLES",
+    "BUILTIN_DOMAIN_PACK_VERSIONS",
     "DEFAULT_PARSER_SANDBOX_MAX_RSS_BYTES",
     "FORBIDDEN_ARCHIVE_TABLES",
     "FORBIDDEN_EXECUTABLE_EXTENSIONS",
@@ -765,6 +527,7 @@ __all__ = [
     "CasPackMeta",
     "CorpusImportResult",
     "DocumentParserPlugin",
+    "DomainPackCatalog",
     "EmbeddingSidecarMeta",
     "EnterpriseArchiveManifest",
     "ExternalCorpusFileSpec",

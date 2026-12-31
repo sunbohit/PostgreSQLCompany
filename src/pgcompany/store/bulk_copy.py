@@ -314,6 +314,13 @@ def _coerce_datetime(val: Any) -> datetime | None:
     raise TypeError(f"Expected datetime/ISO string/None for timestamptz, got {type(val).__name__}")
 
 
+def _coerce_range_bound(raw: str) -> datetime | None:
+    token = raw.strip().strip('"').strip()
+    if not token or token.lower() in ("-infinity", "infinity"):
+        return None
+    return _coerce_datetime(token)
+
+
 def _coerce_tstzrange(val: Any) -> TimestamptzRange | None:
     if val is None:
         return None
@@ -324,19 +331,23 @@ def _coerce_tstzrange(val: Any) -> TimestamptzRange | None:
         hi = _coerce_datetime(val[1])
         return TimestamptzRange(lo, hi, "[)")
     if isinstance(val, Mapping) and "lower" in val and "upper" in val:
+        if val.get("empty"):
+            return TimestamptzRange(empty=True)
         lo = _coerce_datetime(val["lower"])
         hi = _coerce_datetime(val["upper"])
         bounds = str(val.get("bounds", "[)"))
         return TimestamptzRange(lo, hi, bounds)
     if isinstance(val, str):
         cleaned = val.strip()
-        if len(cleaned) >= 4 and cleaned[0] in "[(" and cleaned[-1] in "])":
+        if cleaned.lower() == "empty":
+            return TimestamptzRange(empty=True)
+        if len(cleaned) >= 3 and cleaned[0] in "[(" and cleaned[-1] in "])":
             bounds = cleaned[0] + cleaned[-1]
             inner = cleaned[1:-1]
-            parts = [p.strip().strip('"') for p in inner.split(",", 1)]
-            if len(parts) == 2:
+            if "," in inner:
+                lo_s, hi_s = inner.split(",", 1)
                 return TimestamptzRange(
-                    _coerce_datetime(parts[0]), _coerce_datetime(parts[1]), bounds
+                    _coerce_range_bound(lo_s), _coerce_range_bound(hi_s), bounds
                 )
     raise TypeError(f"Unsupported tstzrange value for COPY BINARY: {val!r}")
 
@@ -422,11 +433,6 @@ def iter_validated_entity_versions(
             if cur_key in seen_entities:
                 raise BulkCopyMonotonicityError(
                     f"entity_versions rows for entity_id={eid!r} are non-contiguous / out of order"
-                )
-            if prev_key is not None and cur_key < prev_key:
-                raise BulkCopyMonotonicityError(
-                    f"entity_versions stream is not sorted by (company_id, entity_id ASC): "
-                    f"{cur_key[1]!r} appeared after {prev_key[1]!r}"
                 )
             if ver != 1:
                 raise BulkCopyMonotonicityError(
@@ -620,13 +626,19 @@ def rebuild_bm25_search_chunks_binary(
     company_id: UUID,
     bm25_seq: int,
     chunk_size_chars: int = DEFAULT_BM25_CHUNK_SIZE_CHARS,
+    fetch_batch_size: int = 4_096,
 ) -> BulkCopyStats:
-    """Deterministically rebuild BM25 ``search_chunks`` (``embedding=NULL``) via ``COPY BINARY``."""
+    """Deterministically rebuild BM25 ``search_chunks`` in ``O(batch)`` RAM via ``COPY BINARY``."""
     if type(chunk_size_chars) is not int or chunk_size_chars < 64:
         raise ValueError(f"chunk_size_chars must be an int >= 64, got {chunk_size_chars!r}")
+    if type(fetch_batch_size) is not int or fetch_batch_size < 1:
+        raise ValueError(f"fetch_batch_size must be an int >= 1, got {fetch_batch_size!r}")
 
+    t0 = time.perf_counter()
+    total_chunks = 0
     cur.execute(
         """
+        DECLARE _pgc_bm25_src NO SCROLL CURSOR FOR
         SELECT ev.entity_id,
                ev.version,
                ev.entity_type,
@@ -652,52 +664,64 @@ def rebuild_bm25_search_chunks_binary(
           ) p ON ev.parent_entity_id IS NOT NULL
          WHERE ev.company_id = %s
            AND ev.is_deleted = FALSE
-         ORDER BY ev.entity_id ASC, ev.version ASC
+         ORDER BY ev.entity_id COLLATE "C" ASC, ev.version ASC
         """,
         (company_id,),
     )
-    source_rows = cur.fetchall()
+    try:
+        fetch_stmt = sql.SQL("FETCH {} FROM _pgc_bm25_src").format(sql.Literal(fetch_batch_size))
+        while True:
+            cur.execute(fetch_stmt)
+            batch_rows = cur.fetchall()
+            if not batch_rows:
+                break
 
-    def _iter_chunks() -> Iterator[tuple[Any, ...]]:
-        for (
-            eid,
-            ver,
-            etype,
-            parent_id,
-            parent_title,
-            actor_id,
-            cseq,
-            avail_at,
-            sup_seq,
-            sup_avail,
-            acl_toks,
-            title,
-            body_text,
-        ) in source_rows:
-            chunks = _split_chunks(str(body_text), chunk_size_chars)
-            for ordinal, (c_start, c_end, c_text) in enumerate(chunks):
-                yield (
-                    company_id,
-                    str(eid),
-                    int(ver),
-                    ordinal,
-                    str(etype),
-                    str(parent_id) if parent_id is not None else None,
-                    str(parent_title),
-                    str(actor_id),
-                    int(cseq),
+            def _iter_batch(
+                src: Sequence[tuple[Any, ...]] = batch_rows,
+            ) -> Iterator[tuple[Any, ...]]:
+                for (
+                    eid,
+                    ver,
+                    etype,
+                    parent_id,
+                    parent_title,
+                    actor_id,
+                    cseq,
                     avail_at,
-                    int(sup_seq) if sup_seq is not None else None,
+                    sup_seq,
                     sup_avail,
-                    list(acl_toks),
-                    c_start,
-                    c_end,
-                    str(title),
-                    c_text,
-                    None,
-                )
+                    acl_toks,
+                    title,
+                    body_text,
+                ) in src:
+                    chunks = _split_chunks(str(body_text), chunk_size_chars)
+                    for ordinal, (c_start, c_end, c_text) in enumerate(chunks):
+                        yield (
+                            company_id,
+                            str(eid),
+                            int(ver),
+                            ordinal,
+                            str(etype),
+                            str(parent_id) if parent_id is not None else None,
+                            str(parent_title),
+                            str(actor_id),
+                            int(cseq),
+                            avail_at,
+                            int(sup_seq) if sup_seq is not None else None,
+                            sup_avail,
+                            list(acl_toks),
+                            c_start,
+                            c_end,
+                            str(title),
+                            c_text,
+                            None,
+                        )
 
-    stats = copy_table_binary(cur, "search_chunks", _iter_chunks(), pre_coerced=True)
+            b_stats = copy_table_binary(cur, "search_chunks", _iter_batch(), pre_coerced=True)
+            total_chunks += b_stats.rows_copied
+    finally:
+        cur.execute("CLOSE _pgc_bm25_src")
+
     cur.execute(
         """
         INSERT INTO company_index_watermarks (company_id, bm25_seq, embed_seq, updated_at)
@@ -709,7 +733,7 @@ def rebuild_bm25_search_chunks_binary(
         """,
         (company_id, bm25_seq),
     )
-    return stats
+    return BulkCopyStats("search_chunks", total_chunks, time.perf_counter() - t0)
 
 
 __all__ = [

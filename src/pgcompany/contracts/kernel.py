@@ -15,6 +15,9 @@ ReceiptStatus = Literal["committed", "scheduled", "rejected"]
 ObligationKind = Literal["outcome", "routine", "promise", "task"]
 ObligationState = Literal["open", "waiting", "done", "missed", "cancelled"]
 
+INTERNAL_TOKEN_KEY: str = "@internal"  # noqa: S105
+INTERNAL_TOKEN_ID: int = 1
+
 
 class KernelError(Exception):
     """Base error for deterministic Company Kernel commit rejections."""

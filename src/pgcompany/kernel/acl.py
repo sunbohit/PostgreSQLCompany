@@ -22,14 +22,17 @@ from uuid import UUID
 import psycopg
 
 from pgcompany.contracts.branch import BranchScope
+from pgcompany.contracts.kernel import (
+    INTERNAL_TOKEN_ID as INTERNAL_TOKEN_ID,
+)
+from pgcompany.contracts.kernel import (
+    INTERNAL_TOKEN_KEY as INTERNAL_TOKEN_KEY,
+)
 from pgcompany.contracts.observation import (
     MemoryRevocationMode,
     VisibilityReceiptKind,
 )
 from pgcompany.store import _overlay_reads, overlay_adapter, readonly
-
-INTERNAL_TOKEN_KEY = "@internal"  # noqa: S105
-INTERNAL_TOKEN_ID = 1
 
 _VALID_RECEIPT_KINDS: frozenset[str] = frozenset({"delivered", "shown", "import_preserved"})
 

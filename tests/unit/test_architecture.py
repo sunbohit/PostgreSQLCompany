@@ -202,6 +202,26 @@ def test_cli_subprocess_exits_nonzero_on_violation(tmp_path: Path) -> None:
             "R10-PROMPTS-PURE",
         ),
         (
+            "src/pgcompany/store/bad_kernel_import.py",
+            "from pgcompany.kernel import acl\n",
+            "R12-STORE-BOTTOM-LAYER",
+        ),
+        (
+            "src/pgcompany/store/bad_domains_import.py",
+            "from pgcompany.domains import build_default_registry\n",
+            "R12-STORE-BOTTOM-LAYER",
+        ),
+        (
+            "src/pgcompany/store/bad_sim_import.py",
+            "from pgcompany.simulation import observe\n",
+            "R12-STORE-BOTTOM-LAYER",
+        ),
+        (
+            "src/pgcompany/store/bad_type_ignore.py",
+            "x: int = 'oops'  # type: ignore[assignment]\n",
+            "R13-NO-TYPE-IGNORE",
+        ),
+        (
             "src/pgcompany/kernel/bad_io.py",
             'from pathlib import Path\nP = Path("internal-docs/contracts/golden.md")\n',
             "R7-NO-GITIGNORED-IO",

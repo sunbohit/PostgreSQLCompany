@@ -22,7 +22,6 @@ Strict honesty & durability invariants:
 
 from __future__ import annotations
 
-import os
 import time
 import uuid
 from collections.abc import Sequence
@@ -45,9 +44,16 @@ from pgcompany.contracts.archive import (
     validate_safe_relative_path,
 )
 from pgcompany.contracts.hashing import canonical_sha256
+from pgcompany.contracts.kernel import INTERNAL_TOKEN_ID, INTERNAL_TOKEN_KEY
 from pgcompany.contracts.verification import SplitTag
-from pgcompany.kernel.acl import INTERNAL_TOKEN_ID, register_actor_acl
 from pgcompany.store._archive_parquet import compute_file_sha256_and_size
+from pgcompany.store._corpus_helpers import (
+    ScannedCorpusItem as ScannedCorpusItem,
+)
+from pgcompany.store._corpus_helpers import (
+    ensure_imported_actor_acl,
+    scan_corpus_dir_fail_closed,
+)
 from pgcompany.store._parser_sandbox import BuiltinTextDocumentParser, IsolatedParserSandbox
 from pgcompany.store.bulk_copy import (
     copy_entity_versions_binary,
@@ -57,16 +63,6 @@ from pgcompany.store.bulk_copy import (
 from pgcompany.store.cas import LocalCASStore
 
 CORPUS_PARSE_JOB_KIND: str = "corpus_parse_file"
-
-
-@dataclass(frozen=True)
-class ScannedCorpusItem:
-    spec: ExternalCorpusFileSpec
-    norm_rel_path: str
-    entity_id: str
-    binary_sha256: str
-    byte_size: int
-    job_id: UUID
 
 
 @dataclass(frozen=True)
@@ -88,71 +84,7 @@ class WorkerParseBatchSummary:
     parser_invocations: int
     blobs_uploaded: int
     blobs_deduped: int
-
-
-def _scan_corpus_dir_fail_closed(
-    corpus_root: Path,
-    files: Sequence[ExternalCorpusFileSpec],
-    *,
-    company_id: UUID,
-) -> tuple[ScannedCorpusItem, ...]:
-    if not corpus_root.exists():
-        raise ArchiveIntegrityError(f"Corpus directory does not exist: {corpus_root}")
-    if corpus_root.is_symlink() or not corpus_root.is_dir():
-        raise ArchiveSecurityError(
-            f"Corpus root must be a real directory (symlinks forbidden): {corpus_root}"
-        )
-    resolved_root = corpus_root.resolve()
-
-    # Walk ENTIRE corpus tree fail-closed so hidden/undeclared scripts (setup.py, *.sh, symlinks)
-    # are caught even when omitted from the manifest list.
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        cur_dir = Path(dirpath)
-        for dname in dirnames:
-            dpath = cur_dir / dname
-            if dpath.is_symlink():
-                raise ArchiveSecurityError(f"Symlink directory rejected in corpus: {dpath}")
-        for fname in filenames:
-            fpath = cur_dir / fname
-            if fpath.is_symlink():
-                raise ArchiveSecurityError(f"Symlink file rejected in corpus: {fpath}")
-            resolved_f = fpath.resolve()
-            if not resolved_f.is_relative_to(resolved_root):
-                raise ArchiveSecurityError(f"Path escape rejected in corpus: {fpath}")
-            rel_posix = resolved_f.relative_to(resolved_root).as_posix()
-            validate_safe_relative_path(rel_posix, forbid_scripts=True)
-
-    seen_sources: set[tuple[str, str]] = set()
-    items: list[ScannedCorpusItem] = []
-    for spec in files:
-        norm_rel = validate_safe_relative_path(spec.rel_path, forbid_scripts=True)
-        src_key = (spec.source_system.strip(), spec.source_id.strip())
-        if src_key in seen_sources:
-            raise ValueError(f"Duplicate (source_system, source_id) in corpus: {src_key}")
-        seen_sources.add(src_key)
-
-        full_path = (resolved_root / norm_rel).resolve()
-        if not full_path.is_relative_to(resolved_root):
-            raise ArchiveSecurityError(f"Path traversal outside corpus root: {spec.rel_path!r}")
-        if full_path.is_symlink() or not full_path.is_file():
-            raise ArchiveIntegrityError(f"Corpus file missing or not a regular file: {norm_rel!r}")
-
-        sha, size = compute_file_sha256_and_size(full_path)
-        stable_slug = uuid.uuid5(uuid.NAMESPACE_URL, f"{src_key[0]}:{src_key[1]}").hex[:16]
-        entity_id = f"imp:{spec.entity_type}:{stable_slug}"
-        job_id = uuid.uuid5(company_id, f"corpus-parse:{norm_rel}")
-        items.append(
-            ScannedCorpusItem(
-                spec=spec,
-                norm_rel_path=norm_rel,
-                entity_id=entity_id,
-                binary_sha256=sha,
-                byte_size=size,
-                job_id=job_id,
-            )
-        )
-    items.sort(key=lambda it: it.entity_id)
-    return tuple(items)
+    lost_leases: int = 0
 
 
 def prepare_corpus_import(
@@ -177,7 +109,7 @@ def prepare_corpus_import(
 
     eff_cid = company_id if company_id is not None else uuid.uuid4()
     resolved_root = Path(corpus_dir).resolve()
-    items = _scan_corpus_dir_fail_closed(resolved_root, files, company_id=eff_cid)
+    items = scan_corpus_dir_fail_closed(resolved_root, files, company_id=eff_cid)
 
     # Honest clock: never shift dates; derive default sim_clock from max file timestamp or UTC now
     file_times = [
@@ -266,10 +198,10 @@ def prepare_corpus_import(
         cur.execute(
             """
             INSERT INTO acl_token_dict (company_id, token_id, token_kind, token_key)
-            VALUES (%s, %s, 'internal', '@internal')
+            VALUES (%s, %s, 'internal', %s)
             ON CONFLICT (company_id, token_id) DO NOTHING
             """,
-            (eff_cid, INTERNAL_TOKEN_ID),
+            (eff_cid, INTERNAL_TOKEN_ID, INTERNAL_TOKEN_KEY),
         )
         for aid in actor_ids:
             cur.execute(
@@ -281,13 +213,7 @@ def prepare_corpus_import(
                 """,
                 (eff_cid, aid, aid),
             )
-            register_actor_acl(
-                cur,
-                company_id=eff_cid,
-                actor_id=aid,
-                actor_kind="internal",
-                policy_seq=0,
-            )
+            ensure_imported_actor_acl(cur, company_id=eff_cid, actor_id=aid)
 
         # Register CAS refs for cache-hit items (0 parser jobs!) & enqueue misses in `jobs`
         for it in items:
@@ -299,7 +225,7 @@ def prepare_corpus_import(
                     "parser_version": parser_version,
                 }
             )
-            wscope = f"corpus:{eff_cid}:{it.norm_rel_path}"
+            wscope = f"corpus:{eff_cid}:{it.spec.source_system.strip()}:{it.spec.source_id.strip()}"
             is_hit = it.binary_sha256 in cached_parses
             cur.execute(
                 """
@@ -388,6 +314,7 @@ def run_corpus_parse_worker(
     parser_calls = 0
     blobs_up = 0
     blobs_ded = 0
+    lost_leases = 0
 
     while True:
         remaining = (
@@ -473,26 +400,15 @@ def run_corpus_parse_worker(
                 parsed = parser.parse_bytes(raw_bytes, mime_type=mime, filename=Path(rel_path).name)
                 parser_calls += 1
 
-            # Persist immutable CAS file atomically on disk (deduplicates automatically)
+            # Persist immutable CAS file atomically on disk (content-addressed, safe on race)
             _d, _p, existed_disk = cas_store.put_bytes_local(raw_bytes)
-            if existed_disk:
-                blobs_ded += 1
-            else:
-                blobs_up += 1
             storage_uri = f"cas://{cas_store.relative_blob_path(sha)}"
 
-            # Short Phase-2C ACID commit: blob_objects + parsed_artifact_cache + job completed
+            # Short Phase-2C ACID commit:
+            # 1) Cache parsed artifact idempotently (safe even if lease was stolen).
+            # 2) Fence ownership FIRST via UPDATE jobs ... WHERE worker_id AND status='running'
+            #    RETURNING job_id; ONLY the true lease owner increments blob_objects.ref_count!
             with conn.transaction(), conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO blob_objects (
-                        binary_sha256, byte_size, mime_type, storage_uri, ref_count
-                    ) VALUES (%s, %s, %s, %s, 1)
-                    ON CONFLICT (binary_sha256)
-                    DO UPDATE SET ref_count = blob_objects.ref_count + 1
-                    """,
-                    (sha, len(raw_bytes), mime, storage_uri),
-                )
                 if parsed is not None:
                     cur.execute(
                         """
@@ -518,6 +434,8 @@ def run_corpus_parse_worker(
                            updated_at = now()
                      WHERE job_id = %s
                        AND worker_id = %s
+                       AND status = 'running'
+                    RETURNING job_id
                     """,
                     (
                         Jsonb({"binary_sha256": sha, "cache_hit": already_cached}),
@@ -525,7 +443,27 @@ def run_corpus_parse_worker(
                         worker_id,
                     ),
                 )
-            total_completed += 1
+                won_lease = cur.fetchone() is not None
+                if won_lease:
+                    cur.execute(
+                        """
+                        INSERT INTO blob_objects (
+                            binary_sha256, byte_size, mime_type, storage_uri, ref_count
+                        ) VALUES (%s, %s, %s, %s, 1)
+                        ON CONFLICT (binary_sha256)
+                        DO UPDATE SET ref_count = blob_objects.ref_count + 1
+                        """,
+                        (sha, len(raw_bytes), mime, storage_uri),
+                    )
+
+            if won_lease:
+                total_completed += 1
+                if existed_disk:
+                    blobs_ded += 1
+                else:
+                    blobs_up += 1
+            else:
+                lost_leases += 1
 
     return WorkerParseBatchSummary(
         claimed=total_claimed,
@@ -534,6 +472,7 @@ def run_corpus_parse_worker(
         parser_invocations=parser_calls,
         blobs_uploaded=blobs_up,
         blobs_deduped=blobs_ded,
+        lost_leases=lost_leases,
     )
 
 
@@ -561,13 +500,18 @@ def finalize_corpus_import(
         comp = cur.fetchone()
         if comp is None:
             raise ArchiveIntegrityError(f"Prepared company {cid} does not exist")
-        if str(comp[0]) == "finished":
+        cur_state = str(comp[0])
+        if cur_state == "finished":
             cur.execute(
                 "SELECT COUNT(*)::int FROM entity_versions WHERE company_id = %s",
                 (cid,),
             )
             cnt_row = cur.fetchone()
             return (int(cnt_row[0]) if cnt_row is not None else 0), source_id_map
+        if cur_state != "initializing":
+            raise ArchiveIntegrityError(
+                f"Cannot finalize corpus import for {cid}: unexpected lifecycle_state={cur_state!r}"
+            )
         sim_clock: datetime = comp[1]
 
         cur.execute(
@@ -582,9 +526,15 @@ def finalize_corpus_import(
         )
         j_row = cur.fetchone()
         incomplete = int(j_row[0]) if j_row is not None else 0
+        total_jobs = int(j_row[1]) if j_row is not None else 0
         if incomplete > 0:
             raise ArchiveIntegrityError(
                 f"Cannot finalize corpus import for {cid}: {incomplete} parse jobs still incomplete"
+            )
+        if total_jobs != len(prepared.items):
+            raise ArchiveIntegrityError(
+                f"Cannot finalize corpus import for {cid}: expected {len(prepared.items)} jobs, "
+                f"found {total_jobs}"
             )
 
         all_shas = sorted({it.binary_sha256 for it in prepared.items})

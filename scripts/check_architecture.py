@@ -72,6 +72,7 @@ _TASK_CASES_SQL_RE = re.compile(
     r"\b(?:from|join|into|update|table)\s+(?:public\.)?task_cases\b",
     flags=re.IGNORECASE,
 )
+_TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*ignore\b")
 
 _CORE_TOP_LAYERS: frozenset[str] = frozenset(
     {"contracts", "prompts", "store", "kernel", "domains", "retrieval"}
@@ -366,6 +367,24 @@ def _check_imports_for_module(
                 )
             )
 
+        # Rule 12: pgcompany.store is the strict bottom persistence layer (only contracts/ & store/)
+        if (
+            top_layer == "store"
+            and _matches_prefix(target, "pgcompany")
+            and target != "pgcompany"
+            and not _matches_prefix(target, "pgcompany.contracts")
+            and not _matches_prefix(target, "pgcompany.store")
+        ):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    rel_file,
+                    lineno,
+                    "R12-STORE-BOTTOM-LAYER",
+                    f"store/ must stay bottom-layer (only contracts/ and store/), got '{target}'",
+                )
+            )
+
     return findings
 
 
@@ -568,6 +587,19 @@ def check_repository(
                 )
 
             in_src = py_file.is_relative_to(src_root)
+            if py_file.name != "check_architecture.py" and "type:" in text and "ignore" in text:
+                for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+                    if _TYPE_IGNORE_RE.search(raw_ln):
+                        findings.append(
+                            Finding(
+                                "ERROR",
+                                rel_file,
+                                ln_no,
+                                "R13-NO-TYPE-IGNORE",
+                                "Forbidden '# type: ignore' in src/ or scripts/ (fix strict types)",
+                            )
+                        )
+
             check_r7 = py_file.name != "check_architecture.py" and any(
                 d in text.lower() for d in _GITIGNORED_LOCAL_DIRS
             )
