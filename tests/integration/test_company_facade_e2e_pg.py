@@ -7,6 +7,7 @@ import json
 import logging
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
@@ -201,7 +202,7 @@ def test_facade_acceptance_5_yaml_spec_mock_llm_and_zero_body_logs_pg(
     cf = _conn_factory(db_cfg.pooled_dsn)
     cid: UUID | None = None
     env_var = "PGCOMPANY_FACADE_TEST_KEY"
-    secret_key = "sk-facade-secret-canary-98765"
+    secret_key = f"mock-facade-{uuid.uuid4().hex[:10]}"
     body_canary = "RAW_LLM_CANARY_FACADE_7741"
 
     sample_spec = sample_enterprise_structures(

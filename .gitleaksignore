@@ -1,2 +1,4 @@
 # Synthetic unit/integration test placeholder string in TC-13 (not a real credential)
 532916c5f31e99c9a81045382248a3dcb74b6ca4f3964ac225361f99bb3f7d09:tests/integration/test_log_segments_audit_pg.py:generic-api-key:65
+# Synthetic mock-transport test canary in PR-Facade (not a real credential)
+342f03fca9b130d39c2d15931487d10a18ce205d19188bbedd3260ece36664a6:tests/integration/test_company_facade_e2e_pg.py:generic-api-key:204
