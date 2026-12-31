@@ -231,6 +231,46 @@ class PlannedContainerAlias:
         }
 
 
+_FORBIDDEN_DOWNSTREAM_METADATA_KEYS: frozenset[str] = frozenset({"origin_kind"})
+
+
+def strip_forbidden_keys_recursive(
+    obj: Any,
+    *,
+    forbidden_keys: frozenset[str] = _FORBIDDEN_DOWNSTREAM_METADATA_KEYS,
+) -> Any:
+    """Recursively remove forbidden internal keys (e.g. ``origin_kind``) from JSON-like values."""
+    if isinstance(obj, Mapping):
+        return {
+            str(k): strip_forbidden_keys_recursive(v, forbidden_keys=forbidden_keys)
+            for k, v in obj.items()
+            if str(k) not in forbidden_keys
+        }
+    if isinstance(obj, list):
+        return [strip_forbidden_keys_recursive(v, forbidden_keys=forbidden_keys) for v in obj]
+    if isinstance(obj, tuple):
+        return [strip_forbidden_keys_recursive(v, forbidden_keys=forbidden_keys) for v in obj]
+    return obj
+
+
+def contains_forbidden_key_recursive(
+    obj: Any,
+    *,
+    forbidden_keys: frozenset[str] = _FORBIDDEN_DOWNSTREAM_METADATA_KEYS,
+) -> bool:
+    """Recursively detect whether any nested mapping contains a forbidden internal key."""
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if str(k) in forbidden_keys:
+                return True
+            if contains_forbidden_key_recursive(v, forbidden_keys=forbidden_keys):
+                return True
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(contains_forbidden_key_recursive(v, forbidden_keys=forbidden_keys) for v in obj)
+    return False
+
+
 @dataclass(frozen=True)
 class PlannedDownstreamFile:
     """Deterministic Pass-1 file target mapping computed before copying byte 1."""
@@ -259,8 +299,8 @@ class PlannedDownstreamFile:
         validate_safe_relative_path(self.planned_rel_path, forbid_scripts=True)
 
     def to_metadata_dict(self, *, written_sha256: str, written_bytes: int) -> dict[str, Any]:
-        """Serialize downstream record metadata strictly excluding internal ``origin_kind``."""
-        clean_meta = {k: v for k, v in self.metadata.items() if k != "origin_kind"}
+        """Serialize downstream record metadata strictly excluding nested ``origin_kind``."""
+        clean_meta = strip_forbidden_keys_recursive(self.metadata)
         return {
             "entity_id": self.entity_id,
             "version": self.version,
@@ -507,10 +547,12 @@ class EvalPackageManifest(_StrictExportModel):
     split_tag: SplitTag
     company_ids: tuple[UUID, ...]
     case_count: int = Field(ge=0)
-    cases_jsonl_path: str = "tasks/cases.jsonl"
+    cases_jsonl_path: Literal["tasks/cases.jsonl"] = "tasks/cases.jsonl"
     cases_jsonl_sha256: str
     cases_jsonl_bytes: int = Field(ge=0)
-    approvals_jsonl_path: str = "approvals/approval_records.jsonl"
+    approvals_jsonl_path: Literal["approvals/approval_records.jsonl"] = (
+        "approvals/approval_records.jsonl"
+    )
     approvals_jsonl_sha256: str
     approvals_jsonl_bytes: int = Field(ge=0)
     approval_binding_required: bool = True
@@ -650,5 +692,7 @@ __all__ = [
     "SuiteApprovalAuditResult",
     "VerificationKind",
     "combine_validator_verdicts",
+    "contains_forbidden_key_recursive",
     "normalize_validator_verdict",
+    "strip_forbidden_keys_recursive",
 ]

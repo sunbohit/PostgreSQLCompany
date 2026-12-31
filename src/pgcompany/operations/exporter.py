@@ -30,7 +30,8 @@ from pgcompany.contracts.archive import (
     FORBIDDEN_ARCHIVE_TABLES,
     ArchiveIntegrityError,
     ArchiveSecurityError,
-    validate_safe_relative_path,
+    default_pgcompany_version,
+    validate_company_slug,
 )
 from pgcompany.contracts.export import (
     ArchiveBatchCompanySpec,
@@ -51,12 +52,19 @@ from pgcompany.contracts.verification import SplitTag
 from pgcompany.operations._exporter_downstream import (
     build_conflict_free_plan,
     stream_directory_to_zip,
-    validate_downstream_package,
-    validate_zip_members_safe,
     write_downstream_package_streaming,
 )
-from pgcompany.store._archive_parquet import CASReadSource, dump_company_to_archive_dir
-from pgcompany.store._archive_verify import verify_enterprise_archive
+from pgcompany.operations._exporter_validate import (
+    validate_downstream_package,
+)
+from pgcompany.operations._exporter_validate import (
+    validate_native_archive_dir_and_zip as _validate_native_archive_dir_and_zip,
+)
+from pgcompany.store._archive_parquet import (
+    CASReadSource,
+    assert_export_dir_ready,
+    dump_company_to_archive_dir,
+)
 from pgcompany.store.export_queries import (
     CompanyExportHeader,
     fetch_company_export_headers,
@@ -124,41 +132,6 @@ def _resolve_verified_company_split(
     return header.split_tag
 
 
-def _validate_native_archive_dir_and_zip(
-    archive_dir: Path,
-    *,
-    zip_path: Path | None,
-) -> DownstreamValidatorVerdict:
-    errors: list[str] = []
-    try:
-        manifest = verify_enterprise_archive(archive_dir)
-        for entry in manifest.files:
-            if entry.path.startswith("tables/") and entry.path.endswith(".parquet"):
-                stem = entry.path[len("tables/") : -len(".parquet")]
-                if stem in FORBIDDEN_ARCHIVE_TABLES:
-                    errors.append(f"Forbidden table leaked into Enterprise Archive: {stem!r}")
-    except Exception as exc:
-        errors.append(f"{type(exc).__name__}: {exc}")
-
-    if zip_path is not None:
-        members, zip_errs = validate_zip_members_safe(zip_path)
-        errors.extend(zip_errs)
-        if "manifest.json" not in set(members):
-            errors.append("Native archive ZIP missing manifest.json")
-        for m in members:
-            if m.startswith("tables/") and m.endswith(".parquet"):
-                stem = m[len("tables/") : -len(".parquet")]
-                if stem in FORBIDDEN_ARCHIVE_TABLES:
-                    errors.append(f"Forbidden table leaked into archive ZIP: {stem!r}")
-
-    return DownstreamValidatorVerdict(
-        is_valid=not errors,
-        errors=tuple(errors),
-        message="OK" if not errors else "; ".join(errors),
-        validator_name="builtin_native_archive",
-    )
-
-
 def export_enterprise_archive(
     conn: psycopg.Connection[Any],
     *,
@@ -166,7 +139,7 @@ def export_enterprise_archive(
     output_dir: str | Path,
     company_slug: str,
     expected_split_tag: SplitTag | None = None,
-    pgcompany_version: str = "0.2.0",
+    pgcompany_version: str | None = None,
     include_embeddings: bool = True,
     embedding_model_id: str | None = None,
     cas_store: CASReadSource | Path | str | None = None,
@@ -176,18 +149,18 @@ def export_enterprise_archive(
     allow_non_terminal_lifecycle: bool = False,
     stream_batch_size: int = 4_096,
     zip_output_path: str | Path | None = None,
+    overwrite: bool = False,
     validator: DownstreamPackageValidator | None = None,
     skip_validation: bool = False,
     raise_on_blocked: bool = True,
 ) -> NativeArchiveExportResult:
     """Export one company into a verified, split-isolated ``Plan 13`` Enterprise Archive."""
     t0 = time.monotonic()
-    validate_safe_relative_path(f"{company_slug}/manifest.json", forbid_scripts=True)
-    out_dir = Path(output_dir)
-    if out_dir.exists() and out_dir.is_symlink():
-        raise ArchiveSecurityError(f"Export output_dir must not be a symlink: {out_dir}")
+    validate_company_slug(company_slug)
+    eff_ver = pgcompany_version if pgcompany_version is not None else default_pgcompany_version()
+    out_dir = assert_export_dir_ready(Path(output_dir), overwrite=overwrite)
     zip_dst = Path(zip_output_path) if zip_output_path is not None else None
-    if zip_dst is not None and zip_dst.exists() and zip_dst.is_symlink():
+    if zip_dst is not None and zip_dst.is_symlink():
         raise ArchiveSecurityError(f"Export zip_output_path must not be a symlink: {zip_dst}")
 
     headers = fetch_company_export_headers(conn, [company_id])
@@ -202,7 +175,7 @@ def export_enterprise_archive(
         output_dir=out_dir,
         company_slug=company_slug,
         split_tag=eff_split,
-        pgcompany_version=pgcompany_version,
+        pgcompany_version=eff_ver,
         include_embeddings=include_embeddings,
         embedding_model_id=embedding_model_id,
         cas_store=cas_store,
@@ -211,6 +184,7 @@ def export_enterprise_archive(
         models_used=models_used,
         allow_non_terminal_lifecycle=allow_non_terminal_lifecycle,
         stream_batch_size=stream_batch_size,
+        overwrite=overwrite,
     )
 
     if zip_dst is not None:
@@ -253,11 +227,12 @@ def export_enterprise_archive_batch(
     companies: Sequence[ArchiveBatchCompanySpec],
     output_root: str | Path,
     expected_split_tag: SplitTag | None = None,
-    pgcompany_version: str = "0.2.0",
+    pgcompany_version: str | None = None,
     include_embeddings: bool = True,
     embedding_model_id: str | None = None,
     cas_store: CASReadSource | Path | str | None = None,
     allow_non_terminal_lifecycle: bool = False,
+    overwrite: bool = False,
     validator: DownstreamPackageValidator | None = None,
     skip_validation: bool = False,
     raise_on_blocked: bool = True,
@@ -268,12 +243,16 @@ def export_enterprise_archive_batch(
         raise ValueError("export_enterprise_archive_batch requires at least one company")
 
     seen_slugs: set[str] = set()
+    seen_cids: set[UUID] = set()
     for spec in companies:
-        validate_safe_relative_path(f"{spec.company_slug}/manifest.json", forbid_scripts=True)
+        validate_company_slug(spec.company_slug)
         low_slug = spec.company_slug.lower()
         if low_slug in seen_slugs:
             raise ValueError(f"Duplicate company_slug in archive batch: {spec.company_slug!r}")
         seen_slugs.add(low_slug)
+        if spec.company_id in seen_cids:
+            raise ValueError(f"Duplicate company_id in archive batch: {spec.company_id}")
+        seen_cids.add(spec.company_id)
 
     # Pre-flight split_tag anti-contamination wall BEFORE writing a single byte to disk
     headers = fetch_company_export_headers(conn, [s.company_id for s in companies])
@@ -295,11 +274,14 @@ def export_enterprise_archive_batch(
         )
 
     root_dir = Path(output_root)
-    if root_dir.exists() and root_dir.is_symlink():
+    if root_dir.is_symlink():
         raise ArchiveSecurityError(f"Batch output_root must not be a symlink: {root_dir}")
     split_dir = root_dir.resolve() / batch_split
+    for spec in companies:
+        assert_export_dir_ready(split_dir / spec.company_slug, overwrite=overwrite)
     split_dir.mkdir(parents=True, exist_ok=True)
 
+    eff_ver = pgcompany_version if pgcompany_version is not None else default_pgcompany_version()
     results: list[NativeArchiveExportResult] = []
     for spec in companies:
         res = export_enterprise_archive(
@@ -308,7 +290,7 @@ def export_enterprise_archive_batch(
             output_dir=split_dir / spec.company_slug,
             company_slug=spec.company_slug,
             expected_split_tag=batch_split,
-            pgcompany_version=pgcompany_version,
+            pgcompany_version=eff_ver,
             include_embeddings=include_embeddings,
             embedding_model_id=embedding_model_id,
             cas_store=cas_store,
@@ -316,6 +298,7 @@ def export_enterprise_archive_batch(
             generation_mode=spec.generation_mode,
             models_used=spec.models_used,
             allow_non_terminal_lifecycle=allow_non_terminal_lifecycle,
+            overwrite=overwrite,
             validator=validator,
             skip_validation=skip_validation,
             raise_on_blocked=raise_on_blocked,
@@ -375,6 +358,7 @@ def export_downstream_adapter_package(
     allow_workspace_root_slash: bool = True,
     allow_non_terminal_lifecycle: bool = False,
     batch_size: int = 512,
+    overwrite: bool = False,
     validator: DownstreamPackageValidator | None = None,
     skip_validation: bool = False,
     raise_on_blocked: bool = True,
@@ -384,7 +368,9 @@ def export_downstream_adapter_package(
     if output_format not in ("directory", "zip"):
         raise ValueError(f"Unsupported output_format={output_format!r}")
     out_path = Path(output_path)
-    if out_path.exists() and out_path.is_symlink():
+    if output_format == "directory":
+        assert_export_dir_ready(out_path, overwrite=overwrite)
+    elif out_path.is_symlink():
         raise ArchiveSecurityError(f"Downstream output_path must not be a symlink: {out_path}")
 
     # Pass 1: Read-only PG window-function collision planning
@@ -421,6 +407,7 @@ def export_downstream_adapter_package(
         loss_report=loss_report,
         cas_root=cas_root,
         batch_size=batch_size,
+        overwrite=overwrite,
     )
 
     # Step 4: Whole-package final validation gate (blocks is_valid=False with errors=[])

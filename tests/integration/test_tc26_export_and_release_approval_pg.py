@@ -1270,3 +1270,310 @@ def test_tc26_a5_release_approval_trigger_invalidation_eval_export_and_split_wal
             purge_suite_cases(cleanup_conn, mixed_suite_id)
         for cid in reversed(created_companies):
             company_purger(cid)
+
+
+def test_tc26_harden_all_six_p1_and_p2_probes_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+    tmp_path: Path,
+) -> None:
+    """Live PG 17 verification of all 6 P1 + 3 P2 harden(tc-26) probes."""
+    from pgcompany.operations._exporter_validate import validate_native_archive_dir_and_zip
+    from pgcompany.store.task_cases_repo import set_task_case_approval
+
+    reg = build_default_registry()
+    created_companies: list[uuid.UUID] = []
+    created_blobs: set[str] = set()
+    probe_suite_id = uuid.uuid4()
+    cas = LocalCASStore(tmp_path / "harden_cas")
+
+    try:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as conn:
+            boot = create_company(
+                conn,
+                domain_pack="knowledge_collab",
+                actors=3,
+                external_actors=1,
+                days=3,
+                seed="tc26-harden-pg",
+                split_tag="train",
+                registry=reg,
+            )
+            cid = boot.company_id
+            created_companies.append(cid)
+            sim_clock, epoch, seq, internals = _fetch_hdr(conn, cid)
+
+            pdf_bytes = b"%PDF-1.7 BOARD-DECK-PAYLOAD\n" * 2_500
+            with conn.transaction():
+                b_deck = cas.put_bytes(conn, pdf_bytes, mime_type="application/pdf")
+            created_blobs.add(b_deck.binary_sha256)
+
+            commit_command(
+                conn,
+                KernelCommand(
+                    company_id=cid,
+                    command_id="tc26-harden-entities",
+                    worker_epoch=epoch,
+                    actor_id=internals[0],
+                    actor_kind="internal",
+                    tool_name="tc26_harden_seed",
+                    observed_seq=seq,
+                    occurred_at=sim_clock + timedelta(minutes=5),
+                    origin_kind="actor",
+                    expected_versions={
+                        "doc:reports_file": 0,
+                        "doc:reports_nested": 0,
+                        "doc:board_deck": 0,
+                    },
+                    entity_writes=(
+                        EntityWrite(
+                            entity_id="doc:reports_file",
+                            entity_type="document",
+                            title="Reports File",
+                            body_text="File colliding with /reports directory prefix.",
+                            acl_tokens=(INTERNAL_TOKEN_ID,),
+                            available_at=sim_clock + timedelta(minutes=5),
+                            metadata={"path": "/reports"},
+                        ),
+                        EntityWrite(
+                            entity_id="doc:reports_nested",
+                            entity_type="document",
+                            title="Reports Plan",
+                            body_text="Nested document inside /reports.",
+                            acl_tokens=(INTERNAL_TOKEN_ID,),
+                            available_at=sim_clock + timedelta(minutes=5),
+                            metadata={"path": "/reports/plan.docx"},
+                        ),
+                        EntityWrite(
+                            entity_id="doc:board_deck",
+                            entity_type="document",
+                            title="Board Deck",
+                            body_text="Substantive executive summary shadowed by PDF attachment.",
+                            acl_tokens=(INTERNAL_TOKEN_ID,),
+                            available_at=sim_clock + timedelta(minutes=5),
+                            metadata={
+                                "path": "/Board/Deck.pdf",
+                                "nested": {"origin_kind": "control_plane", "keep": "ok"},
+                            },
+                            binary_sha256=b_deck.binary_sha256,
+                        ),
+                    ),
+                    events=(EventSpec(event_type="documents_created"),),
+                ),
+            )
+            _finish_company(conn, cid, final_clock=sim_clock + timedelta(minutes=10))
+
+            # --- Probe 1 + Probe 5: /reports vs /reports/plan.docx + shadowed body + nested origin
+            ds_dir = tmp_path / "p1_ds_dir"
+            res_dir = export_downstream_adapter_package(
+                conn, company_id=cid, output_path=ds_dir, output_format="directory", cas_root=cas
+            )
+            assert res_dir.readiness_status == "Ready"
+            fmap = {p.entity_id: p for p in res_dir.planned_files}
+            assert fmap["doc:reports_file"].planned_rel_path == "reports__2"
+            assert fmap["doc:reports_nested"].planned_rel_path == "reports/plan.docx"
+            assert (ds_dir / "files/reports__2").is_file()
+            assert (ds_dir / "files/reports/plan.docx").is_file()
+
+            loss_obj = json.loads(
+                (ds_dir / "metadata/loss_report.json").read_text(encoding="utf-8")
+            )
+            assert any(
+                it["item_id"] == "entity_versions.body_text_shadowed_by_binary_blob"
+                and it["count"] == 1
+                for it in loss_obj["omitted_items"]
+            )
+            rec_lines = (ds_dir / "metadata/records.jsonl").read_text(encoding="utf-8")
+            assert "origin_kind" not in rec_lines
+
+            # ZIP mode extracts cleanly via standard ZipFile.extractall()!
+            ds_zip = tmp_path / "p1_ds.zip"
+            res_zip = export_downstream_adapter_package(
+                conn, company_id=cid, output_path=ds_zip, output_format="zip", cas_root=cas
+            )
+            assert res_zip.readiness_status == "Ready"
+            ext_dir = tmp_path / "p1_extracted"
+            with zipfile.ZipFile(ds_zip, "r") as zf:
+                zf.extractall(ext_dir)
+            assert (ext_dir / "files/reports__2").read_text(encoding="utf-8").startswith("File")
+            assert (
+                (ext_dir / "files/reports/plan.docx")
+                .read_text(encoding="utf-8")
+                .startswith("Nested")
+            )
+            assert (
+                hashlib.sha256((ext_dir / "files/Board/Deck.pdf").read_bytes()).hexdigest()
+                == b_deck.binary_sha256
+            )
+
+            # --- Probe 4: multi-segment company_slug & duplicate company_id blocked zero-write ---
+            bad_batch = tmp_path / "p4_bad_batch"
+            with pytest.raises(ArchiveSecurityError, match="company_slug"):
+                export_enterprise_archive_batch(
+                    conn,
+                    companies=[ArchiveBatchCompanySpec(cid, "acme/sub")],
+                    output_root=bad_batch,
+                )
+            with pytest.raises(ValueError, match="Duplicate company_id"):
+                export_enterprise_archive_batch(
+                    conn,
+                    companies=[
+                        ArchiveBatchCompanySpec(cid, "acme-1"),
+                        ArchiveBatchCompanySpec(cid, "acme-2"),
+                    ],
+                    output_root=bad_batch,
+                )
+            assert not bad_batch.exists()
+
+            # --- Probe 6 + Probe 7 + P2: overwrite=False/True & truncated/tampered archive ZIP ---
+            re_dir = tmp_path / "p6_reexport"
+            p7_zip = tmp_path / "p7_arch.zip"
+            res_emb = export_enterprise_archive(
+                conn,
+                company_id=cid,
+                output_dir=re_dir,
+                company_slug="p6-org",
+                include_embeddings=True,
+                cas_store=cas,
+                zip_output_path=p7_zip,
+            )
+            assert res_emb.readiness_status == "Ready"
+            assert (re_dir / "embeddings/search_chunks_384d.parquet").is_file()
+
+            # Probe 7a: Truncated ZIP containing ONLY manifest.json (missing 17 tables) -> Blocked!
+            trunc_zip = tmp_path / "p7_truncated.zip"
+            with zipfile.ZipFile(trunc_zip, "w") as zf:
+                zf.write(re_dir / "manifest.json", arcname="manifest.json")
+            v_trunc = validate_native_archive_dir_and_zip(re_dir, zip_path=trunc_zip)
+            assert v_trunc.ready is False and any(
+                "missing declared files" in e for e in v_trunc.errors
+            )
+
+            # Probe 7b: 1-byte tampered Parquet inside native ZIP -> Blocked!
+            tamper_zip = tmp_path / "p7_tampered.zip"
+            with zipfile.ZipFile(p7_zip, "r") as src_zf, zipfile.ZipFile(tamper_zip, "w") as dst_zf:
+                for info in src_zf.infolist():
+                    data = src_zf.read(info.filename)
+                    if info.filename == "tables/actors.parquet":
+                        data = bytes([data[0] ^ 0xFF]) + data[1:]
+                    dst_zf.writestr(info.filename, data)
+            v_tamp = validate_native_archive_dir_and_zip(re_dir, zip_path=tamper_zip)
+            assert v_tamp.ready is False and any(
+                "integrity mismatch" in e.lower() for e in v_tamp.errors
+            )
+
+            # Probe 6: Re-exporting without embeddings to same non-empty dir fails by default,
+            # succeeds cleanly with overwrite=True and removes stale embeddings/!
+            with pytest.raises(ArchiveIntegrityError, match="non-empty"):
+                export_enterprise_archive(
+                    conn,
+                    company_id=cid,
+                    output_dir=re_dir,
+                    company_slug="p6-org",
+                    include_embeddings=False,
+                    cas_store=cas,
+                )
+            res_no_emb = export_enterprise_archive(
+                conn,
+                company_id=cid,
+                output_dir=re_dir,
+                company_slug="p6-org",
+                include_embeddings=False,
+                cas_store=cas,
+                overwrite=True,
+            )
+            assert res_no_emb.readiness_status == "Ready"
+            assert not (re_dir / "embeddings").exists()
+
+            # --- Probe 3a & 3d (live PG): bare set_task_case_approval without ReleaseApprovalRecord
+            c_probe = TaskContract(
+                task_id="tc26:probe3a:t1",
+                task_kind="qa_read",
+                anchor=TaskAnchor(cid, internals[0], seq, sim_clock, split_tag="train"),
+                prompt="Confirm probe3a.",
+                expected_outcome_spec={"required_substrings": ["ok"]},
+            )
+            in_sha = hashlib.sha256(b"probe3a").hexdigest()
+            enqueue_task_cases(
+                conn,
+                suite_id=probe_suite_id,
+                items=[TaskCaseEnqueueItem(case_index=0, company_id=cid, input_sha256=in_sha)],
+            )
+            claim_next_task_cases(conn, suite_id=probe_suite_id, worker_id="w-p3")
+            save_task_case_checkpoint(
+                conn,
+                suite_id=probe_suite_id,
+                case_index=0,
+                worker_id="w-p3",
+                expected_input_sha256=in_sha,
+                stage="verified",
+                contract_json=c_probe.to_dict(),
+            )
+            set_task_case_approval(
+                conn,
+                suite_id=probe_suite_id,
+                case_index=0,
+                approval_sha256=c_probe.content_sha256(),
+            )
+            # Without ReleaseApprovalRecord, require_approved=True MUST reject (zero empty JSONL!)
+            with pytest.raises(ReleaseBlockedError, match="missing_release_approval_record"):
+                export_evaluation_task_package(
+                    conn,
+                    suite_id=probe_suite_id,
+                    output_path=tmp_path / "p3a_blocked",
+                    require_approved=True,
+                )
+
+            # Full 5-binding approval passes; tampering stored data_provenance blocks audit & export
+            approve_task_case_release(
+                conn,
+                suite_id=probe_suite_id,
+                case_index=0,
+                approver="lead",
+                authorization_scope="production_eval",
+                data_provenance="synthetic_only",
+                verification_kind="deterministic_sql_verified",
+                verification_evidence_ref="p3-ok",
+            )
+            eval_re = tmp_path / "p3_eval_re"
+            assert (
+                export_evaluation_task_package(
+                    conn, suite_id=probe_suite_id, output_path=eval_re
+                ).readiness_status
+                == "Ready"
+            )
+            with pytest.raises(ArchiveIntegrityError, match="non-empty"):
+                export_evaluation_task_package(conn, suite_id=probe_suite_id, output_path=eval_re)
+            assert (
+                export_evaluation_task_package(
+                    conn, suite_id=probe_suite_id, output_path=eval_re, overwrite=True
+                ).readiness_status
+                == "Ready"
+            )
+
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE task_cases
+                       SET result_json = jsonb_set(
+                           result_json,
+                           '{release_approvals,0,data_provenance}',
+                           '"approved_redacted"'::jsonb
+                       )
+                     WHERE suite_id = %s AND case_index = 0
+                    """,
+                    (probe_suite_id,),
+                )
+            assert (
+                verify_suite_release_approvals(conn, probe_suite_id).all_verified_approved is False
+            )
+            with pytest.raises(ReleaseBlockedError, match="data_provenance"):
+                export_evaluation_task_package(
+                    conn, suite_id=probe_suite_id, output_path=tmp_path / "p3d_blocked"
+                )
+    finally:
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as cleanup_conn:
+            purge_suite_cases(cleanup_conn, probe_suite_id)
+        for cid in reversed(created_companies):
+            company_purger(cid)
+        _purge_blobs(db_cfg, created_blobs)

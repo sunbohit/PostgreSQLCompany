@@ -12,10 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
+import shutil
 import tempfile
 import zipfile
-from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -32,7 +31,6 @@ from pgcompany.contracts.archive import (
 from pgcompany.contracts.export import (
     DOWNSTREAM_PACKAGE_FORMAT_VERSION,
     DownstreamOutputFormat,
-    DownstreamValidatorVerdict,
     ExportAddedItem,
     ExportExcludedNonBusinessItem,
     ExportLossReport,
@@ -42,9 +40,23 @@ from pgcompany.contracts.export import (
 )
 from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.verification import SplitTag
+from pgcompany.operations._exporter_validate import (
+    check_file_directory_prefix_collisions as check_file_directory_prefix_collisions,
+)
+from pgcompany.operations._exporter_validate import (
+    collect_ancestor_dir_prefixes,
+)
+from pgcompany.operations._exporter_validate import (
+    validate_downstream_package as validate_downstream_package,
+)
+from pgcompany.operations._exporter_validate import (
+    validate_zip_members_safe as validate_zip_members_safe,
+)
 from pgcompany.store._archive_parquet import (
     CASReadSource,
-    compute_file_sha256_and_size,
+    assert_export_dir_ready,
+    commit_staged_export_dir,
+    create_staging_export_dir,
     resolve_cas_blob_path_readonly,
     stream_copy_and_verify_file,
 )
@@ -77,10 +89,6 @@ _FORBIDDEN_OS_ROOT_SEGMENTS: frozenset[str] = frozenset(
         "windows",
     }
 )
-
-
-def _reject_non_finite(token: str) -> Any:
-    raise ArchiveIntegrityError(f"Non-finite JSON constant in export manifest: {token!r}")
 
 
 def _validate_downstream_raw_path(
@@ -188,28 +196,40 @@ def build_conflict_free_plan(
         for ent in snapshot.entities
     ]
 
-    # Reserve all non-colliding / rank-1 lowercased paths first so suffixes NEVER collide
+    # Collect all case-insensitive strict ancestor directory prefixes so files like "/reports"
+    # NEVER collide with nested paths like "/reports/plan.docx" (unextractable in dir & ZIP).
+    reserved_dir_prefixes: set[str] = collect_ancestor_dir_prefixes(validated_paths)
+
+    # Reserve all non-colliding / rank-1 lowercased file paths that do NOT collide with a dir
     reserved_paths: set[str] = set()
     for ent, norm_path in zip(snapshot.entities, validated_paths, strict=True):
-        if ent.path_rank == 1:
-            reserved_paths.add(norm_path.lower())
+        low = norm_path.lower()
+        if ent.path_rank == 1 and low not in reserved_dir_prefixes:
+            reserved_paths.add(low)
 
     planned_files: list[PlannedDownstreamFile] = []
     renamed_files: list[dict[str, str]] = []
+    shadowed_body_count = 0
     for ent, norm_path in zip(snapshot.entities, validated_paths, strict=True):
-        if ent.path_rank == 1:
+        low = norm_path.lower()
+        hits_dir_prefix = low in reserved_dir_prefixes
+        if ent.path_rank == 1 and not hits_dir_prefix:
             final_rel = norm_path
             path_renamed = False
             rename_reason: str | None = None
         else:
             n = max(2, ent.path_rank)
             final_rel = _append_disambiguation_suffix(norm_path, n)
-            while final_rel.lower() in reserved_paths:
+            while final_rel.lower() in reserved_paths or final_rel.lower() in reserved_dir_prefixes:
                 n += 1
                 final_rel = _append_disambiguation_suffix(norm_path, n)
             reserved_paths.add(final_rel.lower())
             path_renamed = True
-            rename_reason = f"case_insensitive_path_collision(group_size={ent.path_group_size})"
+            rename_reason = (
+                "file_vs_directory_prefix_collision"
+                if hits_dir_prefix
+                else f"case_insensitive_path_collision(group_size={ent.path_group_size})"
+            )
             renamed_files.append(
                 {
                     "entity_id": ent.entity_id,
@@ -224,6 +244,14 @@ def build_conflict_free_plan(
                     f"{norm_path} -> {final_rel} ({rename_reason})",
                 )
             )
+
+        has_nonempty_body = (
+            ent.has_nonempty_body_text
+            if ent.has_nonempty_body_text is not None
+            else (ent.body_byte_size > 0)
+        )
+        if ent.binary_sha256 is not None and has_nonempty_body:
+            shadowed_body_count += 1
 
         byte_size = (
             ent.blob_byte_size
@@ -268,6 +296,16 @@ def build_conflict_free_plan(
             count=len(planned_files),
         )
     ]
+    if shadowed_body_count > 0:
+        omitted_items.append(
+            ExportOmittedItem(
+                "entity_field",
+                "entity_versions.body_text_shadowed_by_binary_blob",
+                "Non-empty entity_versions.body_text omitted because CAS binary attachment bytes "
+                "were exported for the record",
+                count=shadowed_body_count,
+            )
+        )
     for k, reason_txt in (
         ("deleted_entity_heads", "Logically deleted entities excluded from live downstream export"),
         (
@@ -424,9 +462,10 @@ def write_downstream_package_streaming(
     loss_report: ExportLossReport,
     cas_root: CASReadSource | Path | str | None,
     batch_size: int = 512,
+    overwrite: bool = False,
 ) -> tuple[dict[str, str], str]:
     """Pass 2: Stream CAS binaries & PG text bodies into directory or disk-backed ZIP."""
-    if output_path.exists() and output_path.is_symlink():
+    if output_path.is_symlink():
         raise ArchiveSecurityError(f"Export output_path must not be a symlink: {output_path}")
 
     binary_items = [p for p in planned_files if p.binary_sha256 is not None]
@@ -453,75 +492,88 @@ def write_downstream_package_streaming(
     ).encode("utf-8")
 
     if output_format == "directory":
-        out_root = output_path.resolve()
-        out_root.mkdir(parents=True, exist_ok=True)
-        for p in binary_items:
-            if p.binary_sha256 is None or cas_root is None:
-                raise ArchiveIntegrityError("Missing CAS reference during directory export")
-            src_blob = resolve_cas_blob_path_readonly(cas_root, p.binary_sha256)
-            arcname = f"files/{p.planned_rel_path}"
-            n_bytes = stream_copy_and_verify_file(
-                src_blob, out_root / arcname, expected_sha256=p.binary_sha256
-            )
-            written_hashes[p.planned_rel_path] = p.binary_sha256
-            manifest_entries.append({"path": arcname, "sha256": p.binary_sha256, "bytes": n_bytes})
-            record_lines.append(
-                json.dumps(
-                    p.to_metadata_dict(written_sha256=p.binary_sha256, written_bytes=n_bytes),
-                    sort_keys=True,
-                    ensure_ascii=False,
+        target_dir = assert_export_dir_ready(output_path, overwrite=overwrite)
+        stage_dir = create_staging_export_dir(target_dir)
+        try:
+            for p in binary_items:
+                if p.binary_sha256 is None or cas_root is None:
+                    raise ArchiveIntegrityError("Missing CAS reference during directory export")
+                src_blob = resolve_cas_blob_path_readonly(cas_root, p.binary_sha256)
+                arcname = f"files/{p.planned_rel_path}"
+                n_bytes = stream_copy_and_verify_file(
+                    src_blob, stage_dir / arcname, expected_sha256=p.binary_sha256
                 )
-            )
-        for eid, ver, body_text in stream_downstream_entity_bodies(
-            conn, company_id=company_id, entity_version_pairs=text_pairs, batch_size=batch_size
-        ):
-            p = text_by_key[(eid, ver)]
-            arcname = f"files/{p.planned_rel_path}"
-            dst = out_root / arcname
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            data = body_text.encode("utf-8")
-            sha = hashlib.sha256(data).hexdigest()
-            dst.write_bytes(data)
-            written_hashes[p.planned_rel_path] = sha
-            manifest_entries.append({"path": arcname, "sha256": sha, "bytes": len(data)})
-            record_lines.append(
-                json.dumps(
-                    p.to_metadata_dict(written_sha256=sha, written_bytes=len(data)),
-                    sort_keys=True,
-                    ensure_ascii=False,
+                written_hashes[p.planned_rel_path] = p.binary_sha256
+                manifest_entries.append(
+                    {"path": arcname, "sha256": p.binary_sha256, "bytes": n_bytes}
                 )
-            )
+                record_lines.append(
+                    json.dumps(
+                        p.to_metadata_dict(written_sha256=p.binary_sha256, written_bytes=n_bytes),
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                )
+            for eid, ver, body_text in stream_downstream_entity_bodies(
+                conn, company_id=company_id, entity_version_pairs=text_pairs, batch_size=batch_size
+            ):
+                p = text_by_key[(eid, ver)]
+                arcname = f"files/{p.planned_rel_path}"
+                dst = stage_dir / arcname
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                data = body_text.encode("utf-8")
+                sha = hashlib.sha256(data).hexdigest()
+                dst.write_bytes(data)
+                written_hashes[p.planned_rel_path] = sha
+                manifest_entries.append({"path": arcname, "sha256": sha, "bytes": len(data)})
+                record_lines.append(
+                    json.dumps(
+                        p.to_metadata_dict(written_sha256=sha, written_bytes=len(data)),
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                )
 
-        records_bytes = ("\n".join(sorted(record_lines)) + ("\n" if record_lines else "")).encode(
-            "utf-8"
-        )
-        for meta_rel, payload in (
-            ("metadata/containers.jsonl", containers_bytes),
-            ("metadata/records.jsonl", records_bytes),
-            ("metadata/loss_report.json", loss_bytes),
-        ):
-            dst_meta = out_root / meta_rel
-            dst_meta.parent.mkdir(parents=True, exist_ok=True)
-            dst_meta.write_bytes(payload)
-            manifest_entries.append(
-                {
-                    "path": meta_rel,
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "bytes": len(payload),
-                }
+            if len(written_hashes) != len(planned_files):
+                raise ArchiveIntegrityError(
+                    f"Downstream Pass-2 completeness mismatch: wrote {len(written_hashes)} "
+                    f"files != {len(planned_files)} planned files"
+                )
+
+            records_bytes = (
+                "\n".join(sorted(record_lines)) + ("\n" if record_lines else "")
+            ).encode("utf-8")
+            for meta_rel, payload in (
+                ("metadata/containers.jsonl", containers_bytes),
+                ("metadata/records.jsonl", records_bytes),
+                ("metadata/loss_report.json", loss_bytes),
+            ):
+                dst_meta = stage_dir / meta_rel
+                dst_meta.parent.mkdir(parents=True, exist_ok=True)
+                dst_meta.write_bytes(payload)
+                manifest_entries.append(
+                    {
+                        "path": meta_rel,
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                        "bytes": len(payload),
+                    }
+                )
+            manifest_obj, manifest_sha = _build_downstream_manifest(
+                company_id=company_id,
+                split_tag=split_tag,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+                file_entries=manifest_entries,
             )
-        manifest_obj, manifest_sha = _build_downstream_manifest(
-            company_id=company_id,
-            split_tag=split_tag,
-            snapshot_seq=snapshot_seq,
-            as_of=as_of,
-            file_entries=manifest_entries,
-        )
-        (out_root / "export_manifest.json").write_text(
-            json.dumps(manifest_obj, indent=2, sort_keys=True, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        return written_hashes, manifest_sha
+            (stage_dir / "export_manifest.json").write_text(
+                json.dumps(manifest_obj, indent=2, sort_keys=True, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            commit_staged_export_dir(stage_dir, target_dir, overwrite=overwrite)
+            return written_hashes, manifest_sha
+        except BaseException:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
 
     # output_format == "zip": disk-backed tempfile ZIP (ZERO full-archive in-memory BytesIO)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -566,6 +618,13 @@ def write_downstream_package_streaming(
                         ensure_ascii=False,
                     )
                 )
+
+            if len(written_hashes) != len(planned_files):
+                raise ArchiveIntegrityError(
+                    f"Downstream Pass-2 completeness mismatch: wrote {len(written_hashes)} "
+                    f"files != {len(planned_files)} planned files"
+                )
+
             records_bytes = (
                 "\n".join(sorted(record_lines)) + ("\n" if record_lines else "")
             ).encode("utf-8")
@@ -598,182 +657,9 @@ def write_downstream_package_streaming(
     return written_hashes, manifest_sha
 
 
-def validate_zip_members_safe(zip_path: Path) -> tuple[list[str], list[str]]:
-    """Inspect every ZIP member for symlinks, Zip Slip, ADS, scripts, and CI duplicates."""
-    errors: list[str] = []
-    members: list[str] = []
-    seen_lower: set[str] = set()
-    if zip_path.is_symlink() or not zip_path.is_file():
-        return [], [f"ZIP file missing or is a symlink: {zip_path}"]
-    try:
-        with zipfile.ZipFile(zip_path, mode="r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                unix_mode = info.external_attr >> 16
-                if stat.S_ISLNK(unix_mode):
-                    errors.append(f"Symlink ZIP entry rejected: {info.filename!r}")
-                    continue
-                try:
-                    norm = validate_safe_relative_path(info.filename, forbid_scripts=True)
-                except ArchiveSecurityError as exc:
-                    errors.append(str(exc))
-                    continue
-                low = norm.lower()
-                if low in seen_lower:
-                    errors.append(f"Case-insensitive duplicate ZIP member: {norm!r}")
-                    continue
-                seen_lower.add(low)
-                members.append(norm)
-    except Exception as exc:
-        errors.append(f"Unreadable ZIP archive {zip_path}: {exc}")
-    return members, errors
-
-
-def _verify_downstream_manifest_and_records(
-    *,
-    raw_manifest_text: str,
-    actual_non_manifest_files: set[str],
-    hash_and_size_fn: Any,
-    records_jsonl_text: str | None,
-    errors: list[str],
-) -> None:
-    try:
-        manifest = json.loads(raw_manifest_text, parse_constant=_reject_non_finite)
-    except Exception as exc:
-        errors.append(f"Corrupt export_manifest.json: {exc}")
-        return
-    declared_sha = str(manifest.get("manifest_sha256", ""))
-    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
-    if canonical_sha256(body) != declared_sha:
-        errors.append("export_manifest.json manifest_sha256 mismatch")
-
-    declared_entries = manifest.get("files", [])
-    declared_paths = {str(e["path"]) for e in declared_entries if isinstance(e, Mapping)}
-    if actual_non_manifest_files != declared_paths:
-        errors.append("Package members do not match export_manifest.json files[]")
-    for entry in declared_entries:
-        rel = str(entry["path"])
-        if rel not in actual_non_manifest_files:
-            errors.append(f"Missing declared file: {rel}")
-            continue
-        sha, sz = hash_and_size_fn(rel)
-        if sha != entry["sha256"] or sz != entry["bytes"]:
-            errors.append(f"Integrity mismatch for {rel!r}")
-    if records_jsonl_text is not None:
-        for ln in records_jsonl_text.splitlines():
-            if ln.strip() and "origin_kind" in json.loads(ln):
-                errors.append("Internal field 'origin_kind' leaked into metadata/records.jsonl")
-                break
-
-
-def validate_downstream_package(
-    package_path: Path,
-    *,
-    output_format: DownstreamOutputFormat,
-) -> DownstreamValidatorVerdict:
-    """Built-in fail-closed structural, security, and SHA-256 final check for downstream packs."""
-    errors: list[str] = []
-    if output_format == "directory":
-        if package_path.is_symlink() or not package_path.is_dir():
-            return DownstreamValidatorVerdict(
-                is_valid=False,
-                errors=(f"Downstream package directory invalid or symlink: {package_path}",),
-                message="Invalid downstream package directory",
-                validator_name="builtin_downstream",
-            )
-        resolved_root = package_path.resolve()
-        disk_files: set[str] = set()
-        seen_lower: set[str] = set()
-        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-            cur = Path(dirpath)
-            for dn in dirnames:
-                if (cur / dn).is_symlink():
-                    errors.append(f"Symlink directory rejected: {cur / dn}")
-            for fn in filenames:
-                fp = cur / fn
-                if fp.is_symlink():
-                    errors.append(f"Symlink file rejected: {fp}")
-                    continue
-                rfp = fp.resolve()
-                if not rfp.is_relative_to(resolved_root):
-                    errors.append(f"Path escape rejected: {fp}")
-                    continue
-                try:
-                    norm = validate_safe_relative_path(
-                        rfp.relative_to(resolved_root).as_posix(), forbid_scripts=True
-                    )
-                except ArchiveSecurityError as exc:
-                    errors.append(str(exc))
-                    continue
-                if norm.lower() in seen_lower:
-                    errors.append(f"Case-insensitive duplicate path: {norm!r}")
-                seen_lower.add(norm.lower())
-                disk_files.add(norm)
-
-        if "export_manifest.json" not in disk_files:
-            errors.append("Missing export_manifest.json")
-        else:
-            rec_path = resolved_root / "metadata/records.jsonl"
-            _verify_downstream_manifest_and_records(
-                raw_manifest_text=(resolved_root / "export_manifest.json").read_text(
-                    encoding="utf-8"
-                ),
-                actual_non_manifest_files=disk_files - {"export_manifest.json"},
-                hash_and_size_fn=lambda rel: compute_file_sha256_and_size(resolved_root / rel),
-                records_jsonl_text=rec_path.read_text(encoding="utf-8")
-                if rec_path.is_file()
-                else None,
-                errors=errors,
-            )
-        return DownstreamValidatorVerdict(
-            is_valid=not errors,
-            errors=tuple(errors),
-            message="OK" if not errors else "; ".join(errors),
-            validator_name="builtin_downstream",
-        )
-
-    members, zip_errors = validate_zip_members_safe(package_path)
-    errors.extend(zip_errors)
-    member_set = set(members)
-    if "export_manifest.json" not in member_set:
-        errors.append("ZIP missing export_manifest.json")
-    else:
-        with zipfile.ZipFile(package_path, mode="r") as zf:
-
-            def _zip_hash(rel: str) -> tuple[str, int]:
-                h = hashlib.sha256()
-                sz = 0
-                with zf.open(rel, mode="r") as fh:
-                    while True:
-                        chunk = fh.read(_STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                        sz += len(chunk)
-                return h.hexdigest(), sz
-
-            _verify_downstream_manifest_and_records(
-                raw_manifest_text=zf.read("export_manifest.json").decode("utf-8"),
-                actual_non_manifest_files=member_set - {"export_manifest.json"},
-                hash_and_size_fn=_zip_hash,
-                records_jsonl_text=(
-                    zf.read("metadata/records.jsonl").decode("utf-8")
-                    if "metadata/records.jsonl" in member_set
-                    else None
-                ),
-                errors=errors,
-            )
-    return DownstreamValidatorVerdict(
-        is_valid=not errors,
-        errors=tuple(errors),
-        message="OK" if not errors else "; ".join(errors),
-        validator_name="builtin_downstream_zip",
-    )
-
-
 __all__ = [
     "build_conflict_free_plan",
+    "check_file_directory_prefix_collisions",
     "stream_directory_to_zip",
     "validate_downstream_package",
     "validate_zip_members_safe",

@@ -12,7 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import tempfile
+import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +38,8 @@ from pgcompany.contracts.archive import (
     CasPackMeta,
     EmbeddingSidecarMeta,
     EnterpriseArchiveManifest,
+    default_pgcompany_version,
+    validate_company_slug,
 )
 from pgcompany.contracts.verification import SplitTag
 
@@ -56,26 +60,85 @@ def resolve_cas_blob_path_readonly(
     cas_source: CASReadSource | Path | str,
     binary_sha256: str,
 ) -> Path:
-    """Resolve a CAS blob path strictly inside its root and reject symlinks/escapes."""
+    """Resolve a CAS blob path strictly inside its root, checking symlinks BEFORE ``resolve()``."""
     digest = binary_sha256.strip().lower()
     if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
         raise ValueError(f"Invalid SHA-256 hex digest: {binary_sha256!r}")
     if isinstance(cas_source, CASReadSource):
-        root_dir = cas_source.root.resolve()
+        raw_root = cas_source.root
         candidate = cas_source.physical_path(digest)
     else:
-        root_dir = Path(cas_source).resolve()
-        candidate = root_dir / "blobs" / digest[:2] / digest[2:4] / digest
-    if root_dir.is_symlink():
-        raise ArchiveSecurityError(f"CAS root must not be a symlink: {root_dir}")
-    if candidate.is_symlink():
-        raise ArchiveSecurityError(f"CAS blob must not be a symlink: {candidate}")
+        raw_root = Path(cas_source)
+        candidate = raw_root / "blobs" / digest[:2] / digest[2:4] / digest
+
+    # Check symlink on raw_root and EVERY intermediate CAS directory BEFORE calling .resolve()!
+    if raw_root.is_symlink():
+        raise ArchiveSecurityError(f"CAS root must not be a symlink: {raw_root}")
+    p_blobs = raw_root / "blobs"
+    p_d1 = p_blobs / digest[:2]
+    p_d2 = p_d1 / digest[2:4]
+    p_file = p_d2 / digest
+    for seg in (p_blobs, p_d1, p_d2, p_file, candidate):
+        if seg.is_symlink():
+            raise ArchiveSecurityError(f"CAS path component must not be a symlink: {seg}")
+
+    resolved_root = raw_root.resolve()
     resolved = candidate.resolve()
-    if not resolved.is_relative_to(root_dir):
+    if not resolved.is_relative_to(resolved_root):
         raise ArchiveSecurityError(f"CAS blob escapes CAS root: {candidate}")
     if not resolved.is_file():
         raise ArchiveIntegrityError(f"CAS blob missing on disk: {digest}")
     return resolved
+
+
+def assert_export_dir_ready(target_dir: Path, *, overwrite: bool) -> Path:
+    """Fail-closed preflight check on a directory export destination (blocks symlinks & dirty)."""
+    if target_dir.is_symlink():
+        raise ArchiveSecurityError(f"Export directory must not be a symlink: {target_dir}")
+    if target_dir.exists():
+        if not target_dir.is_dir():
+            raise ArchiveIntegrityError(
+                f"Export directory path exists and is not a directory: {target_dir}"
+            )
+        if not overwrite and any(target_dir.iterdir()):
+            raise ArchiveIntegrityError(
+                f"Refusing to export into non-empty directory {target_dir}; "
+                "clean the directory first or pass overwrite=True to replace atomically"
+            )
+    return target_dir
+
+
+def create_staging_export_dir(target_dir: Path) -> Path:
+    """Create a sibling temporary staging directory under ``target_dir.parent``."""
+    parent = target_dir.parent
+    if parent.is_symlink():
+        raise ArchiveSecurityError(f"Export parent directory must not be a symlink: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=".pgc-export-stage-", dir=str(parent)))
+
+
+def commit_staged_export_dir(
+    stage_dir: Path,
+    target_dir: Path,
+    *,
+    overwrite: bool,
+) -> Path:
+    """Replace ``target_dir`` cleanly with ``stage_dir`` (rollback-safe, zero stale files)."""
+    assert_export_dir_ready(target_dir, overwrite=overwrite)
+    if not target_dir.exists():
+        stage_dir.rename(target_dir)
+        return target_dir.resolve()
+
+    backup_dir = target_dir.parent / f".pgc-export-old-{uuid.uuid4().hex[:10]}"
+    target_dir.rename(backup_dir)
+    try:
+        stage_dir.rename(target_dir)
+    except BaseException:
+        if not target_dir.exists() and backup_dir.exists():
+            backup_dir.rename(target_dir)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    return target_dir.resolve()
 
 
 def stream_copy_and_verify_file(
@@ -320,7 +383,7 @@ def dump_company_to_archive_dir(
     output_dir: str | Path,
     company_slug: str,
     split_tag: SplitTag | None = None,
-    pgcompany_version: str = "0.1.1",
+    pgcompany_version: str | None = None,
     include_embeddings: bool = True,
     embedding_model_id: str | None = None,
     cas_store: CASReadSource | Path | str | None = None,
@@ -329,258 +392,281 @@ def dump_company_to_archive_dir(
     models_used: Sequence[str] = (),
     allow_non_terminal_lifecycle: bool = False,
     stream_batch_size: int = 4_096,
+    overwrite: bool = False,
 ) -> EnterpriseArchiveManifest:
     """Stream one company from PG 17 into a verified ``Plan 13`` Enterprise Archive directory.
 
     Runs strictly inside a ``SET LOCAL TRANSACTION READ ONLY`` snapshot using ``O(batch)``
-    ``fetchmany()`` streaming, writing the 17 authoritative tables in canonical ``COLLATE "C"``
-    order (zero ``control_interventions``, zero ``action_ledger``, zero ``task_cases``),
-    optional ``embeddings/`` sidecar, optional deduplicated ``cas/`` blobs, and signed
-    ``manifest.json``. Refuses non-terminal companies unless ``allow_non_terminal_lifecycle=True``.
+    ``fetchmany()`` streaming into a sibling staging directory before atomic commit, writing
+    the 17 authoritative tables in canonical ``COLLATE "C"`` order (zero ``control_interventions``,
+    zero ``action_ledger``, zero ``task_cases``), optional ``embeddings/`` sidecar, optional
+    deduplicated ``cas/`` blobs, and signed ``manifest.json``. Refuses non-terminal companies
+    unless ``allow_non_terminal_lifecycle=True``, and refuses non-empty target directories
+    unless ``overwrite=True``.
     """
-    out_root = Path(output_dir).resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-    tables_dir = out_root / "tables"
+    validate_company_slug(company_slug)
+    eff_pgcompany_version = (
+        pgcompany_version if pgcompany_version is not None else default_pgcompany_version()
+    )
+    target_dir = assert_export_dir_ready(Path(output_dir), overwrite=overwrite)
+    stage_dir = create_staging_export_dir(target_dir)
+    tables_dir = stage_dir / "tables"
     tables_dir.mkdir(parents=True, exist_ok=True)
 
     file_entries: list[ArchiveFileEntry] = []
     referenced_blobs: list[str] = []
 
-    with conn.transaction(), conn.cursor() as cur:
-        cur.execute("SET LOCAL TRANSACTION READ ONLY")
-        cur.execute("SELECT version_num FROM alembic_version LIMIT 1")
-        al_row = cur.fetchone()
-        if al_row is None:
-            raise ArchiveIntegrityError("Target database has no alembic_version row")
-        alembic_rev = str(al_row[0])
+    try:
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            cur.execute("SELECT version_num FROM alembic_version LIMIT 1")
+            al_row = cur.fetchone()
+            if al_row is None:
+                raise ArchiveIntegrityError("Target database has no alembic_version row")
+            alembic_rev = str(al_row[0])
 
-        cur.execute(
-            """
-            SELECT org_name, domain_pack, domain_pack_ver, policy_version,
-                   lifecycle_state, current_commit_seq, sim_clock, config_json
-              FROM companies
-             WHERE company_id = %s
-            """,
-            (company_id,),
-        )
-        hdr = cur.fetchone()
-        if hdr is None:
-            raise ValueError(f"Company {company_id} does not exist")
-        org_name, domain_pack, domain_pack_ver, policy_ver = (
-            str(hdr[0]),
-            str(hdr[1]),
-            str(hdr[2]),
-            str(hdr[3]),
-        )
-        lifecycle_raw = str(hdr[4])
-        final_seq = int(hdr[5])
-        sim_clock: datetime = hdr[6]
-        cfg_json: dict[str, Any] = dict(hdr[7]) if isinstance(hdr[7], dict) else {}
-        eff_split: SplitTag = split_tag or (
-            "train"
-            if cfg_json.get("split_tag") == "train"
-            else ("val" if cfg_json.get("split_tag") == "val" else "eval_holdout")
-        )
-        eff_lifecycle: Literal["finished", "stopped", "archived"]
-        if lifecycle_raw == "finished":
-            eff_lifecycle = "finished"
-        elif lifecycle_raw == "stopped":
-            eff_lifecycle = "stopped"
-        elif lifecycle_raw == "archived":
-            eff_lifecycle = "archived"
-        elif allow_non_terminal_lifecycle:
-            eff_lifecycle = "finished"
-        else:
-            raise ArchiveIntegrityError(
-                f"Refusing to archive non-terminal company {company_id} in "
-                f"lifecycle_state={lifecycle_raw!r}; freeze/finish the company first or pass "
-                "allow_non_terminal_lifecycle=True explicitly"
+            cur.execute(
+                """
+                SELECT org_name, domain_pack, domain_pack_ver, policy_version,
+                       lifecycle_state, current_commit_seq, sim_clock, config_json
+                  FROM companies
+                 WHERE company_id = %s
+                """,
+                (company_id,),
             )
+            hdr = cur.fetchone()
+            if hdr is None:
+                raise ValueError(f"Company {company_id} does not exist")
+            org_name, domain_pack, domain_pack_ver, policy_ver = (
+                str(hdr[0]),
+                str(hdr[1]),
+                str(hdr[2]),
+                str(hdr[3]),
+            )
+            lifecycle_raw = str(hdr[4])
+            final_seq = int(hdr[5])
+            sim_clock: datetime = hdr[6]
+            cfg_json: dict[str, Any] = dict(hdr[7]) if isinstance(hdr[7], dict) else {}
+            eff_split: SplitTag = split_tag or (
+                "train"
+                if cfg_json.get("split_tag") == "train"
+                else ("val" if cfg_json.get("split_tag") == "val" else "eval_holdout")
+            )
+            eff_lifecycle: Literal["finished", "stopped", "archived"]
+            if lifecycle_raw == "finished":
+                eff_lifecycle = "finished"
+            elif lifecycle_raw == "stopped":
+                eff_lifecycle = "stopped"
+            elif lifecycle_raw == "archived":
+                eff_lifecycle = "archived"
+            elif allow_non_terminal_lifecycle:
+                eff_lifecycle = "finished"
+            else:
+                raise ArchiveIntegrityError(
+                    f"Refusing to archive non-terminal company {company_id} in "
+                    f"lifecycle_state={lifecycle_raw!r}; freeze/finish the company first or pass "
+                    "allow_non_terminal_lifecycle=True explicitly"
+                )
 
-        cur.execute(
-            """
-            SELECT actor_kind, COUNT(*)::int
-              FROM actors
-             WHERE company_id = %s
-               AND actor_kind IN ('internal', 'external')
-             GROUP BY actor_kind
-            """,
-            (company_id,),
-        )
-        actor_counts: dict[str, int] = {"internal": 0, "external": 0}
-        for ak, cnt in cur.fetchall():
-            actor_counts[str(ak)] = int(cnt)
+            cur.execute(
+                """
+                SELECT actor_kind, COUNT(*)::int
+                  FROM actors
+                 WHERE company_id = %s
+                   AND actor_kind IN ('internal', 'external')
+                 GROUP BY actor_kind
+                """,
+                (company_id,),
+            )
+            actor_counts: dict[str, int] = {"internal": 0, "external": 0}
+            for ak, cnt in cur.fetchall():
+                actor_counts[str(ak)] = int(cnt)
 
-        ev_count = 0
-        for tbl in AUTHORITATIVE_ARCHIVE_TABLES:
-            cols = ARCHIVE_TABLE_COLUMNS[tbl]
-            col_sql = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
-            order_sql = sql.SQL(ARCHIVE_TABLE_ORDER_BY[tbl])  # static allow-listed literal
-            if tbl == "blob_objects":
+            ev_count = 0
+            for tbl in AUTHORITATIVE_ARCHIVE_TABLES:
+                cols = ARCHIVE_TABLE_COLUMNS[tbl]
+                col_sql = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
+                order_sql = sql.SQL(ARCHIVE_TABLE_ORDER_BY[tbl])  # static allow-listed literal
+                if tbl == "blob_objects":
+                    cur.execute(
+                        """
+                        SELECT b.binary_sha256,
+                               b.byte_size,
+                               b.mime_type,
+                               b.storage_uri,
+                               COUNT(ev.entity_id)::bigint AS ref_count,
+                               b.created_at
+                          FROM blob_objects b
+                          JOIN entity_versions ev
+                            ON ev.binary_sha256 = b.binary_sha256
+                           AND ev.company_id = %s
+                         GROUP BY b.binary_sha256, b.byte_size, b.mime_type,
+                                  b.storage_uri, b.created_at
+                         ORDER BY b.binary_sha256 COLLATE "C" ASC
+                        """,
+                        (company_id,),
+                    )
+                else:
+                    cur.execute(
+                        sql.SQL("SELECT {} FROM {} WHERE company_id = %s ORDER BY {}").format(
+                            col_sql, sql.Identifier(tbl), order_sql
+                        ),
+                        (company_id,),
+                    )
+
+                rel = f"tables/{tbl}.parquet"
+                if tbl == "companies":
+                    comp_rows: list[tuple[Any, ...]] = []
+                    for crow in _iter_cursor_batches(cur, batch_size=stream_batch_size):
+                        c_list = list(crow)
+                        c_list[4] = eff_lifecycle
+                        comp_rows.append(tuple(c_list))
+                    n_rows, n_bytes, sha = write_parquet_table(
+                        stage_dir / rel, tbl, comp_rows, batch_size=stream_batch_size
+                    )
+                elif tbl == "blob_objects":
+
+                    def _stream_blobs() -> Iterator[tuple[Any, ...]]:
+                        for brow in _iter_cursor_batches(cur, batch_size=stream_batch_size):
+                            referenced_blobs.append(str(brow[0]).strip())
+                            yield brow
+
+                    n_rows, n_bytes, sha = write_parquet_table(
+                        stage_dir / rel, tbl, _stream_blobs(), batch_size=stream_batch_size
+                    )
+                else:
+                    n_rows, n_bytes, sha = write_parquet_table(
+                        stage_dir / rel,
+                        tbl,
+                        _iter_cursor_batches(cur, batch_size=stream_batch_size),
+                        batch_size=stream_batch_size,
+                    )
+                    if tbl == "entity_versions":
+                        ev_count = n_rows
+
+                file_entries.append(
+                    ArchiveFileEntry(path=rel, sha256=sha, bytes=n_bytes, rows=n_rows)
+                )
+
+            # Optional embeddings sidecar (true O(batch) streaming!)
+            emb_meta = EmbeddingSidecarMeta(included=False)
+            if include_embeddings:
+                emb_dir = stage_dir / "embeddings"
+                emb_dir.mkdir(parents=True, exist_ok=True)
                 cur.execute(
                     """
-                    SELECT b.binary_sha256,
-                           b.byte_size,
-                           b.mime_type,
-                           b.storage_uri,
-                           COUNT(ev.entity_id)::bigint AS ref_count,
-                           b.created_at
-                      FROM blob_objects b
-                      JOIN entity_versions ev
-                        ON ev.binary_sha256 = b.binary_sha256
-                       AND ev.company_id = %s
-                     GROUP BY b.binary_sha256, b.byte_size, b.mime_type,
-                              b.storage_uri, b.created_at
-                     ORDER BY b.binary_sha256 COLLATE "C" ASC
+                    SELECT company_id, entity_id, version, chunk_ordinal, entity_type,
+                           parent_entity_id, parent_title, owner_actor_id, commit_seq,
+                           available_at, superseded_seq, superseded_available_at, acl_tokens,
+                           char_start, char_end, title_text, chunk_text, embedding::text
+                      FROM search_chunks
+                     WHERE company_id = %s
+                     ORDER BY entity_id COLLATE "C" ASC, version ASC, chunk_ordinal ASC
                     """,
                     (company_id,),
                 )
-            else:
-                cur.execute(
-                    sql.SQL("SELECT {} FROM {} WHERE company_id = %s ORDER BY {}").format(
-                        col_sql, sql.Identifier(tbl), order_sql
-                    ),
-                    (company_id,),
-                )
-
-            rel = f"tables/{tbl}.parquet"
-            if tbl == "companies":
-                comp_rows: list[tuple[Any, ...]] = []
-                for crow in _iter_cursor_batches(cur, batch_size=stream_batch_size):
-                    c_list = list(crow)
-                    c_list[4] = eff_lifecycle
-                    comp_rows.append(tuple(c_list))
-                n_rows, n_bytes, sha = write_parquet_table(
-                    out_root / rel, tbl, comp_rows, batch_size=stream_batch_size
-                )
-            elif tbl == "blob_objects":
-
-                def _stream_blobs() -> Iterator[tuple[Any, ...]]:
-                    for brow in _iter_cursor_batches(cur, batch_size=stream_batch_size):
-                        referenced_blobs.append(str(brow[0]).strip())
-                        yield brow
-
-                n_rows, n_bytes, sha = write_parquet_table(
-                    out_root / rel, tbl, _stream_blobs(), batch_size=stream_batch_size
-                )
-            else:
-                n_rows, n_bytes, sha = write_parquet_table(
-                    out_root / rel,
-                    tbl,
+                rel_sc = "embeddings/search_chunks_384d.parquet"
+                n_sc, b_sc, s_sc = write_parquet_table(
+                    stage_dir / rel_sc,
+                    "search_chunks",
                     _iter_cursor_batches(cur, batch_size=stream_batch_size),
                     batch_size=stream_batch_size,
                 )
-                if tbl == "entity_versions":
-                    ev_count = n_rows
+                file_entries.append(
+                    ArchiveFileEntry(path=rel_sc, sha256=s_sc, bytes=b_sc, rows=n_sc)
+                )
 
-            file_entries.append(ArchiveFileEntry(path=rel, sha256=sha, bytes=n_bytes, rows=n_rows))
+                cur.execute(
+                    """
+                    SELECT company_id, bm25_seq, embed_seq, updated_at
+                      FROM company_index_watermarks
+                     WHERE company_id = %s
+                    """,
+                    (company_id,),
+                )
+                rel_wm = "embeddings/company_index_watermarks.parquet"
+                n_wm, b_wm, s_wm = write_parquet_table(
+                    stage_dir / rel_wm,
+                    "company_index_watermarks",
+                    _iter_cursor_batches(cur, batch_size=stream_batch_size),
+                    batch_size=stream_batch_size,
+                )
+                file_entries.append(
+                    ArchiveFileEntry(path=rel_wm, sha256=s_wm, bytes=b_wm, rows=n_wm)
+                )
+                emb_meta = EmbeddingSidecarMeta(
+                    included=True,
+                    model_id=embedding_model_id,
+                    dimensions=384,
+                    chunk_count=n_sc,
+                )
 
-        # Optional embeddings sidecar (true O(batch) streaming!)
-        emb_meta = EmbeddingSidecarMeta(included=False)
-        if include_embeddings:
-            emb_dir = out_root / "embeddings"
-            emb_dir.mkdir(parents=True, exist_ok=True)
-            cur.execute(
-                """
-                SELECT company_id, entity_id, version, chunk_ordinal, entity_type,
-                       parent_entity_id, parent_title, owner_actor_id, commit_seq,
-                       available_at, superseded_seq, superseded_available_at, acl_tokens,
-                       char_start, char_end, title_text, chunk_text, embedding::text
-                  FROM search_chunks
-                 WHERE company_id = %s
-                 ORDER BY entity_id COLLATE "C" ASC, version ASC, chunk_ordinal ASC
-                """,
-                (company_id,),
-            )
-            rel_sc = "embeddings/search_chunks_384d.parquet"
-            n_sc, b_sc, s_sc = write_parquet_table(
-                out_root / rel_sc,
-                "search_chunks",
-                _iter_cursor_batches(cur, batch_size=stream_batch_size),
-                batch_size=stream_batch_size,
-            )
-            file_entries.append(ArchiveFileEntry(path=rel_sc, sha256=s_sc, bytes=b_sc, rows=n_sc))
-
-            cur.execute(
-                """
-                SELECT company_id, bm25_seq, embed_seq, updated_at
-                  FROM company_index_watermarks
-                 WHERE company_id = %s
-                """,
-                (company_id,),
-            )
-            rel_wm = "embeddings/company_index_watermarks.parquet"
-            n_wm, b_wm, s_wm = write_parquet_table(
-                out_root / rel_wm,
-                "company_index_watermarks",
-                _iter_cursor_batches(cur, batch_size=stream_batch_size),
-                batch_size=stream_batch_size,
-            )
-            file_entries.append(ArchiveFileEntry(path=rel_wm, sha256=s_wm, bytes=b_wm, rows=n_wm))
-            emb_meta = EmbeddingSidecarMeta(
+        # Optional CAS blob pack outside DB transaction (true 1 MiB streaming copy + SHA-256 check)
+        cas_meta = CasPackMeta(included=False)
+        if cas_store is not None and referenced_blobs:
+            total_cas_bytes = 0
+            for sha_hex in sorted(set(referenced_blobs)):
+                src_blob = resolve_cas_blob_path_readonly(cas_store, sha_hex)
+                rel_blob = f"cas/blobs/{sha_hex[:2]}/{sha_hex[2:4]}/{sha_hex}"
+                dst = stage_dir / rel_blob
+                n_blob_bytes = stream_copy_and_verify_file(src_blob, dst, expected_sha256=sha_hex)
+                file_entries.append(
+                    ArchiveFileEntry(path=rel_blob, sha256=sha_hex, bytes=n_blob_bytes, rows=None)
+                )
+                total_cas_bytes += n_blob_bytes
+            cas_meta = CasPackMeta(
                 included=True,
-                model_id=embedding_model_id,
-                dimensions=384,
-                chunk_count=n_sc,
+                blob_count=len(set(referenced_blobs)),
+                total_bytes=total_cas_bytes,
             )
 
-    # Optional CAS blob pack outside DB transaction (true 1 MiB streaming copy + SHA-256 check)
-    cas_meta = CasPackMeta(included=False)
-    if cas_store is not None and referenced_blobs:
-        total_cas_bytes = 0
-        for sha_hex in sorted(set(referenced_blobs)):
-            src_blob = resolve_cas_blob_path_readonly(cas_store, sha_hex)
-            rel_blob = f"cas/blobs/{sha_hex[:2]}/{sha_hex[2:4]}/{sha_hex}"
-            dst = out_root / rel_blob
-            n_blob_bytes = stream_copy_and_verify_file(src_blob, dst, expected_sha256=sha_hex)
-            file_entries.append(
-                ArchiveFileEntry(path=rel_blob, sha256=sha_hex, bytes=n_blob_bytes, rows=None)
-            )
-            total_cas_bytes += n_blob_bytes
-        cas_meta = CasPackMeta(
-            included=True,
-            blob_count=len(set(referenced_blobs)),
-            total_bytes=total_cas_bytes,
+        manifest = EnterpriseArchiveManifest(
+            archive_format_version=ARCHIVE_FORMAT_VERSION,
+            pgcompany_version=eff_pgcompany_version,
+            alembic_revision=alembic_rev,
+            company_id=company_id,
+            company_slug=company_slug,
+            org_name=org_name,
+            domain_pack=domain_pack,
+            domain_pack_ver=domain_pack_ver,
+            pack_manifest_sha256=pack_manifest_sha256,
+            policy_version=policy_ver,
+            lifecycle_state=eff_lifecycle,
+            split_tag=eff_split,
+            final_snapshot_seq=final_seq,
+            sim_clock_utc=sim_clock.astimezone(UTC),
+            actor_counts=actor_counts,
+            entity_version_count=ev_count,
+            embedding_sidecar=emb_meta,
+            cas_pack=cas_meta,
+            provenance=ArchiveProvenance(
+                generation_mode=generation_mode,
+                models_used=tuple(models_used),
+                license="Apache-2.0",
+            ),
+            files=tuple(sorted(file_entries, key=lambda e: e.path)),
+        ).with_computed_sha256()
+
+        manifest_path = stage_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(
+                manifest.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=False
+            ),
+            encoding="utf-8",
         )
-
-    manifest = EnterpriseArchiveManifest(
-        archive_format_version=ARCHIVE_FORMAT_VERSION,
-        pgcompany_version=pgcompany_version,
-        alembic_revision=alembic_rev,
-        company_id=company_id,
-        company_slug=company_slug,
-        org_name=org_name,
-        domain_pack=domain_pack,
-        domain_pack_ver=domain_pack_ver,
-        pack_manifest_sha256=pack_manifest_sha256,
-        policy_version=policy_ver,
-        lifecycle_state=eff_lifecycle,
-        split_tag=eff_split,
-        final_snapshot_seq=final_seq,
-        sim_clock_utc=sim_clock.astimezone(UTC),
-        actor_counts=actor_counts,
-        entity_version_count=ev_count,
-        embedding_sidecar=emb_meta,
-        cas_pack=cas_meta,
-        provenance=ArchiveProvenance(
-            generation_mode=generation_mode,
-            models_used=tuple(models_used),
-            license="Apache-2.0",
-        ),
-        files=tuple(sorted(file_entries, key=lambda e: e.path)),
-    ).with_computed_sha256()
-
-    manifest_path = out_root / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    return manifest
+        commit_staged_export_dir(stage_dir, target_dir, overwrite=overwrite)
+        return manifest
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
 
 __all__ = [
     "CASReadSource",
+    "assert_export_dir_ready",
+    "commit_staged_export_dir",
     "compute_file_sha256_and_size",
+    "create_staging_export_dir",
     "dump_company_to_archive_dir",
     "iter_parquet_table_rows",
     "resolve_cas_blob_path_readonly",

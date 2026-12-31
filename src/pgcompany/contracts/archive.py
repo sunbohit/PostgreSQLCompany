@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib import metadata as importlib_metadata
 from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
@@ -102,7 +103,47 @@ FORBIDDEN_SCRIPT_FILENAMES: frozenset[str] = frozenset(
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMPANY_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CAS_RELPATH_RE = re.compile(r"^cas/blobs/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})$")
+
+
+def default_pgcompany_version() -> str:
+    """Resolve the installed ``pgcompany`` distribution version dynamically."""
+    try:
+        return importlib_metadata.version("pgcompany")
+    except importlib_metadata.PackageNotFoundError:
+        return "0.1.1"
+
+
+def validate_company_slug(slug: str) -> str:
+    """Validate a single-segment, safe ``company_slug`` (blocks ``/``, ``\\``, scripts)."""
+    if not isinstance(slug, str) or not slug:
+        raise ArchiveSecurityError(f"company_slug must be a non-empty string: {slug!r}")
+    if (
+        "\x00" in slug
+        or "/" in slug
+        or "\\" in slug
+        or ":" in slug
+        or slug != slug.strip()
+        or slug.endswith(".")
+        or _COMPANY_SLUG_RE.fullmatch(slug) is None
+    ):
+        raise ArchiveSecurityError(
+            f"Invalid multi-segment or unsafe company_slug rejected: {slug!r} "
+            "(must be a single segment matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ "
+            "without trailing dot)"
+        )
+    low = slug.lower()
+    if low in FORBIDDEN_SCRIPT_FILENAMES:
+        raise ArchiveSecurityError(f"Forbidden script name rejected as company_slug: {slug!r}")
+    suffix_low = PurePosixPath(slug).suffix.lower()
+    if suffix_low in FORBIDDEN_EXECUTABLE_EXTENSIONS:
+        raise ArchiveSecurityError(
+            f"Forbidden executable extension {suffix_low!r} rejected in company_slug: {slug!r}"
+        )
+    return slug
+
+
 _ALLOWED_ARCHIVE_TABLE_FILES: frozenset[str] = frozenset(
     f"tables/{tbl}.parquet" for tbl in AUTHORITATIVE_ARCHIVE_TABLES
 )
@@ -295,6 +336,11 @@ class EnterpriseArchiveManifest(_StrictArchiveModel):
                 f"Unsupported archive_format_version={val}; expected {ARCHIVE_FORMAT_VERSION}"
             )
         return val
+
+    @field_validator("company_slug")
+    @classmethod
+    def _check_company_slug(cls, val: str) -> str:
+        return validate_company_slug(val)
 
     @field_validator("sim_clock_utc")
     @classmethod
@@ -536,6 +582,8 @@ __all__ = [
     "EnterpriseArchiveManifest",
     "ExternalCorpusFileSpec",
     "ParsedDocumentResult",
+    "default_pgcompany_version",
     "validate_archive_member_path",
+    "validate_company_slug",
     "validate_safe_relative_path",
 ]

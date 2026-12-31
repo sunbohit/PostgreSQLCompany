@@ -85,6 +85,7 @@ class RawDownstreamEntityRow:
     lower_rel_path_key: str
     path_rank: int
     path_group_size: int
+    has_nonempty_body_text: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,7 @@ def plan_downstream_export_sql(
                        ev.actor_id,
                        ev.title,
                        octet_length(ev.body_text)::bigint AS body_byte_size,
+                       (btrim(ev.body_text) <> '') AS has_nonempty_body_text,
                        ev.metadata_json,
                        ev.binary_sha256,
                        ev.content_sha256,
@@ -323,7 +325,8 @@ def plan_downstream_export_sql(
                    )::int AS path_rank,
                    COUNT(*) OVER (
                        PARTITION BY lower_rel_path_key
-                   )::int AS path_group_size
+                   )::int AS path_group_size,
+                   has_nonempty_body_text
               FROM normalized
              ORDER BY entity_id COLLATE "C" ASC, version ASC
             """,
@@ -352,6 +355,7 @@ def plan_downstream_export_sql(
                 lower_rel_path_key=str(r[18]),
                 path_rank=int(r[19]),
                 path_group_size=int(r[20]),
+                has_nonempty_body_text=bool(r[21]),
             )
             for r in cur.fetchall()
         )

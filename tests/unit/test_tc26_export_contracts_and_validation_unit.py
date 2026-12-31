@@ -582,8 +582,47 @@ def test_release_approval_record_and_eval_package_manifest_guards(tmp_path: Path
         }
     )
     assert verify_task_case_release_approval(row_drift).reason == (
-        "approval_record_bundle_or_contract_drift"
+        "approval_record_binding_mismatch:bundle_or_contract_sha256"
     )
+
+    # Probe 3a & 3d: missing ReleaseApprovalRecord & tampered task_id/data_provenance blocked!
+    row_no_rec = TaskCaseRow(**{**row_ok.__dict__, "result_json": None})
+    assert verify_task_case_release_approval(row_no_rec).reason == "missing_release_approval_record"
+    assert (
+        verify_task_case_release_approval(row_no_rec, require_approval_record=False).approved
+        is True
+    )
+    tampered_prov = good_rec.model_copy(
+        update={
+            "task_id": "wrong:task:id",
+            "data_provenance": "approved_redacted",
+            "suite_id": uuid.uuid4(),
+            "case_index": 7,
+            "company_id": uuid.uuid4(),
+        }
+    )
+    row_tampered_meta = TaskCaseRow(
+        **{
+            **row_ok.__dict__,
+            "result_json": {"release_approvals": [tampered_prov.model_dump(mode="json")]},
+        }
+    )
+    aud_tm = verify_task_case_release_approval(row_tampered_meta)
+    assert aud_tm.approved is False
+    for field_name in ("suite_id", "case_index", "task_id", "company_id", "data_provenance"):
+        assert field_name in aud_tm.reason
+
+    # Probe 3c: EvalPackageManifest locks cases_jsonl_path & approvals_jsonl_path literals
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        EvalPackageManifest.model_validate(
+            {**man.model_dump(mode="json"), "cases_jsonl_path": "../../etc/passwd"}
+        )
+    with pytest.raises(ValidationError):
+        EvalPackageManifest.model_validate(
+            {**man.model_dump(mode="json"), "approvals_jsonl_path": "../evil.jsonl"}
+        )
 
     # Corrupt directory / undeclared script / missing files / bad ZIP entries / NaN manifest
     assert verify_evaluation_task_package(tmp_path / "does_not_exist").ready is False
@@ -650,3 +689,390 @@ def test_release_approval_record_and_eval_package_manifest_guards(tmp_path: Path
     assert v_lc.ready is False
     assert any("approvals/approval_records.jsonl" in e for e in v_lc.errors)
     assert any("line count" in e for e in v_lc.errors)
+
+    # Probe 3b: garbage / forged mock_only / empty approval_records.jsonl with re-signed manifest!
+    def _resign_approvals(target_dir: Path, new_appr_bytes: bytes) -> None:
+        (target_dir / "tasks").mkdir(parents=True, exist_ok=True)
+        (target_dir / "approvals").mkdir(parents=True, exist_ok=True)
+        (target_dir / "tasks/cases.jsonl").write_bytes(cases_b)
+        (target_dir / "approvals/approval_records.jsonl").write_bytes(new_appr_bytes)
+        rm = man.model_copy(
+            update={
+                "approvals_jsonl_sha256": hashlib.sha256(new_appr_bytes).hexdigest(),
+                "approvals_jsonl_bytes": len(new_appr_bytes),
+            }
+        ).with_computed_sha256()
+        (target_dir / "eval_manifest.json").write_text(
+            json.dumps(rm.model_dump(mode="json"), sort_keys=True), encoding="utf-8"
+        )
+
+    for label, bad_appr_payload, expected_err in (
+        ("empty_approvals", b"", "Missing ReleaseApprovalRecord"),
+        ("garbage_non_json", b"NOT-JSON-GARBAGE\n", "Invalid ReleaseApprovalRecord"),
+        (
+            "forged_mock_prod",
+            (
+                json.dumps(
+                    {
+                        **good_rec.model_dump(mode="json"),
+                        "verification_kind": "mock_only",
+                        "authorization_scope": "production_eval",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8"),
+            "Invalid ReleaseApprovalRecord",
+        ),
+        (
+            "wrong_provenance_in_file",
+            (
+                json.dumps(
+                    {**good_rec.model_dump(mode="json"), "data_provenance": "approved_redacted"}
+                )
+                + "\n"
+            ).encode("utf-8"),
+            "data_provenance mismatch",
+        ),
+        (
+            "duplicate_and_orphan",
+            (
+                json.dumps(good_rec.model_dump(mode="json"))
+                + "\n"
+                + json.dumps(good_rec.model_dump(mode="json"))
+                + "\n"
+                + json.dumps({**good_rec.model_dump(mode="json"), "case_index": 99})
+                + "\n"
+            ).encode("utf-8"),
+            "Duplicate approval record",
+        ),
+    ):
+        d_sub = tmp_path / f"probe3b_{label}"
+        _resign_approvals(d_sub, bad_appr_payload)
+        v_sub = verify_evaluation_task_package(d_sub)
+        assert v_sub.ready is False, f"{label} should have failed"
+        assert any(expected_err in e for e in v_sub.errors), f"{label} got {v_sub.errors}"
+
+
+def test_harden_tc26_p1_prefix_collision_slug_nested_origin_symlink_and_overwrite_unit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unit proofs for Harden P1 #1, #2, #4, #5, #6 and P2 #1, #2."""
+    from pgcompany.contracts.archive import (
+        default_pgcompany_version,
+        validate_company_slug,
+    )
+    from pgcompany.contracts.export import (
+        contains_forbidden_key_recursive,
+        strip_forbidden_keys_recursive,
+    )
+    from pgcompany.operations._exporter_validate import (
+        check_file_directory_prefix_collisions,
+    )
+    from pgcompany.store._archive_parquet import (
+        assert_export_dir_ready,
+        commit_staged_export_dir,
+        create_staging_export_dir,
+    )
+
+    # P1 #1: File vs directory prefix collision ("/reports" vs "/reports/plan.docx")
+    cid = uuid.uuid4()
+    snap_dir_col = DownstreamPlanSnapshot(
+        header=_mk_header(cid),
+        snapshot_seq=2,
+        as_of=T0,
+        containers=(),
+        entities=(
+            _mk_raw_entity("doc:f1", "/reports", path_source="path"),
+            _mk_raw_entity("doc:f2", "/reports/plan.docx", path_source="path"),
+            _mk_raw_entity("doc:f3", "/reports__2/nested.txt", path_source="path"),
+            _mk_raw_entity(
+                "doc:bin_body",
+                "docs/board.pdf",
+                binary_sha256="e" * 64,
+            ),
+        ),
+        omitted_counts={},
+    )
+    _c, planned, loss = build_conflict_free_plan(snap_dir_col)
+    fmap = {p.entity_id: p for p in planned}
+    # Skips reports (dir prefix) AND reports__2 (also dir prefix) -> allocates reports__3!
+    assert fmap["doc:f1"].planned_rel_path == "reports__3"
+    assert fmap["doc:f1"].path_renamed is True
+    assert fmap["doc:f1"].rename_reason == "file_vs_directory_prefix_collision"
+    assert fmap["doc:f2"].planned_rel_path == "reports/plan.docx"
+    assert check_file_directory_prefix_collisions([p.planned_rel_path for p in planned]) == []
+    assert check_file_directory_prefix_collisions(["files/reports", "files/reports/plan.docx"])
+
+    # P1 #1 validator: ZIP containing both files/reports and files/reports/plan.docx is rejected!
+    col_zip = tmp_path / "dir_col.zip"
+    with zipfile.ZipFile(col_zip, "w") as zf:
+        zf.writestr("files/reports", b"file-bytes")
+        zf.writestr("files/reports/plan.docx", b"nested-bytes")
+    _m, z_errs = validate_zip_members_safe(col_zip)
+    assert any("prefix collision" in e.lower() for e in z_errs)
+
+    # P1 #5: Shadowed body_text honestly recorded & recursive origin_kind stripping/detection
+    assert any(
+        it.item_id == "entity_versions.body_text_shadowed_by_binary_blob" and it.count == 1
+        for it in loss.omitted_items
+    )
+    nested_meta = {
+        "safe": 1,
+        "origin_kind": "top",
+        "nested": {"origin_kind": "control_plane", "ok": [{"origin_kind": "deep", "v": 2}]},
+    }
+    assert contains_forbidden_key_recursive(nested_meta) is True
+    cleaned = strip_forbidden_keys_recursive(nested_meta)
+    assert contains_forbidden_key_recursive(cleaned) is False
+    assert cleaned == {"safe": 1, "nested": {"ok": [{"v": 2}]}}
+
+    # Verify validate_downstream_package catches nested metadata.nested.origin_kind!
+    nested_dir = tmp_path / "nested_origin_ds"
+    (nested_dir / "metadata").mkdir(parents=True)
+    bad_rec = (
+        json.dumps({"entity_id": "doc:1", "metadata": {"nested": {"origin_kind": "secret"}}}) + "\n"
+    ).encode("utf-8")
+    (nested_dir / "metadata/records.jsonl").write_bytes(bad_rec)
+    m_entries = [
+        {
+            "path": "metadata/records.jsonl",
+            "sha256": hashlib.sha256(bad_rec).hexdigest(),
+            "bytes": len(bad_rec),
+        }
+    ]
+    m_body: dict[str, object] = {"package_format_version": 1, "files": m_entries}
+    m_body["manifest_sha256"] = canonical_sha256(m_body)
+    (nested_dir / "export_manifest.json").write_text(json.dumps(m_body), encoding="utf-8")
+    v_nested = validate_downstream_package(nested_dir, output_format="directory")
+    assert v_nested.ready is False and any("origin_kind" in e for e in v_nested.errors)
+
+    # P1 #4: Single-segment validate_company_slug blocks multi-segment & scripts
+    assert validate_company_slug("acme-software-500-q1") == "acme-software-500-q1"
+    for bad_slug in (
+        "",
+        "acme/sub",
+        "acme\\sub",
+        ".hidden",
+        "acme.",
+        "acme ",
+        "a:b",
+        "setup.py",
+        "run.sh",
+    ):
+        with pytest.raises(ArchiveSecurityError):
+            validate_company_slug(bad_slug)
+
+    # P1 #2: resolve_cas_blob_path_readonly checks is_symlink() BEFORE .resolve()!
+    real_cas = tmp_path / "real_cas"
+    payload = b"cas-symlink-probe-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    bpath = real_cas / "blobs" / sha[:2] / sha[2:4] / sha
+    bpath.parent.mkdir(parents=True, exist_ok=True)
+    bpath.write_bytes(payload)
+
+    sym_cas = tmp_path / "sym_cas"
+    try:
+        os.symlink(real_cas, sym_cas, target_is_directory=True)
+        with pytest.raises(ArchiveSecurityError, match="must not be a symlink"):
+            resolve_cas_blob_path_readonly(sym_cas, sha)
+    except (OSError, NotImplementedError):
+        # Fallback deterministic verification when OS policy blocks symlink creation
+        orig_is_symlink = Path.is_symlink
+
+        def _fake_root_sym(self: Path) -> bool:
+            return self == real_cas or orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", _fake_root_sym)
+        with pytest.raises(ArchiveSecurityError, match="must not be a symlink"):
+            resolve_cas_blob_path_readonly(real_cas, sha)
+        monkeypatch.undo()
+
+    # Also test intermediate directory symlink check (blobs/<aa>) deterministically
+    blobs_aa = real_cas / "blobs" / sha[:2]
+    orig_is_sym = Path.is_symlink
+
+    def _fake_mid_sym(self: Path) -> bool:
+        return self == blobs_aa or orig_is_sym(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_mid_sym)
+    with pytest.raises(ArchiveSecurityError, match="must not be a symlink"):
+        resolve_cas_blob_path_readonly(real_cas, sha)
+    monkeypatch.undo()
+
+    # P2 #1 & #2: dynamic version + safe non-empty directory overwrite
+    assert default_pgcompany_version()
+    out_dir = tmp_path / "reexport_dir"
+    out_dir.mkdir()
+    (out_dir / "stale.txt").write_text("old", encoding="utf-8")
+    with pytest.raises(ArchiveIntegrityError, match="non-empty"):
+        assert_export_dir_ready(out_dir, overwrite=False)
+    stage = create_staging_export_dir(out_dir)
+    (stage / "fresh.txt").write_text("new", encoding="utf-8")
+    commit_staged_export_dir(stage, out_dir, overwrite=True)
+    assert (out_dir / "fresh.txt").is_file() and not (out_dir / "stale.txt").exists()
+
+    # Additional real failure branches in _exporter_validate & _eval_package_verify
+    from pgcompany.operations._exporter_validate import validate_native_archive_dir_and_zip
+
+    not_a_zip = tmp_path / "corrupt.zip"
+    not_a_zip.write_bytes(b"not-a-zip-header")
+    assert validate_downstream_package(not_a_zip, output_format="zip").ready is False
+    assert verify_evaluation_task_package(not_a_zip, output_format="zip").ready is False
+
+    no_man_zip = tmp_path / "no_man.zip"
+    with zipfile.ZipFile(no_man_zip, "w") as zf:
+        zf.writestr("files/hello.txt", b"hi")
+    assert validate_downstream_package(no_man_zip, output_format="zip").ready is False
+    assert (
+        validate_native_archive_dir_and_zip(tmp_path / "missing_arch", zip_path=no_man_zip).ready
+        is False
+    )
+
+    # Corrupt downstream manifest (NaN + sha mismatch + missing/corrupt records.jsonl)
+    bad_ds = tmp_path / "bad_ds_dir"
+    (bad_ds / "metadata").mkdir(parents=True)
+    (bad_ds / "export_manifest.json").write_text('{"x": NaN}', encoding="utf-8")
+    assert validate_downstream_package(bad_ds, output_format="directory").ready is False
+
+    bad_ds2 = tmp_path / "bad_ds_dir2"
+    (bad_ds2 / "metadata").mkdir(parents=True)
+    (bad_ds2 / "metadata/records.jsonl").write_text("{not-json\n", encoding="utf-8")
+    (bad_ds2 / "export_manifest.json").write_text(
+        json.dumps(
+            {
+                "files": [
+                    {
+                        "path": "metadata/records.jsonl",
+                        "sha256": "0" * 64,
+                        "bytes": 1,
+                    },
+                    {"path": "files/missing.txt", "sha256": "0" * 64, "bytes": 1},
+                ],
+                "manifest_sha256": "0" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_bd2 = validate_downstream_package(bad_ds2, output_format="directory")
+    assert v_bd2.ready is False
+    assert any("manifest_sha256 mismatch" in e for e in v_bd2.errors)
+    assert any("Corrupt JSON line" in e for e in v_bd2.errors)
+
+    # Native archive ZIP with forbidden table & undeclared file
+    forb_zip = tmp_path / "forb_native.zip"
+    with zipfile.ZipFile(forb_zip, "w") as zf:
+        zf.writestr("tables/task_cases.parquet", b"leak")
+    v_fz = validate_native_archive_dir_and_zip(tmp_path / "missing_arch2", zip_path=forb_zip)
+    assert v_fz.ready is False and any("Forbidden table" in e for e in v_fz.errors)
+
+    # Eval package: non-UTF8 approvals, wrong suite_id approval, and approval_binding_required=False
+    bad_utf8_dir = tmp_path / "eval_bad_utf8"
+    (bad_utf8_dir / "tasks").mkdir(parents=True)
+    (bad_utf8_dir / "approvals").mkdir(parents=True)
+    bad_u8 = b"\xff\xfe\x00"
+    anchor2 = TaskAnchor(cid, "actor:emp_00", 2, T0, split_tag="train")
+    c2 = TaskContract(
+        task_id="eval:u8",
+        task_kind="qa_read",
+        anchor=anchor2,
+        prompt="Check u8.",
+        expected_outcome_spec={"required_substrings": ["ok"]},
+    )
+    c2_sha = c2.content_sha256()
+    w2 = {
+        "suite_id": str(cid),
+        "case_index": 0,
+        "task_id": c2.task_id,
+        "company_id": str(cid),
+        "split_tag": "train",
+        "runner_identity": "actor:emp_00",
+        "contract_content_sha256": c2_sha,
+        "bundle_sha256": None,
+        "approval_sha256": c2_sha,
+        "contract": c2.to_dict(),
+        "evidence_bundle": None,
+    }
+    cb_u8 = (json.dumps(w2, sort_keys=True) + "\n").encode("utf-8")
+    (bad_utf8_dir / "tasks/cases.jsonl").write_bytes(cb_u8)
+    (bad_utf8_dir / "approvals/approval_records.jsonl").write_bytes(bad_u8)
+    m_u8 = EvalPackageManifest(
+        suite_id=cid,
+        split_tag="train",
+        company_ids=(cid,),
+        case_count=1,
+        cases_jsonl_sha256=hashlib.sha256(cb_u8).hexdigest(),
+        cases_jsonl_bytes=len(cb_u8),
+        approvals_jsonl_sha256=hashlib.sha256(bad_u8).hexdigest(),
+        approvals_jsonl_bytes=len(bad_u8),
+        approval_binding_required=False,
+        exported_at_utc=T0,
+        case_fingerprints=(
+            EvalPackageCaseFingerprint(
+                case_index=0,
+                task_id=c2.task_id,
+                company_id=cid,
+                split_tag="train",
+                contract_content_sha256=c2_sha,
+            ),
+        ),
+    ).with_computed_sha256()
+    (bad_utf8_dir / "eval_manifest.json").write_text(
+        json.dumps(m_u8.model_dump(mode="json"), sort_keys=True), encoding="utf-8"
+    )
+    v_u8 = verify_evaluation_task_package(bad_utf8_dir)
+    assert v_u8.ready is False and any("UTF-8" in e for e in v_u8.errors)
+
+    # Wrong suite_id + inconsistent approval when approval_binding_required=False
+    wrong_suite_appr = (
+        json.dumps(
+            ReleaseApprovalRecord(
+                approval_id="appr-ws",
+                suite_id=uuid.uuid4(),
+                case_index=0,
+                task_id=c2.task_id,
+                company_id=cid,
+                approval_sha256=c2_sha,
+                bundle_sha256=None,
+                approver="alice",
+                authorization_scope="internal_regression",
+                data_provenance="synthetic_only",
+                verification_kind="deterministic_sql_verified",
+                verification_evidence_ref="ref-ws",
+                approved_at_utc=T0,
+            ).model_dump(mode="json")
+        )
+        + "\n"
+        + json.dumps(
+            ReleaseApprovalRecord(
+                approval_id="appr-incons",
+                suite_id=cid,
+                case_index=0,
+                task_id=c2.task_id,
+                company_id=uuid.uuid4(),
+                approval_sha256=c2_sha,
+                bundle_sha256=None,
+                approver="alice",
+                authorization_scope="internal_regression",
+                data_provenance="synthetic_only",
+                verification_kind="deterministic_sql_verified",
+                verification_evidence_ref="ref-incons",
+                approved_at_utc=T0,
+            ).model_dump(mode="json")
+        )
+        + "\n"
+    ).encode("utf-8")
+    (bad_utf8_dir / "approvals/approval_records.jsonl").write_bytes(wrong_suite_appr)
+    m_u8_2 = m_u8.model_copy(
+        update={
+            "approvals_jsonl_sha256": hashlib.sha256(wrong_suite_appr).hexdigest(),
+            "approvals_jsonl_bytes": len(wrong_suite_appr),
+        }
+    ).with_computed_sha256()
+    (bad_utf8_dir / "eval_manifest.json").write_text(
+        json.dumps(m_u8_2.model_dump(mode="json"), sort_keys=True), encoding="utf-8"
+    )
+    v_ws = verify_evaluation_task_package(bad_utf8_dir)
+    assert v_ws.ready is False
+    assert any("suite_id=" in e for e in v_ws.errors)
+    assert any("Inconsistent ReleaseApprovalRecord" in e for e in v_ws.errors)
