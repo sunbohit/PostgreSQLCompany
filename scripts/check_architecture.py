@@ -47,6 +47,9 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
         "_director_diag_queries",
         "health_queries",
         "_health_material_queries",
+        "_archive_parquet",
+        "_archive_verify",
+        "export_queries",
         "_overlay_reads",
         "_overlay_tool_reads",
         "_overlay_verify",
@@ -425,12 +428,21 @@ def _is_director_or_inspector_module(module_name: str) -> bool:
         return False
     if parts[1] == "operations":
         leaf = parts[2]
-        return leaf in {"director", "inspector"} or leaf.startswith(
-            ("_director", "_inspector", "_visibility", "director_", "inspector_")
+        return leaf in {"director", "inspector", "exporter"} or leaf.startswith(
+            (
+                "_director",
+                "_inspector",
+                "_exporter",
+                "_visibility",
+                "director_",
+                "inspector_",
+                "exporter_",
+            )
         )
     return module_name in {
         "pgcompany.store.inspector_queries",
         "pgcompany.store._director_diag_queries",
+        "pgcompany.store.export_queries",
         "pgcompany.simulation._visibility_gap",
         "pgcompany.simulation._blockage_diag",
     }

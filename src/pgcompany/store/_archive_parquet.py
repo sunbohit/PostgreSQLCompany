@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 import psycopg
@@ -26,20 +26,92 @@ from psycopg.types.range import TimestamptzRange
 from pgcompany.contracts.archive import (
     ARCHIVE_FORMAT_VERSION,
     ARCHIVE_TABLE_COLUMNS,
+    ARCHIVE_TABLE_COPY_TYPES,
     ARCHIVE_TABLE_ORDER_BY,
     AUTHORITATIVE_ARCHIVE_TABLES,
     ArchiveFileEntry,
     ArchiveIntegrityError,
     ArchiveProvenance,
+    ArchiveSecurityError,
     CasPackMeta,
     EmbeddingSidecarMeta,
     EnterpriseArchiveManifest,
 )
 from pgcompany.contracts.verification import SplitTag
-from pgcompany.store.bulk_copy import ARCHIVE_TABLE_COPY_TYPES
-from pgcompany.store.cas import LocalCASStore
 
 _HASH_BUF_BYTES: int = 1024 * 1024
+
+
+@runtime_checkable
+class CASReadSource(Protocol):
+    """Read-only CAS source satisfied by ``LocalCASStore`` without importing write paths."""
+
+    @property
+    def root(self) -> Path: ...
+
+    def physical_path(self, binary_sha256: str) -> Path: ...
+
+
+def resolve_cas_blob_path_readonly(
+    cas_source: CASReadSource | Path | str,
+    binary_sha256: str,
+) -> Path:
+    """Resolve a CAS blob path strictly inside its root and reject symlinks/escapes."""
+    digest = binary_sha256.strip().lower()
+    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        raise ValueError(f"Invalid SHA-256 hex digest: {binary_sha256!r}")
+    if isinstance(cas_source, CASReadSource):
+        root_dir = cas_source.root.resolve()
+        candidate = cas_source.physical_path(digest)
+    else:
+        root_dir = Path(cas_source).resolve()
+        candidate = root_dir / "blobs" / digest[:2] / digest[2:4] / digest
+    if root_dir.is_symlink():
+        raise ArchiveSecurityError(f"CAS root must not be a symlink: {root_dir}")
+    if candidate.is_symlink():
+        raise ArchiveSecurityError(f"CAS blob must not be a symlink: {candidate}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_dir):
+        raise ArchiveSecurityError(f"CAS blob escapes CAS root: {candidate}")
+    if not resolved.is_file():
+        raise ArchiveIntegrityError(f"CAS blob missing on disk: {digest}")
+    return resolved
+
+
+def stream_copy_and_verify_file(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    expected_sha256: str,
+) -> int:
+    """Stream-copy ``src_path`` -> ``dst_path`` in 1 MiB chunks while verifying SHA-256."""
+    if src_path.is_symlink():
+        raise ArchiveSecurityError(f"Refusing to stream symlink file: {src_path}")
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cas-copy-", dir=str(dst_path.parent))
+    tmp_path = Path(tmp_name)
+    h = hashlib.sha256()
+    total = 0
+    try:
+        with src_path.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(_HASH_BUF_BYTES)
+                if not chunk:
+                    break
+                h.update(chunk)
+                dst_fh.write(chunk)
+                total += len(chunk)
+        actual = h.hexdigest()
+        if actual != expected_sha256.strip().lower():
+            raise ArchiveIntegrityError(
+                f"CAS blob SHA-256 mismatch during streaming copy: "
+                f"actual={actual} != expected={expected_sha256}"
+            )
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return total
 
 
 def _require_pyarrow() -> tuple[Any, Any]:
@@ -251,7 +323,7 @@ def dump_company_to_archive_dir(
     pgcompany_version: str = "0.1.1",
     include_embeddings: bool = True,
     embedding_model_id: str | None = None,
-    cas_store: LocalCASStore | None = None,
+    cas_store: CASReadSource | Path | str | None = None,
     pack_manifest_sha256: str | None = None,
     generation_mode: str = "simulation",
     models_used: Sequence[str] = (),
@@ -452,20 +524,19 @@ def dump_company_to_archive_dir(
                 chunk_count=n_sc,
             )
 
-    # Optional CAS blob pack outside DB transaction
+    # Optional CAS blob pack outside DB transaction (true 1 MiB streaming copy + SHA-256 check)
     cas_meta = CasPackMeta(included=False)
     if cas_store is not None and referenced_blobs:
         total_cas_bytes = 0
         for sha_hex in sorted(set(referenced_blobs)):
-            blob_bytes = cas_store.get_bytes(sha_hex, verify_hash=True)
+            src_blob = resolve_cas_blob_path_readonly(cas_store, sha_hex)
             rel_blob = f"cas/blobs/{sha_hex[:2]}/{sha_hex[2:4]}/{sha_hex}"
             dst = out_root / rel_blob
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(blob_bytes)
+            n_blob_bytes = stream_copy_and_verify_file(src_blob, dst, expected_sha256=sha_hex)
             file_entries.append(
-                ArchiveFileEntry(path=rel_blob, sha256=sha_hex, bytes=len(blob_bytes), rows=None)
+                ArchiveFileEntry(path=rel_blob, sha256=sha_hex, bytes=n_blob_bytes, rows=None)
             )
-            total_cas_bytes += len(blob_bytes)
+            total_cas_bytes += n_blob_bytes
         cas_meta = CasPackMeta(
             included=True,
             blob_count=len(set(referenced_blobs)),
@@ -508,8 +579,11 @@ def dump_company_to_archive_dir(
 
 
 __all__ = [
+    "CASReadSource",
     "compute_file_sha256_and_size",
     "dump_company_to_archive_dir",
     "iter_parquet_table_rows",
+    "resolve_cas_blob_path_readonly",
+    "stream_copy_and_verify_file",
     "write_parquet_table",
 ]

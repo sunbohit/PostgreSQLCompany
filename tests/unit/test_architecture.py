@@ -354,3 +354,25 @@ def test_director_and_inspector_block_direct_transitive_eval_and_task_cases_sql(
     )
     f4 = _CHECKER_MOD.check_repository(d4)
     assert any(f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS" and "task_cases" in f.message for f in f4)
+
+    # 5. TC-26 R11: operations/exporter.py cannot import evaluation/ or task_cases_repo
+    d5 = tmp_path / "exporter_eval_leak"
+    _write_py(d5, "src/pgcompany/__init__.py", "")
+    _write_py(
+        d5,
+        "src/pgcompany/operations/exporter.py",
+        "from pgcompany.evaluation import release_approval\n",
+    )
+    f5 = _CHECKER_MOD.check_repository(d5)
+    assert any(f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS" and f.severity == "ERROR" for f in f5)
+
+    # 6. TC-26 R11: store/export_queries.py cannot touch task_cases in SQL
+    d6 = tmp_path / "export_queries_task_cases"
+    _write_py(d6, "src/pgcompany/__init__.py", "")
+    _write_py(
+        d6,
+        "src/pgcompany/store/export_queries.py",
+        'SQL = "SELECT contract_json FROM task_cases WHERE suite_id = %s"\n',
+    )
+    f6 = _CHECKER_MOD.check_repository(d6)
+    assert any(f.rule == "R11-DIRECTOR-NO-EVAL-SECRETS" and "task_cases" in f.message for f in f6)

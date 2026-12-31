@@ -24,6 +24,9 @@ from pgcompany.contracts._archive_tables import (
     ARCHIVE_TABLE_COLUMNS as ARCHIVE_TABLE_COLUMNS,
 )
 from pgcompany.contracts._archive_tables import (
+    ARCHIVE_TABLE_COPY_TYPES as ARCHIVE_TABLE_COPY_TYPES,
+)
+from pgcompany.contracts._archive_tables import (
     ARCHIVE_TABLE_ORDER_BY as ARCHIVE_TABLE_ORDER_BY,
 )
 from pgcompany.contracts._archive_tables import (
@@ -504,6 +507,7 @@ class CorpusImportResult:
 __all__ = [
     "ARCHIVE_FORMAT_VERSION",
     "ARCHIVE_TABLE_COLUMNS",
+    "ARCHIVE_TABLE_COPY_TYPES",
     "ARCHIVE_TABLE_ORDER_BY",
     "AUTHORITATIVE_ARCHIVE_TABLES",
     "BUILTIN_DOMAIN_PACK_VERSIONS",

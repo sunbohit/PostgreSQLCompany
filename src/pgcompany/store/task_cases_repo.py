@@ -688,6 +688,29 @@ def fetch_company_verified_task_supply_on_cursor(
     )
 
 
+def fetch_task_case(
+    conn: psycopg.Connection[Any],
+    *,
+    suite_id: UUID,
+    case_index: int,
+) -> TaskCaseRow | None:
+    """Read one ``task_cases`` row inside a ``READ ONLY`` transaction."""
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+        cur.execute(
+            """
+            SELECT suite_id, case_index, company_id, input_sha256, stage,
+                   claimed_by, claimed_at, bundle_json, contract_json,
+                   result_json, approval_sha256
+              FROM task_cases
+             WHERE suite_id = %s AND case_index = %s
+            """,
+            (suite_id, case_index),
+        )
+        row = cur.fetchone()
+        return _parse_row(row) if row is not None else None
+
+
 def list_suite_cases(
     conn: psycopg.Connection[Any],
     suite_id: UUID,
@@ -730,6 +753,7 @@ __all__ = [
     "claim_next_task_cases",
     "enqueue_task_cases",
     "fetch_company_verified_task_supply_on_cursor",
+    "fetch_task_case",
     "list_suite_cases",
     "purge_suite_cases",
     "release_specific_claims",
