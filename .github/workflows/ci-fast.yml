@@ -244,6 +244,11 @@ jobs:
               "agents/dialog_compaction",
               "agents/external_arrival_author",
               "agents/role_work_profile",
+              "evaluation/goal_driven_prompt_author",
+              "evaluation/slot_rewrite_selector",
+              "evaluation/user_simulator_turn",
+              "evaluation/shortcut_blind_probe",
+              "evaluation/realism_blind_audit",
           ):
               tpl = load_prompt_template(pname)
               assert len(tpl.template_sha256) == 64

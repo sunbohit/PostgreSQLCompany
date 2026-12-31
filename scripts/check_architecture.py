@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
 import sys
 from collections import deque
@@ -56,9 +57,14 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
     }
 )
 
+# Layer-4 Verification Metadata store modules (touch ONLY task_cases, NEVER Layer 1-3 company
+# state): allowed ONLY for pgcompany.evaluation; strictly forbidden for operations/ & Director!
+_STORE_EVAL_METADATA_MODULES: frozenset[str] = frozenset({"task_cases_repo"})
+
 _FORBIDDEN_DIRECTOR_TRANSITIVE_PREFIXES: tuple[str, ...] = (
     "pgcompany.evaluation",
     "pgcompany.store.verify_queries",
+    "pgcompany.store.task_cases_repo",
 )
 _TASK_CASES_SQL_RE = re.compile(
     r"\b(?:from|join|into|update|table)\s+(?:public\.)?task_cases\b",
@@ -139,14 +145,19 @@ def _matches_prefix(target: str, prefix: str) -> bool:
     return target == prefix or target.startswith(f"{prefix}.")
 
 
-def _is_disallowed_store_target(target: str) -> bool:
+def _is_disallowed_store_target(target: str, *, allow_eval_metadata: bool = False) -> bool:
     """Fail-closed check: only explicitly whitelisted readonly store submodules are permitted."""
     if not _matches_prefix(target, "pgcompany.store"):
         return False
     parts = target.split(".")
     if len(parts) < 3:
         return True
-    return parts[2] not in _STORE_READONLY_MODULES
+    allowed = (
+        _STORE_READONLY_MODULES | _STORE_EVAL_METADATA_MODULES
+        if allow_eval_metadata
+        else _STORE_READONLY_MODULES
+    )
+    return parts[2] not in allowed
 
 
 def _is_core_module(module_name: str, top_layer: str) -> bool:
@@ -165,8 +176,7 @@ def _is_allowed_pgcompany_import_for_core(target: str) -> bool:
 def _check_imports_for_module(
     rel_file: str,
     module_name: str,
-    is_package_init: bool,
-    tree: ast.AST,
+    raw_imports: list[tuple[int, str]],
 ) -> list[Finding]:
     findings: list[Finding] = []
     parts = module_name.split(".")
@@ -174,186 +184,184 @@ def _check_imports_for_module(
         return findings
     top_layer = parts[1]
 
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
-        lineno = getattr(node, "lineno", 1)
-        for target in _resolve_import_targets(node, module_name, is_package_init):
-            # Rule 1: contracts/ has zero internal dependencies outside contracts/
-            if (
-                top_layer == "contracts"
-                and _matches_prefix(target, "pgcompany")
-                and not _matches_prefix(target, "pgcompany.contracts")
-                and target != "pgcompany"
-            ):
+    for lineno, target in raw_imports:
+        # Rule 1: contracts/ has zero internal dependencies outside contracts/
+        if (
+            top_layer == "contracts"
+            and _matches_prefix(target, "pgcompany")
+            and not _matches_prefix(target, "pgcompany.contracts")
+            and target != "pgcompany"
+        ):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    rel_file,
+                    lineno,
+                    "R1-CONTRACTS-PURE",
+                    f"contracts/ must not import internal module '{target}'",
+                )
+            )
+
+        # Rule 2: agents/ must not import store/ or raw HTTP/LLM/web transport SDKs
+        if top_layer == "agents":
+            root_pkg = target.split(".")[0]
+            if _matches_prefix(target, "pgcompany.store"):
                 findings.append(
                     Finding(
                         "ERROR",
                         rel_file,
                         lineno,
-                        "R1-CONTRACTS-PURE",
-                        f"contracts/ must not import internal module '{target}'",
+                        "R2-AGENTS-NO-STORE",
+                        f"agents/ must not import '{target}' (use simulation.observe() only)",
                     )
                 )
-
-            # Rule 2: agents/ must not import store/ or raw HTTP/LLM/web transport SDKs
-            if top_layer == "agents":
-                root_pkg = target.split(".")[0]
-                if _matches_prefix(target, "pgcompany.store"):
-                    findings.append(
-                        Finding(
-                            "ERROR",
-                            rel_file,
-                            lineno,
-                            "R2-AGENTS-NO-STORE",
-                            f"agents/ must not import '{target}' (use simulation.observe() only)",
-                        )
-                    )
-                elif root_pkg in (_LLM_TRANSPORT_THIRD_PARTY | _HEAVY_PLATFORM_THIRD_PARTY):
-                    findings.append(
-                        Finding(
-                            "ERROR",
-                            rel_file,
-                            lineno,
-                            "R2-AGENTS-NO-TRANSPORT",
-                            (
-                                f"agents/ must not import transport/web package '{target}' "
-                                "(route all LLM calls through pgcompany.contracts.llm.LLMProvider)"
-                            ),
-                        )
-                    )
-
-            # Rule 3: evaluation/ must not import kernel/ or non-readonly store/ modules
-            if top_layer == "evaluation" and (
-                _matches_prefix(target, "pgcompany.kernel") or _is_disallowed_store_target(target)
-            ):
+            elif root_pkg in (_LLM_TRANSPORT_THIRD_PARTY | _HEAVY_PLATFORM_THIRD_PARTY):
                 findings.append(
                     Finding(
                         "ERROR",
                         rel_file,
                         lineno,
-                        "R3-EVAL-READONLY",
-                        f"evaluation/ must not import company write path '{target}'",
+                        "R2-AGENTS-NO-TRANSPORT",
+                        (
+                            f"agents/ must not import transport/web package '{target}' "
+                            "(route all LLM calls through pgcompany.contracts.llm.LLMProvider)"
+                        ),
                     )
                 )
 
-            # Rule 4: operations/ must not bypass kernel/ via non-readonly store/ modules
-            if top_layer == "operations" and _is_disallowed_store_target(target):
+        # Rule 3: evaluation/ must not import kernel/ or non-readonly enterprise store/ modules
+        # (Layer-4 task_cases_repo is allowed strictly for evaluation metadata persistence)
+        if top_layer == "evaluation" and (
+            _matches_prefix(target, "pgcompany.kernel")
+            or _is_disallowed_store_target(target, allow_eval_metadata=True)
+        ):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    rel_file,
+                    lineno,
+                    "R3-EVAL-READONLY",
+                    f"evaluation/ must not import company write path '{target}'",
+                )
+            )
+
+        # Rule 4: operations/ must not bypass kernel/ via non-readonly store/ modules
+        if top_layer == "operations" and _is_disallowed_store_target(target):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    rel_file,
+                    lineno,
+                    "R4-OPS-VIA-KERNEL",
+                    f"operations/ must not bypass kernel/ by importing '{target}'",
+                )
+            )
+
+        # Rule 5: domains/ may only depend on contracts/, kernel/, or its own domain pack.
+        # The top-level package facade ``pgcompany.domains`` (__init__.py) may register
+        # built-in subpacks, while each concrete pack remains isolated from sibling packs.
+        if top_layer == "domains" and _matches_prefix(target, "pgcompany"):
+            allowed = (
+                target in {"pgcompany", "pgcompany.domains"}
+                or _matches_prefix(target, "pgcompany.contracts")
+                or _matches_prefix(target, "pgcompany.kernel")
+                or (
+                    module_name == "pgcompany.domains"
+                    and _matches_prefix(target, "pgcompany.domains")
+                )
+            )
+            if not allowed and len(parts) >= 3:
+                own_pack = f"pgcompany.domains.{parts[2]}"
+                allowed = _matches_prefix(target, own_pack)
+            if not allowed:
                 findings.append(
                     Finding(
                         "ERROR",
                         rel_file,
                         lineno,
-                        "R4-OPS-VIA-KERNEL",
-                        f"operations/ must not bypass kernel/ by importing '{target}'",
+                        "R5-DOMAINS-ISOLATED",
+                        f"domains/ may only depend on contracts/ and kernel/, got '{target}'",
                     )
                 )
 
-            # Rule 5: domains/ may only depend on contracts/, kernel/, or its own domain pack.
-            # The top-level package facade ``pgcompany.domains`` (__init__.py) may register
-            # built-in subpacks, while each concrete pack remains isolated from sibling packs.
-            if top_layer == "domains" and _matches_prefix(target, "pgcompany"):
-                allowed = (
-                    target in {"pgcompany", "pgcompany.domains"}
-                    or _matches_prefix(target, "pgcompany.contracts")
-                    or _matches_prefix(target, "pgcompany.kernel")
-                    or (
-                        module_name == "pgcompany.domains"
-                        and _matches_prefix(target, "pgcompany.domains")
+        # Rule 6 (Whitelist): core modules may only import core whitelist;
+        # Path A (env_adapters) may only import core whitelist + env_adapters.
+        # Neither core nor env_adapters may depend on heavy web frameworks or HTTP/LLM SDKs.
+        is_core = _is_core_module(module_name, top_layer)
+        is_path_a = top_layer == "env_adapters"
+        if is_core or is_path_a:
+            root_pkg = target.split(".")[0]
+            if root_pkg in (_HEAVY_PLATFORM_THIRD_PARTY | _LLM_TRANSPORT_THIRD_PARTY):
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        rel_file,
+                        lineno,
+                        "R6-PACKAGE-DECOUPLING",
+                        f"core/env module '{module_name}' must not import '{target}'",
                     )
                 )
-                if not allowed and len(parts) >= 3:
-                    own_pack = f"pgcompany.domains.{parts[2]}"
-                    allowed = _matches_prefix(target, own_pack)
-                if not allowed:
-                    findings.append(
-                        Finding(
-                            "ERROR",
-                            rel_file,
-                            lineno,
-                            "R5-DOMAINS-ISOLATED",
-                            f"domains/ may only depend on contracts/ and kernel/, got '{target}'",
-                        )
-                    )
-
-            # Rule 6 (Whitelist): core modules may only import core whitelist;
-            # Path A (env_adapters) may only import core whitelist + env_adapters.
-            # Neither core nor env_adapters may depend on heavy web frameworks or HTTP/LLM SDKs.
-            is_core = _is_core_module(module_name, top_layer)
-            is_path_a = top_layer == "env_adapters"
-            if is_core or is_path_a:
-                root_pkg = target.split(".")[0]
-                if root_pkg in (_HEAVY_PLATFORM_THIRD_PARTY | _LLM_TRANSPORT_THIRD_PARTY):
+            elif _matches_prefix(target, "pgcompany"):
+                allowed_pkg = _is_allowed_pgcompany_import_for_core(target) or (
+                    is_path_a and _matches_prefix(target, "pgcompany.env_adapters")
+                )
+                if not allowed_pkg:
                     findings.append(
                         Finding(
                             "ERROR",
                             rel_file,
                             lineno,
                             "R6-PACKAGE-DECOUPLING",
-                            f"core/env module '{module_name}' must not import '{target}'",
+                            f"core/env module '{module_name}' cannot import '{target}'",
                         )
                     )
-                elif _matches_prefix(target, "pgcompany"):
-                    allowed_pkg = _is_allowed_pgcompany_import_for_core(target) or (
-                        is_path_a and _matches_prefix(target, "pgcompany.env_adapters")
-                    )
-                    if not allowed_pkg:
-                        findings.append(
-                            Finding(
-                                "ERROR",
-                                rel_file,
-                                lineno,
-                                "R6-PACKAGE-DECOUPLING",
-                                f"core/env module '{module_name}' cannot import '{target}'",
-                            )
-                        )
 
-            # Rule 9: pgcompany.llm is a pure neutral transport layer (only contracts/ + llm/)
-            if top_layer == "llm":
-                root_pkg = target.split(".")[0]
-                if root_pkg in _HEAVY_PLATFORM_THIRD_PARTY:
+        # Rule 9: pgcompany.llm is a pure neutral transport layer (only contracts/ + llm/)
+        if top_layer == "llm":
+            root_pkg = target.split(".")[0]
+            if root_pkg in _HEAVY_PLATFORM_THIRD_PARTY:
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        rel_file,
+                        lineno,
+                        "R9-LLM-PURE-TRANSPORT",
+                        f"llm/ must not import heavy platform framework '{target}'",
+                    )
+                )
+            elif _matches_prefix(target, "pgcompany"):
+                allowed_llm = (
+                    target == "pgcompany"
+                    or _matches_prefix(target, "pgcompany.contracts")
+                    or _matches_prefix(target, "pgcompany.llm")
+                )
+                if not allowed_llm:
                     findings.append(
                         Finding(
                             "ERROR",
                             rel_file,
                             lineno,
                             "R9-LLM-PURE-TRANSPORT",
-                            f"llm/ must not import heavy platform framework '{target}'",
+                            f"llm/ may only depend on contracts/ and llm/, got '{target}'",
                         )
                     )
-                elif _matches_prefix(target, "pgcompany"):
-                    allowed_llm = (
-                        target == "pgcompany"
-                        or _matches_prefix(target, "pgcompany.contracts")
-                        or _matches_prefix(target, "pgcompany.llm")
-                    )
-                    if not allowed_llm:
-                        findings.append(
-                            Finding(
-                                "ERROR",
-                                rel_file,
-                                lineno,
-                                "R9-LLM-PURE-TRANSPORT",
-                                f"llm/ may only depend on contracts/ and llm/, got '{target}'",
-                            )
-                        )
 
-            # Rule 10: pgcompany.prompts is a pure stdlib leaf asset package (zero internal deps)
-            if (
-                top_layer == "prompts"
-                and _matches_prefix(target, "pgcompany")
-                and not _matches_prefix(target, "pgcompany.prompts")
-                and target != "pgcompany"
-            ):
-                findings.append(
-                    Finding(
-                        "ERROR",
-                        rel_file,
-                        lineno,
-                        "R10-PROMPTS-PURE",
-                        f"prompts/ must not import internal module '{target}'",
-                    )
+        # Rule 10: pgcompany.prompts is a pure stdlib leaf asset package (zero internal deps)
+        if (
+            top_layer == "prompts"
+            and _matches_prefix(target, "pgcompany")
+            and not _matches_prefix(target, "pgcompany.prompts")
+            and target != "pgcompany"
+        ):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    rel_file,
+                    lineno,
+                    "R10-PROMPTS-PURE",
+                    f"prompts/ must not import internal module '{target}'",
                 )
+            )
 
     return findings
 
@@ -506,9 +514,13 @@ def check_repository(
     for scan_dir in scan_dirs:
         if not scan_dir.is_dir():
             continue
-        for py_file in sorted(scan_dir.rglob("*.py")):
-            if "__pycache__" in py_file.parts:
-                continue
+        py_files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(scan_dir):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            for fn in sorted(filenames):
+                if fn.endswith(".py"):
+                    py_files.append(Path(dirpath) / fn)
+        for py_file in py_files:
             rel_file = py_file.relative_to(repo_root).as_posix()
             text = py_file.read_text(encoding="utf-8")
             line_count = len(text.splitlines())
@@ -547,10 +559,12 @@ def check_repository(
                         for tgt in _resolve_import_targets(imp_node, mod_name, is_init):
                             raw_imps.append((ln, tgt))
                 module_imports[mod_name] = raw_imps
-                findings.extend(_check_imports_for_module(rel_file, mod_name, is_init, tree))
+                findings.extend(_check_imports_for_module(rel_file, mod_name, raw_imps))
 
             if py_file.name != "check_architecture.py":
-                findings.extend(_check_gitignored_runtime_io(rel_file, tree))
+                text_l = text.lower()
+                if any(d in text_l for d in _GITIGNORED_LOCAL_DIRS):
+                    findings.extend(_check_gitignored_runtime_io(rel_file, tree))
 
     findings.extend(_check_director_no_eval_secrets(module_files, module_imports, module_trees))
     return findings
