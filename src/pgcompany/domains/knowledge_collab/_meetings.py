@@ -25,6 +25,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.knowledge_collab._helpers import (
     extract_str_list,
     non_empty_str,
@@ -356,6 +357,10 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         effective_time=end_at,
         metadata={"meeting_id": meeting_id},
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -376,6 +381,7 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
                 available_at=minutes_avail,
             ),
         ),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         complete_scheduled_dedup_tokens=(dedup_token,) if was_scheduled else (),
         events=(
             EventSpec(
@@ -390,9 +396,10 @@ def compile_complete_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> C
         ),
         status="committed",
     )
-    return CompiledToolAction.commit(
-        cmd, extra_result={"meeting_id": meeting_id, "minutes_entity_id": minutes_id}
-    )
+    extra_mtg: dict[str, Any] = {"meeting_id": meeting_id, "minutes_entity_id": minutes_id}
+    if ob_write is not None:
+        extra_mtg["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_mtg)
 
 
 def compile_cancel_meeting(ctx: ToolCompileContext, args: dict[str, Any]) -> CompiledToolAction:

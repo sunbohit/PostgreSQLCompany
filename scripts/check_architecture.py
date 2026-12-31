@@ -42,6 +42,8 @@ _STORE_READONLY_MODULES: frozenset[str] = frozenset(
     {
         "pool",
         "readonly",
+        "_exploration_reads",
+        "_directory_reads",
         "tool_queries",
         "inspector_queries",
         "_director_diag_queries",
@@ -270,6 +272,7 @@ def _check_imports_for_module(
         if top_layer == "domains" and _matches_prefix(target, "pgcompany"):
             allowed = (
                 target in {"pgcompany", "pgcompany.domains"}
+                or _matches_prefix(target, "pgcompany.domains._common")
                 or _matches_prefix(target, "pgcompany.contracts")
                 or _matches_prefix(target, "pgcompany.kernel")
                 or (

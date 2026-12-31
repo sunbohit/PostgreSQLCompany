@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 import psycopg_pool
@@ -23,7 +23,10 @@ from pgcompany.contracts.observation import (
 )
 from pgcompany.contracts.retrieval import RetrievalQuery
 from pgcompany.contracts.tools import (
+    ERR_AMBIGUOUS_RECIPIENT,
+    ERR_INVALID_ARGUMENTS,
     ERR_RESOURCE_UNAVAILABLE,
+    ToolCallRequest,
     ToolExecutionReceipt,
     ToolShellProfile,
     ToolShellSpec,
@@ -50,6 +53,10 @@ from pgcompany.env_adapters.split_firewall import (
 )
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.kernel.domain_pack import DomainPackRegistry
+from pgcompany.retrieval._exploration_tools import (
+    EXPLORATION_ALLOWED_KEYS,
+    execute_exploration_tool,
+)
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.retrieval.record_reader import read_record_page
 from pgcompany.retrieval.session_tools import (
@@ -462,6 +469,72 @@ def run_episode_read_page_sync(
         raise
     except ValueError as exc:
         raise GymProtocolError(400, "INVALID_REQUEST", str(exc)) from exc
+
+
+_ENVELOPE_TRANSPORT_KEYS: frozenset[str] = frozenset({"episode_id", "type", "request_id"})
+
+
+def run_episode_exploration_sync(
+    conn_factory: ConnFactory,
+    *,
+    tool_name: Literal["list_records", "list_obligations", "lookup_directory"],
+    episode_id: str,
+    anchor: TaskAnchor,
+    branch: BranchScope,
+    snapshot_seq: int,
+    raw_args: Mapping[str, Any],
+    session: LocalEnvSession,
+) -> dict[str, Any]:
+    """Run audited ``list_records``/``list_obligations``/``lookup_directory`` inside a branch."""
+    allowed = EXPLORATION_ALLOWED_KEYS[tool_name]
+    clean_args = {k: v for k, v in raw_args.items() if k not in _ENVELOPE_TRANSPORT_KEYS}
+    unknown = sorted(k for k in clean_args if k not in allowed)
+    if unknown:
+        raise GymProtocolError(
+            400,
+            "INVALID_REQUEST",
+            f"{tool_name} received unexpected argument(s): {', '.join(unknown)}",
+        )
+    cmd_id = f"{episode_id}:{tool_name}-{len(session.turns)}"
+    req = ToolCallRequest(
+        company_id=anchor.company_id,
+        command_id=cmd_id,
+        worker_epoch=anchor.worker_epoch,
+        actor_id=anchor.principal_id,
+        observed_seq=snapshot_seq,
+        as_of=anchor.as_of,
+        tool_name=tool_name,
+        arguments=clean_args,
+    )
+    with conn_factory() as conn:
+        rcpt = execute_exploration_tool(
+            conn,
+            req,
+            canonical_name=tool_name,
+            exposed_name=tool_name,
+            canon_args=clean_args,
+            branch=branch,
+        )
+    session.record_audited_read_tool_call(
+        canonical_tool_name=tool_name,
+        canonical_arguments=clean_args,
+        receipt=rcpt,
+    )
+    if rcpt.status == "rejected":
+        if rcpt.error_code == ERR_INVALID_ARGUMENTS:
+            raise GymProtocolError(400, "INVALID_REQUEST", rcpt.message)
+        if rcpt.error_code == ERR_RESOURCE_UNAVAILABLE:
+            raise GymProtocolError(404, "RESOURCE_UNAVAILABLE", rcpt.message)
+        if rcpt.error_code == ERR_AMBIGUOUS_RECIPIENT:
+            return {
+                "episode_id": episode_id,
+                "status": "rejected",
+                "error_code": rcpt.error_code,
+                "message": rcpt.message,
+                **rcpt.result,
+            }
+        raise GymProtocolError(400, rcpt.error_code or "REJECTED", rcpt.message)
+    return {"episode_id": episode_id, **rcpt.result}
 
 
 def build_manifest_sync(

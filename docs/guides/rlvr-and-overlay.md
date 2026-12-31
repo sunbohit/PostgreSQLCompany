@@ -149,10 +149,13 @@ OpenEnv and MCP are in 0.1.1. The **page** operations in the last row require `m
 | Inspect / verify | `GET /state`, `POST /verify` | `env_state`, `env_verify` |
 | Release | `POST /close` | `env_close` |
 | Read a page | `POST /read_page` | `env_read_page` |
+| List records | `POST /list_records` | `env_list_records` |
+| List obligations | `POST /list_obligations` | `env_list_obligations` |
+| Lookup directory | `POST /lookup_directory` | `env_lookup_directory` |
 
-OpenEnv also supports `WS /ws` with `read_page`. MCP uses Streamable HTTP at `/mcp` or stdio. For HTTP paging, pass `episode_id` and `entity_id` in the body. Read **before** the final response: a finished episode rejects further reads (`409 EPISODE_DONE` over HTTP).
+OpenEnv also supports `WS /ws` with `read_page`, `list_records`, `list_obligations`, and `lookup_directory`. MCP uses Streamable HTTP at `/mcp` or stdio. For HTTP paging, pass `episode_id` and `entity_id` in the body. Read **before** the final response: a finished episode rejects further reads (`409 EPISODE_DONE` over HTTP).
 
-For a managed session, enable `EpisodeManagerConfig(enable_retrieval_tools=True)` to expose the two tools to the policy. With randomized tool names, call `ToolShellRandomizer.randomize_pack(..., include_retrieval_tools=True)` as well.
+For a managed session, enable `EpisodeManagerConfig(enable_retrieval_tools=True)` to expose all five read-only retrieval & exploration tools to the policy. With randomized tool names, call `ToolShellRandomizer.randomize_pack(..., include_retrieval_tools=True)` as well.
 
 ## Choose an export {#exports}
 

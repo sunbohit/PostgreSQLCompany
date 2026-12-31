@@ -17,6 +17,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import normalize_optional_arguments
 from pgcompany.domains.supply_chain._logistics import (
     compile_allocate_inventory_lot,
     compile_cancel_warehouse_dock,
@@ -41,6 +42,12 @@ _TOOL_HANDLERS: dict[str, _ToolHandler] = {
     "allocate_inventory_lot": compile_allocate_inventory_lot,
     "reserve_warehouse_dock": compile_reserve_warehouse_dock,
     "cancel_warehouse_dock": compile_cancel_warehouse_dock,
+}
+
+
+_TOOL_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
+    spec.canonical_name: frozenset(spec.default_shell.parameters_schema.get("required") or ())
+    for spec in CANONICAL_TOOLS
 }
 
 
@@ -80,4 +87,10 @@ class SupplyChainPack:
             return CompiledToolAction.reject(
                 ERR_UNKNOWN_TOOL, f"Unsupported tool {canonical_tool_name!r}"
             )
-        return handler(ctx, canonical_args)
+        clean_args, norm_err = normalize_optional_arguments(
+            canonical_args,
+            required_fields=_TOOL_REQUIRED_FIELDS.get(canonical_tool_name, frozenset()),
+        )
+        if norm_err is not None:
+            return norm_err
+        return handler(ctx, clean_args)

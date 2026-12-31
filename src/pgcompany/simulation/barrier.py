@@ -56,6 +56,12 @@ from pgcompany.contracts.tools import ToolCallRequest, ToolExecutionReceipt, Too
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.kernel.reservations import list_active_reservations
 from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
+from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
+from pgcompany.retrieval.session_tools import (
+    SESSION_RETRIEVAL_CANONICAL_TOOLS,
+    execute_session_retrieval_tool,
+    list_session_retrieval_tools,
+)
 from pgcompany.simulation._barrier_deciders import (
     BarrierDecider,
     LLMBarrierDecider,
@@ -103,6 +109,8 @@ class DecisionBarrier:
         memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
         shell_profile: ToolShellProfile | None = None,
         prompt_override_dir: str | Path | None = None,
+        enable_barrier_retrieval_tools: bool = True,
+        retriever: PgHybridRetriever | None = None,
         allowed_lifecycle_states: Sequence[str] = sim_queue_repo.DEFAULT_SCHEDULER_WRITABLE_STATES,
         _on_proposals_gathering: Callable[[datetime, tuple[SimEvent, ...]], Awaitable[None] | None]
         | None = None,
@@ -141,6 +149,8 @@ class DecisionBarrier:
         self._memory_revocation_mode = memory_revocation_mode
         self._shell_profile = shell_profile or ToolShellProfile()
         self._prompt_override_dir = prompt_override_dir
+        self._enable_barrier_retrieval_tools = enable_barrier_retrieval_tools
+        self._retriever: PgHybridRetriever | None = retriever
         self._allowed_states = tuple(allowed_lifecycle_states)
         self._on_proposals_gathering = _on_proposals_gathering
 
@@ -153,6 +163,11 @@ class DecisionBarrier:
         if self.total_decisions_attempted == 0:
             return 0.0
         return self.total_disclosures / self.total_decisions_attempted
+
+    def _get_retriever(self) -> PgHybridRetriever:
+        if self._retriever is None:
+            self._retriever = PgHybridRetriever(allow_cache_write=False)
+        return self._retriever
 
     def _make_read_tool_runner(
         self,
@@ -169,20 +184,30 @@ class DecisionBarrier:
                 raise ValueError(
                     f"Tool {tool_name!r} is not read-only and cannot execute in Phase 2"
                 )
+            req = ToolCallRequest(
+                company_id=self._company_id,
+                command_id=f"barrier_read:{uuid.uuid4().hex}",
+                worker_epoch=self._worker_epoch,
+                actor_id=actor_id,
+                observed_seq=observed_seq,
+                as_of=barrier_time,
+                tool_name=tool_name,
+                arguments=arguments,
+                origin_kind="actor",
+            )
             with self._conn_factory() as rconn:
+                if self._enable_barrier_retrieval_tools:
+                    ret_rcpt = execute_session_retrieval_tool(
+                        rconn,
+                        req,
+                        retriever=self._get_retriever(),
+                        shell_profile=self._shell_profile,
+                    )
+                    if ret_rcpt is not None:
+                        return ret_rcpt
                 return execute_tool(
                     rconn,
-                    ToolCallRequest(
-                        company_id=self._company_id,
-                        command_id=f"barrier_read:{uuid.uuid4().hex}",
-                        worker_epoch=self._worker_epoch,
-                        actor_id=actor_id,
-                        observed_seq=observed_seq,
-                        as_of=barrier_time,
-                        tool_name=tool_name,
-                        arguments=arguments,
-                        origin_kind="actor",
-                    ),
+                    req,
                     registry=self._registry,
                     shell_profile=self._shell_profile,
                     memory_revocation_mode=self._memory_revocation_mode,
@@ -229,6 +254,12 @@ class DecisionBarrier:
                 read_canonical = {
                     t.canonical_name for t in pack.canonical_tools() if t.kind == "read"
                 }
+                if self._enable_barrier_retrieval_tools:
+                    visible_tools = (
+                        *visible_tools,
+                        *list_session_retrieval_tools(self._shell_profile),
+                    )
+                    read_canonical |= {t.canonical_name for t in SESSION_RETRIEVAL_CANONICAL_TOOLS}
                 read_only_names = frozenset(
                     t.exposed_name for t in visible_tools if t.canonical_name in read_canonical
                 )
@@ -394,22 +425,37 @@ class DecisionBarrier:
                 for idx, prop in enumerate(bp.proposals):
                     if prop.proposal_kind == "tool_call" and prop.tool_name is not None:
                         cmd_id = prop.command_id or f"barrier:{ev.dedup_token}:p{idx}"
-                        receipt = execute_tool(
-                            conn,
-                            ToolCallRequest(
-                                company_id=self._company_id,
-                                command_id=cmd_id,
-                                worker_epoch=self._worker_epoch,
-                                actor_id=actor_id,
-                                observed_seq=actor_observed_seq,
-                                as_of=barrier_time,
-                                tool_name=prop.tool_name,
-                                arguments=prop.arguments,
-                                origin_kind="actor",
-                            ),
-                            registry=self._registry,
-                            shell_profile=self._shell_profile,
-                            memory_revocation_mode=self._memory_revocation_mode,
+                        tc_req = ToolCallRequest(
+                            company_id=self._company_id,
+                            command_id=cmd_id,
+                            worker_epoch=self._worker_epoch,
+                            actor_id=actor_id,
+                            observed_seq=actor_observed_seq,
+                            as_of=barrier_time,
+                            tool_name=prop.tool_name,
+                            arguments=prop.arguments,
+                            origin_kind="actor",
+                        )
+                        ret_rcpt = (
+                            execute_session_retrieval_tool(
+                                conn,
+                                tc_req,
+                                retriever=self._get_retriever(),
+                                shell_profile=self._shell_profile,
+                            )
+                            if self._enable_barrier_retrieval_tools
+                            else None
+                        )
+                        receipt = (
+                            ret_rcpt
+                            if ret_rcpt is not None
+                            else execute_tool(
+                                conn,
+                                tc_req,
+                                registry=self._registry,
+                                shell_profile=self._shell_profile,
+                                memory_revocation_mode=self._memory_revocation_mode,
+                            )
                         )
                         ev_receipts.append(receipt)
                         if receipt.commit_seq is not None:

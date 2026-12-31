@@ -31,7 +31,10 @@ from pgcompany.env_adapters._http_ws_transport import (
     HTTPResponse,
     strict_json_loads,
 )
+from pgcompany.env_adapters._mcp_tool_schemas import LIFECYCLE_TOOL_SPECS
 from pgcompany.env_adapters.split_firewall import SplitProtectionError
+
+_LIFECYCLE_TOOL_SPECS = LIFECYCLE_TOOL_SPECS
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
 _SUPPORTED_PROTOCOL_VERSIONS: frozenset[str] = frozenset(
@@ -50,139 +53,6 @@ MCP_ERR_EPISODE_STATE = -32009
 MCP_ERR_NOT_FOUND = -32044
 MCP_ERR_CAPACITY = -32029
 MCP_ERR_INFRA = -32053
-
-_LIFECYCLE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "env_reset",
-        "description": (
-            "Start an isolated RLVR episode in a pooled UNLOGGED overlay branch for a registered "
-            "task_id (enforces split_tag holdout firewall; supports step_mode='frozen_company')."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "minLength": 1},
-                "step_mode": {"type": "string", "enum": ["frozen_company", "reactive_sim"]},
-                "max_steps": {"type": "integer", "minimum": 1},
-                "auto_verify_on_done": {"type": "boolean"},
-                "split_tag": {"type": "string"},
-                "anchor": {"type": "object"},
-                "contract": {"type": "object"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_state",
-        "description": "Inspect current episode state (or server aggregate state if omitted).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "episode_id": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_verify",
-        "description": (
-            "Run deterministic 3-leg SQLTaskVerifier over the active overlay branch and return "
-            "decomposed RLVR reward + safety constraint costs (reward=null on infra env_error)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "episode_id": {"type": "string"},
-                "task_id": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_close",
-        "description": "Close the episode and release its pooled UNLOGGED overlay branch.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "episode_id": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_search",
-        "description": "Run read-only ACL-enforced BM25/hybrid search inside the active branch.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query_text": {"type": "string", "minLength": 1},
-                "episode_id": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                "enable_vector": {"type": "boolean"},
-            },
-            "required": ["query_text"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_read_page",
-        "description": (
-            "Read a short record in full or a positioned character-offset page of a long "
-            "record inside the active branch, returning outline & honest read_scope."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "entity_id": {"type": "string", "minLength": 1},
-                "episode_id": {"type": "string"},
-                "char_start": {"type": ["integer", "null"], "minimum": 0},
-                "char_end": {"type": ["integer", "null"], "minimum": 0},
-                "search_term": {"type": ["string", "null"]},
-                "page_chars": {"type": ["integer", "null"], "minimum": 1, "maximum": 20000},
-            },
-            "required": ["entity_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_final_response",
-        "description": "Submit the agent's final answer and terminate the active episode.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "content_text": {"type": "string"},
-                "episode_id": {"type": "string"},
-                "token_ids": {"type": "array", "items": {"type": "integer"}},
-                "logprobs": {"type": "array", "items": {"type": "number"}},
-            },
-            "required": ["content_text"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "env_wait",
-        "description": "Terminate the active episode with an explicit wait reason.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "wait_reason": {
-                    "type": "string",
-                    "enum": [
-                        "waiting_dependency",
-                        "no_actionable_work",
-                        "need_clarification",
-                    ],
-                },
-                "content_text": {"type": "string"},
-                "episode_id": {"type": "string"},
-                "token_ids": {"type": "array", "items": {"type": "integer"}},
-                "logprobs": {"type": "array", "items": {"type": "number"}},
-            },
-            "required": ["wait_reason"],
-            "additionalProperties": False,
-        },
-    },
-)
 
 
 def _map_gym_error_to_jsonrpc(exc: GymProtocolError) -> int:
@@ -503,19 +373,21 @@ class MCPToolGateway:
                 raw_q = raw_args.get("query_text", "")
                 if not isinstance(raw_q, str):
                     raise GymProtocolError(400, "INVALID_REQUEST", "query_text must be a string")
-                raw_limit = raw_args.get("limit", 10)
-                if type(raw_limit) is not int:
+                raw_limit = raw_args.get("limit")
+                eff_limit = 10 if raw_limit is None else raw_limit
+                if type(eff_limit) is not int:
                     raise GymProtocolError(400, "INVALID_REQUEST", "limit must be an integer")
-                raw_vec = raw_args.get("enable_vector", False)
-                if type(raw_vec) is not bool:
+                raw_vec = raw_args.get("enable_vector")
+                eff_vec = False if raw_vec is None else raw_vec
+                if type(eff_vec) is not bool:
                     raise GymProtocolError(
                         400, "INVALID_REQUEST", "enable_vector must be a boolean"
                     )
                 res = await self._manager.search_episode(
                     eid,
                     query_text=raw_q,
-                    limit=raw_limit,
-                    enable_vector=raw_vec,
+                    limit=eff_limit,
+                    enable_vector=eff_vec,
                 )
                 return _jsonrpc_result(req_id, _mcp_tool_content(res)), sess.session_id, 200
 
@@ -523,6 +395,25 @@ class MCPToolGateway:
                 eid = self._resolve_episode_id(raw_args, meta_map, sess)
                 res = await self._manager.read_record_page_episode(eid, raw_args)
                 return _jsonrpc_result(req_id, _mcp_tool_content(res)), sess.session_id, 200
+
+            if tname in ("env_list_records", "env_list_obligations", "env_lookup_directory"):
+                eid = self._resolve_episode_id(raw_args, meta_map, sess)
+                mcp_tool: Literal["list_records", "list_obligations", "lookup_directory"] = (
+                    "list_records"
+                    if tname == "env_list_records"
+                    else "list_obligations"
+                    if tname == "env_list_obligations"
+                    else "lookup_directory"
+                )
+                res = await self._manager.explore_episode(
+                    eid, tool_name=mcp_tool, raw_args=raw_args
+                )
+                is_err = res.get("status") == "rejected"
+                return (
+                    _jsonrpc_result(req_id, _mcp_tool_content(res, is_error=is_err)),
+                    sess.session_id,
+                    200,
+                )
 
             if tname == "env_final_response":
                 eid = self._resolve_episode_id(raw_args, meta_map, sess)

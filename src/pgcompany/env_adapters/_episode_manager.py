@@ -55,6 +55,7 @@ from pgcompany.env_adapters._slot_pool import (
     open_episode_branch_sync,
     record_pareto_observation,
     resolve_verify_contract,
+    run_episode_exploration_sync,
     run_episode_read_page_sync,
     run_episode_search_sync,
     verify_batch_db_splits_sync,
@@ -518,6 +519,30 @@ class AsyncRLVREpisodeManager:
             "Read page",
             lambda ep, seq: run_episode_read_page_sync(
                 self._conn_factory,
+                episode_id=ep.episode_id,
+                anchor=ep.anchor,
+                branch=ep.branch,
+                snapshot_seq=seq,
+                raw_args=args_copy,
+                session=ep.session,
+            ),
+        )
+
+    async def explore_episode(
+        self,
+        episode_id: str,
+        *,
+        tool_name: Literal["list_records", "list_obligations", "lookup_directory"],
+        raw_args: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Execute audited ``list_records`` / ``list_obligations`` / ``lookup_directory``."""
+        args_copy = dict(raw_args)
+        return await self._run_readonly_in_episode(
+            episode_id,
+            tool_name,
+            lambda ep, seq: run_episode_exploration_sync(
+                self._conn_factory,
+                tool_name=tool_name,
                 episode_id=ep.episode_id,
                 anchor=ep.anchor,
                 branch=ep.branch,

@@ -132,6 +132,12 @@ def compile_create_issue(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
     if acl_err is not None:
         return acl_err
 
+    raw_create_ob = args.get("create_obligation")
+    if raw_create_ob is not None and type(raw_create_ob) is not bool:
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS, "create_obligation must be a boolean or null"
+        )
+
     edges: list[EdgeWrite] = []
     obligations: list[ObligationWrite] = []
     assignee_id: str | None = None
@@ -166,6 +172,11 @@ def compile_create_issue(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
                 available_at=ctx.as_of,
             )
         )
+
+    # TC-28: Create an obligation ONLY when assignee is explicitly assigned (unless
+    # create_obligation=False) OR when create_obligation=True is explicitly requested.
+    should_create_ob = raw_create_ob if raw_create_ob is not None else (assignee_id is not None)
+    if should_create_ob:
         raw_due = args.get("due_at")
         due_at = parse_aware_iso(raw_due) if raw_due is not None else None
         if raw_due is not None and due_at is None:
@@ -176,7 +187,7 @@ def compile_create_issue(ctx: ToolCompileContext, args: dict[str, Any]) -> Compi
         obligations.append(
             ObligationWrite(
                 obligation_id=ob_id,
-                owner_id=assignee_id,
+                owner_id=assignee_id or ctx.actor.actor_id,
                 requester_id=ctx.actor.actor_id,
                 source_entity_id=issue_id,
                 obligation_kind="task",

@@ -22,6 +22,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.supply_chain._helpers import (
     extract_str_list,
     non_empty_str,
@@ -120,6 +121,10 @@ def compile_allocate_inventory_lot(
         available_at=ctx.as_of,
         metadata=meta,
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -133,6 +138,7 @@ def compile_allocate_inventory_lot(
         is_measurable_act=True,
         expected_versions={lot_id: cur_ver},
         entity_writes=(ew,),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         events=(
             EventSpec(
                 event_type="inventory_lot_allocated",
@@ -141,10 +147,10 @@ def compile_allocate_inventory_lot(
             ),
         ),
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={"entity_id": lot_id, "lot_id": lot_id, "version": next_ver},
-    )
+    extra_lot: dict[str, Any] = {"entity_id": lot_id, "lot_id": lot_id, "version": next_ver}
+    if ob_write is not None:
+        extra_lot["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_lot)
 
 
 def compile_reserve_warehouse_dock(
@@ -220,6 +226,10 @@ def compile_reserve_warehouse_dock(
         available_at=ctx.as_of,
         metadata=meta,
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -234,6 +244,7 @@ def compile_reserve_warehouse_dock(
         expected_versions={slot_id: 0},
         entity_writes=(ew,),
         edge_writes=edges,
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         reservations=(
             ReservationSpec(
                 reservation_id=res_id,
@@ -252,10 +263,14 @@ def compile_reserve_warehouse_dock(
             ),
         ),
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={"entity_id": slot_id, "slot_id": slot_id, "reservation_id": str(res_id)},
-    )
+    extra_dock: dict[str, Any] = {
+        "entity_id": slot_id,
+        "slot_id": slot_id,
+        "reservation_id": str(res_id),
+    }
+    if ob_write is not None:
+        extra_dock["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_dock)
 
 
 def compile_cancel_warehouse_dock(

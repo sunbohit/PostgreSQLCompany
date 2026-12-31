@@ -21,6 +21,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.supply_chain._helpers import (
     extract_str_list,
     non_empty_str,
@@ -148,6 +149,10 @@ def compile_issue_rfq(ctx: ToolCompileContext, args: dict[str, Any]) -> Compiled
         available_at=avail_at,
         metadata=meta,
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -161,6 +166,7 @@ def compile_issue_rfq(ctx: ToolCompileContext, args: dict[str, Any]) -> Compiled
         is_measurable_act=True,
         expected_versions={rfq_id: cur_ver},
         entity_writes=(ew,),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         events=(
             EventSpec(
                 event_type="rfq_issued",
@@ -169,10 +175,10 @@ def compile_issue_rfq(ctx: ToolCompileContext, args: dict[str, Any]) -> Compiled
             ),
         ),
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={"entity_id": rfq_id, "rfq_id": rfq_id, "version": next_ver},
-    )
+    extra_rfq: dict[str, Any] = {"entity_id": rfq_id, "rfq_id": rfq_id, "version": next_ver}
+    if ob_write is not None:
+        extra_rfq["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_rfq)
 
 
 def compile_submit_vendor_quote(
@@ -261,6 +267,10 @@ def compile_submit_vendor_quote(
         available_at=ctx.as_of,
         metadata=meta,
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -282,6 +292,7 @@ def compile_submit_vendor_quote(
                 available_at=ctx.as_of,
             ),
         ),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         events=(
             EventSpec(
                 event_type="vendor_quote_submitted",
@@ -295,10 +306,10 @@ def compile_submit_vendor_quote(
             ),
         ),
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={"entity_id": quote_id, "quote_id": quote_id, "version": next_ver},
-    )
+    extra_q: dict[str, Any] = {"entity_id": quote_id, "quote_id": quote_id, "version": next_ver}
+    if ob_write is not None:
+        extra_q["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_q)
 
 
 def compile_approve_purchase_order(
@@ -315,7 +326,6 @@ def compile_approve_purchase_order(
     quote_id = non_empty_str(args.get("quote_id"))
     approved_usd = positive_finite_float(args.get("approved_amount_usd"))
     rationale = non_empty_str(args.get("rationale"))
-    obligation_id = non_empty_str(args.get("obligation_id"))
     visibility = non_empty_str(args.get("visibility")) or "internal"
     group_id = non_empty_str(args.get("group_id"))
     shared_with = extract_str_list(args.get("shared_with"))
@@ -409,40 +419,31 @@ def compile_approve_purchase_order(
     if rej is not None:
         return rej
 
-    ob_writes: tuple[ObligationWrite, ...] = ()
-    if obligation_id is not None:
-        ob = ctx.fetch_obligation(obligation_id)
-        if ob is None:
-            return CompiledToolAction.reject(ERR_RESOURCE_UNAVAILABLE, NEUTRAL_UNAVAILABLE_MESSAGE)
-        if ob.state not in ("open", "waiting"):
-            return CompiledToolAction.reject(
-                ERR_IMMUTABLE_ENTITY,
-                f"Obligation {obligation_id!r} is already in terminal state {ob.state!r}",
-            )
-        if ob.owner_id != ctx.actor.actor_id:
-            return CompiledToolAction.reject(
-                ERR_UNAUTHORIZED_ACTION,
-                f"Cannot close obligation {obligation_id!r} owned by {ob.owner_id!r}",
-            )
-        if ob.source_entity_id is not None and ob.source_entity_id not in (rfq_id, quote_id, po_id):
-            return CompiledToolAction.reject(
-                ERR_INVALID_ARGUMENTS,
-                f"Obligation {obligation_id!r} is linked to {ob.source_entity_id!r}, "
-                f"not to {rfq_id!r}/{quote_id!r}/{po_id!r}",
-            )
-        ob_writes = (
-            ObligationWrite(
-                obligation_id=obligation_id,
-                owner_id=ob.owner_id,
-                requester_id=ob.requester_id,
-                source_entity_id=ob.source_entity_id,
-                required_artifact=ob.required_artifact,
-                state="done",
-                due_at=ob.due_at,
-                close_with_witness=True,
-                obligation_kind=ob.obligation_kind,
-            ),
+    raw_ob_id = args.get("obligation_id")
+    raw_close_ob_id = args.get("close_obligation_id")
+    if (
+        raw_ob_id is not None
+        and raw_close_ob_id is not None
+        and str(raw_ob_id).strip() != str(raw_close_ob_id).strip()
+    ):
+        return CompiledToolAction.reject(
+            ERR_INVALID_ARGUMENTS,
+            "Specify either obligation_id or close_obligation_id (or identical values), not two "
+            "different obligation IDs",
         )
+    eff_raw_ob = raw_close_ob_id if raw_close_ob_id is not None else raw_ob_id
+    eff_ob_field = "close_obligation_id" if raw_close_ob_id is not None else "obligation_id"
+    ob_write, ob_err = compile_optional_obligation_closure(
+        ctx,
+        eff_raw_ob,
+        expected_entity_ids=(rfq_id, quote_id, po_id),
+        missing_error_code=ERR_RESOURCE_UNAVAILABLE,
+        terminal_error_code=ERR_IMMUTABLE_ENTITY,
+        field_name=eff_ob_field,
+    )
+    if ob_err is not None:
+        return ob_err
+    ob_writes: tuple[ObligationWrite, ...] = (ob_write,) if ob_write is not None else ()
 
     next_ver = cur_ver + 1
     title = po_head.title if po_head is not None else f"Purchase Order {po_id}"
@@ -502,12 +503,12 @@ def compile_approve_purchase_order(
             ),
         ),
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={
-            "entity_id": po_id,
-            "po_id": po_id,
-            "version": next_ver,
-            "status": "approved",
-        },
-    )
+    extra_po: dict[str, Any] = {
+        "entity_id": po_id,
+        "po_id": po_id,
+        "version": next_ver,
+        "status": "approved",
+    }
+    if ob_write is not None:
+        extra_po["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_po)

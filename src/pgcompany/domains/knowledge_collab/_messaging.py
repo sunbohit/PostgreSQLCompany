@@ -24,6 +24,7 @@ from pgcompany.contracts.tools import (
     RecipientCandidate,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.knowledge_collab._helpers import (
     extract_str_list,
     non_empty_str,
@@ -375,6 +376,19 @@ def compile_send_message(
             )
         )
 
+    close_ob_write, close_ob_err = compile_optional_obligation_closure(
+        ctx, args.get("close_obligation_id")
+    )
+    if close_ob_err is not None:
+        return close_ob_err
+    if close_ob_write is not None:
+        if close_ob_write.obligation_id in deleg_ob_ids:
+            return CompiledToolAction.reject(
+                ERR_INVALID_ARGUMENTS,
+                "delegated_obligation.obligation_id and close_obligation_id must be distinct",
+            )
+        obligation_writes.append(close_ob_write)
+
     sorted_recipients = tuple(sorted(set(resolved_ids)))
     sem_rec = (
         run_optional_semantic_check(
@@ -443,4 +457,7 @@ def compile_send_message(
         ),
         sim_cost_minutes=2.0,
     )
-    return CompiledToolAction.commit(cmd, extra_result={"entity_id": msg_id})
+    extra_msg: dict[str, Any] = {"entity_id": msg_id}
+    if close_ob_write is not None:
+        extra_msg["closed_obligation_id"] = close_ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_msg)

@@ -18,6 +18,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import normalize_optional_arguments
 from pgcompany.domains.software_eng._issues import (
     compile_create_issue,
     compile_disclose_issue,
@@ -48,6 +49,12 @@ _TOOL_HANDLERS: dict[str, _ToolHandler] = {
     "create_release": compile_create_release,
     "schedule_oncall_shift": compile_schedule_oncall_shift,
     "cancel_oncall_shift": compile_cancel_oncall_shift,
+}
+
+
+_TOOL_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
+    spec.canonical_name: frozenset(spec.default_shell.parameters_schema.get("required") or ())
+    for spec in CANONICAL_TOOLS
 }
 
 
@@ -87,4 +94,10 @@ class SoftwareEngPack:
             return CompiledToolAction.reject(
                 ERR_UNKNOWN_TOOL, f"Unsupported tool {canonical_tool_name!r}"
             )
-        return handler(ctx, canonical_args)
+        clean_args, norm_err = normalize_optional_arguments(
+            canonical_args,
+            required_fields=_TOOL_REQUIRED_FIELDS.get(canonical_tool_name, frozenset()),
+        )
+        if norm_err is not None:
+            return norm_err
+        return handler(ctx, clean_args)

@@ -17,6 +17,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import normalize_optional_arguments
 from pgcompany.domains.knowledge_collab._comments import (
     compile_comment_on_document,
     compile_delete_document_comment,
@@ -65,6 +66,12 @@ _PLAIN_HANDLERS: dict[str, _ToolHandler] = {
 }
 
 
+_TOOL_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
+    spec.canonical_name: frozenset(spec.default_shell.parameters_schema.get("required") or ())
+    for spec in CANONICAL_TOOLS
+}
+
+
 class KnowledgeCollabPack:
     """Built-in general knowledge collaboration ``DomainPack``."""
 
@@ -99,25 +106,33 @@ class KnowledgeCollabPack:
         canonical_tool_name: str,
         canonical_args: dict[str, Any],
     ) -> CompiledToolAction:
-        if canonical_tool_name == "send_message":
-            return compile_send_message(
-                ctx, canonical_args, semantic_checker=self._semantic_checker
+        req_fields = _TOOL_REQUIRED_FIELDS.get(canonical_tool_name)
+        if req_fields is not None:
+            clean_args, norm_err = normalize_optional_arguments(
+                canonical_args, required_fields=req_fields
             )
+            if norm_err is not None:
+                return norm_err
+        else:
+            clean_args = canonical_args
+
+        if canonical_tool_name == "send_message":
+            return compile_send_message(ctx, clean_args, semantic_checker=self._semantic_checker)
         if canonical_tool_name == "publish_document":
             return compile_publish_document(
-                ctx, canonical_args, semantic_checker=self._semantic_checker
+                ctx, clean_args, semantic_checker=self._semantic_checker
             )
         if canonical_tool_name == "publish_meeting_transcript":
             return compile_publish_meeting_transcript(
-                ctx, canonical_args, semantic_checker=self._semantic_checker
+                ctx, clean_args, semantic_checker=self._semantic_checker
             )
         if canonical_tool_name == "record_venue_action":
             return compile_record_venue_action(
-                ctx, canonical_args, semantic_checker=self._semantic_checker
+                ctx, clean_args, semantic_checker=self._semantic_checker
             )
         handler = _PLAIN_HANDLERS.get(canonical_tool_name)
         if handler is None:
             return CompiledToolAction.reject(
                 ERR_UNKNOWN_TOOL, f"Unsupported tool {canonical_tool_name!r}"
             )
-        return handler(ctx, canonical_args)
+        return handler(ctx, clean_args)

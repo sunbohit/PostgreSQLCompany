@@ -21,6 +21,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.knowledge_collab._helpers import non_empty_str
 
 
@@ -73,6 +74,10 @@ def compile_approve_request(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
     new_meta["decided_at"] = ctx.as_of.isoformat()
     new_meta["decision_note"] = note
 
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     ew = EntityWrite(
         entity_id=req_id,
         entity_type="approval_request",
@@ -96,6 +101,7 @@ def compile_approve_request(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
         tool_name="approve_request",
         expected_versions={req_id: expected_ver},
         entity_writes=(ew,),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         events=(
             EventSpec(
                 event_type="request_decided",
@@ -109,9 +115,10 @@ def compile_approve_request(ctx: ToolCompileContext, args: dict[str, Any]) -> Co
         ),
         sim_cost_minutes=2.0,
     )
-    return CompiledToolAction.commit(
-        cmd, extra_result={"request_entity_id": req_id, "decision": decision}
-    )
+    extra: dict[str, Any] = {"request_entity_id": req_id, "decision": decision}
+    if ob_write is not None:
+        extra["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra)
 
 
 def compile_manage_group_membership(
@@ -158,6 +165,10 @@ def compile_manage_group_membership(
             "External principals cannot be added to internal-only groups",
         )
 
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     member_kind: Literal["actor", "group"] = "actor" if cand.target_kind == "actor" else "group"
     gmw = GroupMembershipWrite(
         group_id=group_id,
@@ -178,6 +189,7 @@ def compile_manage_group_membership(
         occurred_at=ctx.as_of,
         tool_name="manage_group_membership",
         group_membership_writes=(gmw,),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         events=(
             EventSpec(
                 event_type="group_membership_changed",
@@ -192,11 +204,11 @@ def compile_manage_group_membership(
         ),
         sim_cost_minutes=1.0,
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={
-            "group_id": group_id,
-            "member_id": cand.target_id,
-            "action": action,
-        },
-    )
+    extra: dict[str, Any] = {
+        "group_id": group_id,
+        "member_id": cand.target_id,
+        "action": action,
+    }
+    if ob_write is not None:
+        extra["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra)

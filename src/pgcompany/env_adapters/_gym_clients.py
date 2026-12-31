@@ -123,6 +123,66 @@ class AsyncOpenEnvWSSession:
             payload["page_chars"] = page_chars
         return await self._rpc(payload)
 
+    async def list_records(
+        self,
+        *,
+        episode_id: str | None = None,
+        entity_type: str | None = None,
+        status: str | None = None,
+        parent_entity_id: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "list_records"}
+        if episode_id is not None:
+            payload["episode_id"] = episode_id
+        if entity_type is not None:
+            payload["entity_type"] = entity_type
+        if status is not None:
+            payload["status"] = status
+        if parent_entity_id is not None:
+            payload["parent_entity_id"] = parent_entity_id
+        if limit is not None:
+            payload["limit"] = limit
+        if offset is not None:
+            payload["offset"] = offset
+        return await self._rpc(payload)
+
+    async def list_obligations(
+        self,
+        *,
+        episode_id: str | None = None,
+        state: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "list_obligations"}
+        if episode_id is not None:
+            payload["episode_id"] = episode_id
+        if state is not None:
+            payload["state"] = state
+        if limit is not None:
+            payload["limit"] = limit
+        return await self._rpc(payload)
+
+    async def lookup_directory(
+        self,
+        *,
+        episode_id: str | None = None,
+        group_id: str | None = None,
+        role_query: str | None = None,
+        include_inactive: bool | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "lookup_directory"}
+        if episode_id is not None:
+            payload["episode_id"] = episode_id
+        if group_id is not None:
+            payload["group_id"] = group_id
+        if role_query is not None:
+            payload["role_query"] = role_query
+        if include_inactive is not None:
+            payload["include_inactive"] = include_inactive
+        return await self._rpc(payload)
+
     async def close(self, *, episode_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"type": "close"}
         if episode_id is not None:
@@ -234,6 +294,60 @@ class AsyncOpenEnvClient:
         if page_chars is not None:
             payload["page_chars"] = page_chars
         return await self._req("POST", "/read_page", payload)
+
+    async def list_records(
+        self,
+        episode_id: str,
+        *,
+        entity_type: str | None = None,
+        status: str | None = None,
+        parent_entity_id: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"episode_id": episode_id}
+        if entity_type is not None:
+            payload["entity_type"] = entity_type
+        if status is not None:
+            payload["status"] = status
+        if parent_entity_id is not None:
+            payload["parent_entity_id"] = parent_entity_id
+        if limit is not None:
+            payload["limit"] = limit
+        if offset is not None:
+            payload["offset"] = offset
+        return await self._req("POST", "/list_records", payload)
+
+    async def list_obligations(
+        self,
+        episode_id: str,
+        *,
+        state: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"episode_id": episode_id}
+        if state is not None:
+            payload["state"] = state
+        if limit is not None:
+            payload["limit"] = limit
+        return await self._req("POST", "/list_obligations", payload)
+
+    async def lookup_directory(
+        self,
+        episode_id: str,
+        *,
+        group_id: str | None = None,
+        role_query: str | None = None,
+        include_inactive: bool | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"episode_id": episode_id}
+        if group_id is not None:
+            payload["group_id"] = group_id
+        if role_query is not None:
+            payload["role_query"] = role_query
+        if include_inactive is not None:
+            payload["include_inactive"] = include_inactive
+        return await self._req("POST", "/lookup_directory", payload)
 
     async def manifest(
         self,

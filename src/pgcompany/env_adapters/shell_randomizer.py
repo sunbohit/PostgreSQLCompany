@@ -85,6 +85,8 @@ _VERB_SYNONYMS: dict[str, tuple[str, ...]] = {
     "open": ("initiate", "raise", "propose"),
     "delete": ("archive", "retire", "remove"),
     "search": ("find", "query", "discover", "locate"),
+    "list": ("enumerate", "browse", "catalog", "index"),
+    "lookup": ("resolve", "query", "inspect", "find"),
 }
 
 _ARG_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -120,6 +122,15 @@ _ARG_SYNONYMS: dict[str, tuple[str, ...]] = {
     "char_end": ("offset_end", "end_pos", "to_char"),
     "search_term": ("match_phrase", "focus_term", "needle"),
     "page_chars": ("window_size", "chunk_chars", "max_chars"),
+    "entity_type": ("record_kind", "item_type", "object_category"),
+    "status": ("lifecycle_status", "current_status", "item_status"),
+    "parent_entity_id": ("container_ref", "parent_ref", "folder_id"),
+    "limit": ("max_results", "page_size", "top_n"),
+    "offset": ("start_index", "skip_count", "cursor_offset"),
+    "state": ("obligation_state", "status_filter", "lifecycle_filter"),
+    "group_id": ("team_ref", "container_group_id", "space_ref"),
+    "role_query": ("person_or_role", "directory_filter", "member_query"),
+    "include_inactive": ("show_departed", "with_inactive", "include_former"),
 }
 
 _NAMESPACE_PREFIXES: tuple[str, ...] = ("ops", "corp", "svc", "org", "hub", "desk")

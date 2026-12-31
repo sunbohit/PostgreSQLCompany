@@ -25,6 +25,16 @@ from pgcompany.contracts.tools import (
     ToolShellProfile,
     ToolShellSpec,
 )
+from pgcompany.retrieval._exploration_tools import (
+    EXPLORATION_ALLOWED_KEYS,
+    LIST_OBLIGATIONS_CANONICAL_SPEC,
+    LIST_RECORDS_CANONICAL_SPEC,
+    LOOKUP_DIRECTORY_CANONICAL_SPEC,
+    execute_exploration_tool,
+    parse_list_obligations_arguments,
+    parse_list_records_arguments,
+    parse_lookup_directory_arguments,
+)
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.retrieval.record_reader import (
     DEFAULT_PAGE_CHARS,
@@ -47,8 +57,8 @@ SEARCH_RECORDS_CANONICAL_SPEC = CanonicalToolSpec(
             "type": "object",
             "properties": {
                 "query_text": {"type": "string", "minLength": 1},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                "enable_vector": {"type": "boolean"},
+                "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 50},
+                "enable_vector": {"type": ["boolean", "null"]},
             },
             "required": ["query_text"],
             "additionalProperties": False,
@@ -86,6 +96,9 @@ READ_RECORD_PAGE_CANONICAL_SPEC = CanonicalToolSpec(
 SESSION_RETRIEVAL_CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
     SEARCH_RECORDS_CANONICAL_SPEC,
     READ_RECORD_PAGE_CANONICAL_SPEC,
+    LIST_RECORDS_CANONICAL_SPEC,
+    LIST_OBLIGATIONS_CANONICAL_SPEC,
+    LOOKUP_DIRECTORY_CANONICAL_SPEC,
 )
 
 
@@ -145,6 +158,10 @@ def parse_read_page_arguments(
             search_term = stripped
 
     if search_term is not None:
+        # TC-28: Also tolerate (char_start=0, char_end=None, search_term="<non-empty>")
+        # emitted by strict structured-output callers filling default 0 for char_start.
+        if raw_start == 0 and raw_end is None:
+            raw_start = None
         if raw_start is not None or raw_end is not None:
             raise ValueError("Specify at most one of char_start/char_end or search_term")
         return entity_id, None, search_term, page_chars
@@ -306,6 +323,8 @@ def execute_session_retrieval_tool(
         _SEARCH_RECORDS_ALLOWED_KEYS
         if spec.canonical_name == "search_records"
         else _READ_RECORD_PAGE_ALLOWED_KEYS
+        if spec.canonical_name == "read_record_page"
+        else EXPLORATION_ALLOWED_KEYS[spec.canonical_name]
     )
     unknown_keys = sorted(k for k in canon_args if k not in allowed_keys)
     if unknown_keys:
@@ -315,6 +334,16 @@ def execute_session_retrieval_tool(
             shell.exposed_name,
             ERR_INVALID_ARGUMENTS,
             f"{spec.canonical_name} received unexpected argument(s): {', '.join(unknown_keys)}",
+        )
+
+    if spec.canonical_name in EXPLORATION_ALLOWED_KEYS:
+        return execute_exploration_tool(
+            conn,
+            req,
+            canonical_name=spec.canonical_name,
+            exposed_name=shell.exposed_name,
+            canon_args=canon_args,
+            branch=branch,
         )
 
     if spec.canonical_name == "search_records":
@@ -327,8 +356,9 @@ def execute_session_retrieval_tool(
                 ERR_INVALID_ARGUMENTS,
                 "search_records requires non-empty string 'query_text'",
             )
-        raw_limit = canon_args.get("limit", 10)
-        if type(raw_limit) is not int or not (1 <= raw_limit <= 50):
+        raw_limit = canon_args.get("limit")
+        eff_limit = 10 if raw_limit is None else raw_limit
+        if type(eff_limit) is not int or not (1 <= eff_limit <= 50):
             return _rejected_receipt(
                 req,
                 "search_records",
@@ -336,8 +366,9 @@ def execute_session_retrieval_tool(
                 ERR_INVALID_ARGUMENTS,
                 "limit must be an integer in [1, 50]",
             )
-        raw_vec = canon_args.get("enable_vector", False)
-        if type(raw_vec) is not bool:
+        raw_vec = canon_args.get("enable_vector")
+        eff_vec = False if raw_vec is None else raw_vec
+        if type(eff_vec) is not bool:
             return _rejected_receipt(
                 req,
                 "search_records",
@@ -353,8 +384,8 @@ def execute_session_retrieval_tool(
                 query_text=raw_q.strip(),
                 snapshot_seq=req.observed_seq,
                 as_of=req.as_of,
-                limit=raw_limit,
-                enable_vector=raw_vec,
+                limit=eff_limit,
+                enable_vector=eff_vec,
                 branch=branch,
             ),
         )
@@ -411,11 +442,17 @@ def execute_session_retrieval_tool(
 
 
 __all__ = [
+    "LIST_OBLIGATIONS_CANONICAL_SPEC",
+    "LIST_RECORDS_CANONICAL_SPEC",
+    "LOOKUP_DIRECTORY_CANONICAL_SPEC",
     "READ_RECORD_PAGE_CANONICAL_SPEC",
     "SEARCH_RECORDS_CANONICAL_SPEC",
     "SESSION_RETRIEVAL_CANONICAL_TOOLS",
     "execute_session_retrieval_tool",
     "list_session_retrieval_tools",
+    "parse_list_obligations_arguments",
+    "parse_list_records_arguments",
+    "parse_lookup_directory_arguments",
     "parse_read_page_arguments",
     "serialize_record_page_payload",
     "update_cumulative_read_coverage",

@@ -122,6 +122,11 @@ def test_session_tools_arg_validation_cumulative_coverage_and_leg3d_probe() -> N
         4000,
     )
 
+    # TC-28: (char_start=0, char_end=None, search_term='<non-empty>') normalizes to search_term
+    assert parse_read_page_arguments(
+        {"entity_id": "doc:1", "char_start": 0, "char_end": None, "search_term": "foo"}
+    ) == ("doc:1", None, "foo", 4000)
+
     # Strict rejection of malformed / boolean / non-zero empty-span / conflicting arguments
     for bad in (
         {"entity_id": ""},
@@ -130,7 +135,8 @@ def test_session_tools_arg_validation_cumulative_coverage_and_leg3d_probe() -> N
         {"entity_id": "doc:1", "char_end": 100},
         {"entity_id": "doc:1", "char_start": 500, "char_end": 500},
         {"entity_id": "doc:1", "char_start": 500, "char_end": 100},
-        {"entity_id": "doc:1", "char_start": 0, "search_term": "foo"},
+        {"entity_id": "doc:1", "char_start": 10, "search_term": "foo"},
+        {"entity_id": "doc:1", "char_start": 0, "char_end": 100, "search_term": "foo"},
         {"entity_id": "doc:1", "char_start": 100, "char_end": 500, "search_term": "foo"},
         {"entity_id": "doc:1", "search_term": 123},
         {"entity_id": "doc:1", "page_chars": 0},

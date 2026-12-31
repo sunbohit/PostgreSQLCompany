@@ -7,8 +7,9 @@ Completely independent from ``knowledge_collab``: demonstrates zero kernel coupl
 from __future__ import annotations
 
 from pgcompany.contracts.tools import CanonicalToolSpec, ToolShellSpec
+from pgcompany.domains._common import make_nullable_canonical_tools
 
-CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
+_RAW_CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
     CanonicalToolSpec(
         canonical_name="read_record",
         kind="read",
@@ -59,6 +60,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "assignee": {"type": "string"},
                     "obligation_id": {"type": "string"},
                     "due_at": {"type": "string"},
+                    "create_obligation": {"type": "boolean"},
                 },
                 "required": ["title", "body"],
                 "additionalProperties": False,
@@ -159,6 +161,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "body": {"type": "string", "minLength": 1},
                     "review_id": {"type": "string"},
                     "expected_pr_version": {"type": "integer", "minimum": 1},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["pr_id", "decision", "body"],
                 "additionalProperties": False,
@@ -219,6 +222,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "deploy_start_at": {"type": "string"},
                     "deploy_end_at": {"type": "string"},
                     "binary_sha256": {"type": "string"},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["release_id", "release_tag", "pr_ids"],
                 "additionalProperties": False,
@@ -246,6 +250,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "start_at": {"type": "string", "minLength": 1},
                     "end_at": {"type": "string", "minLength": 1},
                     "handoff_notes": {"type": "string"},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["rotation_id", "assignee", "start_at", "end_at"],
                 "additionalProperties": False,
@@ -276,3 +281,5 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
         ),
     ),
 )
+
+CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = make_nullable_canonical_tools(_RAW_CANONICAL_TOOLS)

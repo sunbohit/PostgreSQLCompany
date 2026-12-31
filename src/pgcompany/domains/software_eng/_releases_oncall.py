@@ -26,6 +26,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.software_eng._helpers import (
     extract_str_list,
     non_empty_str,
@@ -160,6 +161,10 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
             "deploy_end_at": deploy_end_iso,
         },
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     cmd = KernelCommand(
         company_id=ctx.company_id,
         command_id=ctx.command_id,
@@ -173,6 +178,7 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         expected_versions={release_id: 0},
         entity_writes=(ew,),
         edge_writes=tuple(edges),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         reservations=reservations,
         events=(
             EventSpec(
@@ -188,14 +194,14 @@ def compile_create_release(ctx: ToolCompileContext, args: dict[str, Any]) -> Com
         ),
         sim_cost_minutes=5.0,
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={
-            "release_id": release_id,
-            "release_tag": release_tag,
-            "reservation_ids": [str(r.reservation_id) for r in reservations],
-        },
-    )
+    extra_rel: dict[str, Any] = {
+        "release_id": release_id,
+        "release_tag": release_tag,
+        "reservation_ids": [str(r.reservation_id) for r in reservations],
+    }
+    if ob_write is not None:
+        extra_rel["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_rel)
 
 
 def compile_schedule_oncall_shift(
@@ -298,6 +304,10 @@ def compile_schedule_oncall_shift(
             "completion_dedup_token": dedup_token,
         },
     )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+
     duration_min = (end_at - start_at).total_seconds() / 60.0
     cmd = KernelCommand(
         company_id=ctx.company_id,
@@ -311,6 +321,7 @@ def compile_schedule_oncall_shift(
         tool_name="schedule_oncall_shift",
         expected_versions={shift_id: 0},
         entity_writes=(ew,),
+        obligation_writes=(ob_write,) if ob_write is not None else (),
         reservations=reservations,
         scheduled_events=(
             ScheduledEventWrite(
@@ -338,15 +349,15 @@ def compile_schedule_oncall_shift(
         sim_cost_minutes=duration_min,
         status="scheduled",
     )
-    return CompiledToolAction.commit(
-        cmd,
-        extra_result={
-            "shift_id": shift_id,
-            "assignee_id": assignee_id,
-            "reservation_ids": [str(r.reservation_id) for r in reservations],
-            "scheduled_event_token": dedup_token,
-        },
-    )
+    extra_shift: dict[str, Any] = {
+        "shift_id": shift_id,
+        "assignee_id": assignee_id,
+        "reservation_ids": [str(r.reservation_id) for r in reservations],
+        "scheduled_event_token": dedup_token,
+    }
+    if ob_write is not None:
+        extra_shift["closed_obligation_id"] = ob_write.obligation_id
+    return CompiledToolAction.commit(cmd, extra_result=extra_shift)
 
 
 def compile_cancel_oncall_shift(

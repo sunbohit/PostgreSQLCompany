@@ -84,6 +84,7 @@ class DiscreteEventScheduler:
         memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
         shell_profile: ToolShellProfile | None = None,
         prompt_override_dir: str | Path | None = None,
+        enable_barrier_retrieval_tools: bool = True,
         allowed_lifecycle_states: Sequence[str] = sim_queue_repo.DEFAULT_SCHEDULER_WRITABLE_STATES,
         _on_proposals_gathering: Callable[[datetime, tuple[SimEvent, ...]], Awaitable[None] | None]
         | None = None,
@@ -125,6 +126,7 @@ class DiscreteEventScheduler:
             memory_revocation_mode=memory_revocation_mode,
             shell_profile=shell_profile,
             prompt_override_dir=prompt_override_dir,
+            enable_barrier_retrieval_tools=enable_barrier_retrieval_tools,
             allowed_lifecycle_states=self._allowed_states,
             _on_proposals_gathering=_on_proposals_gathering,
         )

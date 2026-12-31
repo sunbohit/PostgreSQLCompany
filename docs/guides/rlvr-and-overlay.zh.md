@@ -149,10 +149,13 @@ asyncio.run(preview())
 | 查看状态 / 验证 | `GET /state`、`POST /verify` | `env_state`、`env_verify` |
 | 释放 | `POST /close` | `env_close` |
 | 读取一页 | `POST /read_page` | `env_read_page` |
+| 列举记录 | `POST /list_records` | `env_list_records` |
+| 列举义务 | `POST /list_obligations` | `env_list_obligations` |
+| 查询通讯录 | `POST /lookup_directory` | `env_lookup_directory` |
 
-OpenEnv 也支持在 `WS /ws` 上发送 `read_page`。MCP 可通过 `/mcp` 的 Streamable HTTP 或标准输入输出通信。HTTP 分页请求体需要 `episode_id` 和 `entity_id`。应在**提交最终回答之前**读取资料；回合结束后再读，HTTP 返回 `409 EPISODE_DONE`。
+OpenEnv 也支持在 `WS /ws` 上发送 `read_page`、`list_records`、`list_obligations` 与 `lookup_directory`。MCP 可通过 `/mcp` 的 Streamable HTTP 或标准输入输出通信。HTTP 分页请求体需要 `episode_id` 和 `entity_id`。应在**提交最终回答之前**读取资料；回合结束后再读，HTTP 返回 `409 EPISODE_DONE`。
 
-使用托管会话时，通过 `EpisodeManagerConfig(enable_retrieval_tools=True)` 向策略暴露这两个工具。若随机化工具名称，还需调用 `ToolShellRandomizer.randomize_pack(..., include_retrieval_tools=True)`。
+使用托管会话时，通过 `EpisodeManagerConfig(enable_retrieval_tools=True)` 向策略暴露全部五个只读检索与探索工具。若随机化工具名称，还需调用 `ToolShellRandomizer.randomize_pack(..., include_retrieval_tools=True)`。
 
 ## 选择导出格式 {#exports}
 

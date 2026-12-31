@@ -8,8 +8,9 @@ for cross-domain OOD evaluation and RLVR generalization.
 from __future__ import annotations
 
 from pgcompany.contracts.tools import CanonicalToolSpec, ToolShellSpec
+from pgcompany.domains._common import make_nullable_canonical_tools
 
-CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
+_RAW_CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
     CanonicalToolSpec(
         canonical_name="read_record",
         kind="read",
@@ -55,6 +56,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     },
                     "available_at": {"type": "string"},
                     "expected_version": {"type": "integer", "minimum": 0},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["rfq_id", "title", "body", "budget_cap_usd"],
                 "additionalProperties": False,
@@ -90,6 +92,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                         "items": {"type": "string", "minLength": 1},
                     },
                     "expected_version": {"type": "integer", "minimum": 0},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["quote_id", "rfq_id", "quoted_amount_usd", "lead_time_days", "notes"],
                 "additionalProperties": False,
@@ -117,6 +120,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "approved_amount_usd": {"type": "number", "exclusiveMinimum": 0},
                     "rationale": {"type": "string", "minLength": 1},
                     "obligation_id": {"type": "string"},
+                    "close_obligation_id": {"type": "string"},
                     "visibility": {
                         "type": "string",
                         "enum": ["internal", "private", "group", "custom"],
@@ -163,6 +167,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                         "items": {"type": "string", "minLength": 1},
                     },
                     "expected_version": {"type": "integer", "minimum": 0},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["lot_id", "sku", "warehouse_code", "allocated_units"],
                 "additionalProperties": False,
@@ -189,6 +194,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "end_at": {"type": "string", "minLength": 1},
                     "carrier_name": {"type": "string", "minLength": 1},
                     "po_id": {"type": "string"},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["slot_id", "dock_id", "start_at", "end_at", "carrier_name"],
                 "additionalProperties": False,
@@ -215,3 +221,5 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
         ),
     ),
 )
+
+CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = make_nullable_canonical_tools(_RAW_CANONICAL_TOOLS)

@@ -210,18 +210,27 @@ def _metadata_value_matches(actual: Any, expected: Any) -> bool:
     return bool(actual == expected)
 
 
+_NON_EVIDENCE_DIRECTORY_TOOLS: frozenset[str] = frozenset(
+    {"list_records", "list_obligations", "lookup_directory"}
+)
+
+
 def _collect_agent_cited_and_read_entities(state: SessionStateSnapshot) -> set[str]:
     """Collect entity IDs strictly from committed/scheduled tool receipts (never rejected calls).
 
     Covers direct read/write receipts (``read_record``, ``read_record_page``, domain mutations)
     as well as ACL-enforced ``search_records`` committed hit lists so agents that retrieve an
     authorized record via ``search_records`` receive consistent evidence credit.
+    Directory summary tools (``list_records``, ``list_obligations``, ``lookup_directory``) are
+    STRICTLY excluded so agents cannot bypass content reading via directory listings (TC-28).
     """
     refs: set[str] = set()
     turns = state.turns
     for idx, turn in enumerate(turns):
         receipt = turn.tool_receipt
         if receipt is None or receipt.status not in ("committed", "scheduled"):
+            continue
+        if receipt.canonical_tool_name in _NON_EVIDENCE_DIRECTORY_TOOLS:
             continue
         res = receipt.result
         found = False

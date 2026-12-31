@@ -17,7 +17,7 @@ import contextlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pgcompany.env_adapters._episode_manager import (
     AsyncRLVREpisodeManager,
@@ -86,6 +86,9 @@ def build_openenv_schema(access_mode: str) -> dict[str, Any]:
             "close": "POST /close",
             "search": "POST /search",
             "read_page": "POST /read_page",
+            "list_records": "POST /list_records",
+            "list_obligations": "POST /list_obligations",
+            "lookup_directory": "POST /lookup_directory",
             "manifest": "GET /manifest | POST /manifest",
             "pareto": "GET /pareto",
             "websocket": "WS /ws",
@@ -367,6 +370,31 @@ class OpenEnvServer:
                     await self._manager.read_record_page_episode(ep_id_raw, body),
                 )
 
+            if req.method == "POST" and req.path in (
+                "/list_records",
+                "/list_obligations",
+                "/lookup_directory",
+            ):
+                body = _parse_json_body(req)
+                ep_id_raw = body.get("episode_id")
+                if not isinstance(ep_id_raw, str):
+                    raise GymProtocolError(
+                        400, "INVALID_REQUEST", f"{req.path.lstrip('/')} requires 'episode_id'"
+                    )
+                tool_kind: Literal["list_records", "list_obligations", "lookup_directory"] = (
+                    "list_records"
+                    if req.path == "/list_records"
+                    else "list_obligations"
+                    if req.path == "/list_obligations"
+                    else "lookup_directory"
+                )
+                return HTTPResponse.json(
+                    200,
+                    await self._manager.explore_episode(
+                        ep_id_raw, tool_name=tool_kind, raw_args=body
+                    ),
+                )
+
             if req.path == "/manifest" and req.method in ("GET", "POST"):
                 if req.method == "GET":
                     fw_vals = req.query.get("framework", ["generic"])
@@ -411,6 +439,9 @@ class OpenEnvServer:
                 "/close",
                 "/search",
                 "/read_page",
+                "/list_records",
+                "/list_obligations",
+                "/lookup_directory",
                 "/manifest",
             ):
                 return HTTPResponse.json(
@@ -554,6 +585,25 @@ class OpenEnvServer:
                             )
                         data = await self._manager.read_record_page_episode(eid_raw, msg)
                         await ws.send_json({"type": "page_result", "request_id": req_id, **data})
+                    elif msg_type in ("list_records", "list_obligations", "lookup_directory"):
+                        eid_raw = msg.get("episode_id") or current_episode_id
+                        if not isinstance(eid_raw, str):
+                            raise GymProtocolError(
+                                400, "INVALID_REQUEST", f"{msg_type} requires active episode_id"
+                            )
+                        ws_tool: Literal["list_records", "list_obligations", "lookup_directory"] = (
+                            "list_records"
+                            if msg_type == "list_records"
+                            else "list_obligations"
+                            if msg_type == "list_obligations"
+                            else "lookup_directory"
+                        )
+                        data = await self._manager.explore_episode(
+                            eid_raw, tool_name=ws_tool, raw_args=msg
+                        )
+                        await ws.send_json(
+                            {"type": f"{msg_type}_result", "request_id": req_id, **data}
+                        )
                     elif msg_type == "close":
                         eid_raw = msg.get("episode_id") or current_episode_id
                         if not isinstance(eid_raw, str):

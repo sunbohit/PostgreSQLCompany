@@ -347,8 +347,9 @@ def test_harden_p1_3_to_p1_7_wire_chunked_ws_mcp_session_and_nan_guards(
                         assert r_dom.status_code == 200
                         assert r_dom.json()["result"]["isError"] is False
 
-                        # limit: null -> clean HTTP 400 JSON-RPC error (no RemoteProtocolError!)
-                        r_null = await hcli.post(
+                        # Invalid limit type -> clean HTTP 400 JSON-RPC error (no
+                        # RemoteProtocolError!)
+                        r_bad_lim = await hcli.post(
                             "/mcp",
                             headers=mcp_hdrs,
                             json={
@@ -357,12 +358,12 @@ def test_harden_p1_3_to_p1_7_wire_chunked_ws_mcp_session_and_nan_guards(
                                 "method": "tools/call",
                                 "params": {
                                     "name": "env_search",
-                                    "arguments": {"query_text": "test", "limit": None},
+                                    "arguments": {"query_text": "test", "limit": "not_an_int"},
                                 },
                             },
                         )
-                        assert r_null.status_code == 400
-                        assert r_null.json()["error"]["data"]["error_code"] == "INVALID_REQUEST"
+                        assert r_bad_lim.status_code == 400
+                        assert r_bad_lim.json()["error"]["data"]["error_code"] == "INVALID_REQUEST"
 
                         # 4. Probe 5 (P1-6): DELETE /mcp terminates session -> 404 on reuse!
                         r_del = await hcli.delete("/mcp", headers=mcp_hdrs)

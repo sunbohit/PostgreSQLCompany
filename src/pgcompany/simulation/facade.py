@@ -425,6 +425,7 @@ async def arun_company_simulation(
     max_concurrency: int = 16,
     max_barrier_retries: int = 3,
     max_read_rounds: int = 4,
+    enable_barrier_retrieval_tools: bool = True,
     resume: bool = False,
     barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
     rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
@@ -528,6 +529,7 @@ async def arun_company_simulation(
         "min_proposal_timeout_seconds": min_proposal_timeout,
         "max_concurrency": max_concurrency,
         "max_barrier_retries": max_barrier_retries,
+        "enable_barrier_retrieval_tools": enable_barrier_retrieval_tools,
         "memory_revocation_mode": memory_revocation_mode,
     }
     if barrier_sleeper is not None:
@@ -664,6 +666,7 @@ def run_company_simulation(
     max_concurrency: int = 16,
     max_barrier_retries: int = 3,
     max_read_rounds: int = 4,
+    enable_barrier_retrieval_tools: bool = True,
     resume: bool = False,
     barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
     rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
@@ -711,6 +714,7 @@ def run_company_simulation(
             max_concurrency=max_concurrency,
             max_barrier_retries=max_barrier_retries,
             max_read_rounds=max_read_rounds,
+            enable_barrier_retrieval_tools=enable_barrier_retrieval_tools,
             resume=resume,
             barrier_timeout_policy=barrier_timeout_policy,
             rate_limit_policy=rate_limit_policy,

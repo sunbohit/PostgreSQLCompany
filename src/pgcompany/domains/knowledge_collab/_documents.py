@@ -27,6 +27,7 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
 )
+from pgcompany.domains._common import compile_optional_obligation_closure
 from pgcompany.domains.knowledge_collab._helpers import (
     extract_str_list,
     non_empty_str,
@@ -382,33 +383,11 @@ def compile_publish_document(
         all_expected_vers.update(cmt_vers)
 
     obligation_writes: list[ObligationWrite] = []
-    close_ob_id = non_empty_str(args.get("close_obligation_id"))
-    if close_ob_id is not None:
-        ob = ctx.fetch_obligation(close_ob_id)
-        if ob is None or ob.owner_id != ctx.actor.actor_id:
-            return CompiledToolAction.reject(
-                ERR_UNAUTHORIZED_ACTION,
-                "Cannot close missing obligation or obligation owned by another actor",
-            )
-        if ob.state not in ("open", "waiting"):
-            return CompiledToolAction.reject(
-                ERR_INVALID_ARGUMENTS,
-                f"Obligation {close_ob_id!r} is already in terminal state {ob.state!r}",
-            )
-        obligation_writes.append(
-            ObligationWrite(
-                obligation_id=ob.obligation_id,
-                owner_id=ob.owner_id,
-                requester_id=ob.requester_id,
-                source_entity_id=ob.source_entity_id,
-                obligation_kind=ob.obligation_kind,
-                state="done",
-                due_at=ob.due_at,
-                required_artifact=ob.required_artifact,
-                cadence=ob.cadence,
-                close_with_witness=True,
-            )
-        )
+    ob_write, ob_err = compile_optional_obligation_closure(ctx, args.get("close_obligation_id"))
+    if ob_err is not None:
+        return ob_err
+    if ob_write is not None:
+        obligation_writes.append(ob_write)
 
     cmd = KernelCommand(
         company_id=ctx.company_id,

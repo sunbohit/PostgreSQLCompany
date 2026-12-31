@@ -8,6 +8,7 @@ modifying any ``knowledge_collab`` business rules.
 from __future__ import annotations
 
 from pgcompany.contracts.tools import CanonicalToolSpec, ToolShellSpec
+from pgcompany.domains._common import make_nullable_canonical_tools
 
 _ATTACHMENT_ITEM_SCHEMA: dict[str, object] = {
     "anyOf": [
@@ -24,7 +25,7 @@ _ATTACHMENT_ITEM_SCHEMA: dict[str, object] = {
     ]
 }
 
-CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
+_RAW_CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
     CanonicalToolSpec(
         canonical_name="read_record",
         kind="read",
@@ -78,6 +79,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     },
                     "message_id": {"type": "string"},
                     "delegated_obligation": {"type": "object"},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["body"],
                 "additionalProperties": False,
@@ -308,6 +310,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "minutes_title": {"type": "string"},
                     "minutes_available_at": {"type": "string"},
                     "minutes_entity_id": {"type": "string"},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["meeting_id", "minutes_body"],
                 "additionalProperties": False,
@@ -403,6 +406,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "decision": {"type": "string", "enum": ["approved", "rejected"]},
                     "note": {"type": "string"},
                     "expected_version": {"type": "integer", "minimum": 1},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["request_entity_id", "decision"],
                 "additionalProperties": False,
@@ -428,6 +432,7 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
                     "member": {"type": "string", "minLength": 1},
                     "action": {"type": "string", "enum": ["add", "remove"]},
                     "role_in_group": {"type": "string"},
+                    "close_obligation_id": {"type": "string"},
                 },
                 "required": ["group_id", "member", "action"],
                 "additionalProperties": False,
@@ -435,3 +440,5 @@ CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = (
         ),
     ),
 )
+
+CANONICAL_TOOLS: tuple[CanonicalToolSpec, ...] = make_nullable_canonical_tools(_RAW_CANONICAL_TOOLS)
