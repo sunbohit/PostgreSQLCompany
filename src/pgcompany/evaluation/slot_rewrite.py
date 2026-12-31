@@ -197,20 +197,28 @@ def verify_proposed_rewrite_byte_fidelity(
         by_slot.setdefault(m.slot_id, []).append(m)
 
     segments = _extract_non_slot_segments(source_text, ordered_slots)
-    # Recursive exact backtracking match over (non_slot_seg_i, allowed_slot_values_i) so
-    # even adjacent/ambiguous slot values are verified strictly byte-for-byte!
+    # Memoized exact backtracking over (slot_idx, byte_pos): guarantees O(N * L) worst-case
+    # latency (no O(2^N) DoS on ambiguous slots) while preserving strict byte-for-byte fidelity!
     prop_bytes = proposed_text.encode("utf-8")
     seg_bytes = [s.encode("utf-8") for s in segments]
+    failed: set[tuple[int, int]] = set()
 
     def _match(
         idx: int, pos: int, chosen: list[ApprovedSlotMapping]
     ) -> list[ApprovedSlotMapping] | None:
+        state_key = (idx, pos)
+        if state_key in failed:
+            return None
         sb = seg_bytes[idx]
         if prop_bytes[pos : pos + len(sb)] != sb:
+            failed.add(state_key)
             return None
         pos += len(sb)
         if idx == len(ordered_slots):
-            return chosen if pos == len(prop_bytes) else None
+            if pos == len(prop_bytes):
+                return chosen
+            failed.add(state_key)
+            return None
 
         sp = ordered_slots[idx]
         # Candidate values: approved targets first (matching source_value), or unchanged original
@@ -226,6 +234,7 @@ def verify_proposed_rewrite_byte_fidelity(
                 res = _match(idx + 1, pos + len(val_b), next_chosen)
                 if res is not None:
                     return res
+        failed.add(state_key)
         return None
 
     matched = _match(0, 0, [])
@@ -338,6 +347,11 @@ def apply_strict_slot_rewrite(
         )
 
     # --- slot_constrained (strict program-executed replacement + byte-level assertion) ---
+    if proposed_text is not None and selected_mapping_indices is not None:
+        raise ValueError(
+            "Cannot specify both proposed_text and selected_mapping_indices in "
+            "slot_constrained mode (choose one explicit input contract)"
+        )
     if proposed_text is not None:
         applied = verify_proposed_rewrite_byte_fidelity(
             source_text,

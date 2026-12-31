@@ -12,6 +12,7 @@ Strict isolation invariants:
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -248,8 +249,15 @@ def claim_next_task_cases(
         raise ValueError("worker_id must be non-empty")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError(f"batch_size must be an integer >= 1, got {batch_size!r}")
-    if lease_timeout_seconds < 0.0:
-        raise ValueError("lease_timeout_seconds must be >= 0.0")
+    if (
+        isinstance(lease_timeout_seconds, bool)
+        or not isinstance(lease_timeout_seconds, (int, float))
+        or not math.isfinite(float(lease_timeout_seconds))
+        or float(lease_timeout_seconds) < 0.0
+    ):
+        raise ValueError(
+            f"lease_timeout_seconds must be a finite float >= 0.0, got {lease_timeout_seconds!r}"
+        )
     stages_list = [s for s in claimable_stages if s in ("pending", "built")]
     if not stages_list:
         raise ValueError("claimable_stages must include 'pending' and/or 'built'")
@@ -396,6 +404,59 @@ def release_worker_claims(
         return int(cur.rowcount)
 
 
+def release_specific_claims(
+    conn: psycopg.Connection[Any],
+    *,
+    suite_id: UUID,
+    worker_id: str,
+    case_indices: Sequence[int],
+) -> int:
+    """Release leases held by ``worker_id`` ONLY for the specified ``case_indices``."""
+    idx_list = sorted({int(i) for i in case_indices})
+    if not idx_list:
+        return 0
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE task_cases
+               SET claimed_by = NULL,
+                   claimed_at = NULL
+             WHERE suite_id = %s
+               AND claimed_by = %s
+               AND case_index = ANY(%s::int4[])
+               AND stage IN ('pending', 'built')
+            """,
+            (suite_id, worker_id.strip(), idx_list),
+        )
+        return int(cur.rowcount)
+
+
+def update_task_case_result_json(
+    conn: psycopg.Connection[Any],
+    *,
+    suite_id: UUID,
+    case_index: int,
+    result_json: Mapping[str, Any],
+) -> TaskCaseRow:
+    """Update ONLY ``result_json`` on a ``task_cases`` row (never alters bundle/contract)."""
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE task_cases
+               SET result_json = %s
+             WHERE suite_id = %s AND case_index = %s
+            RETURNING suite_id, case_index, company_id, input_sha256, stage,
+                      claimed_by, claimed_at, bundle_json, contract_json,
+                      result_json, approval_sha256
+            """,
+            (Jsonb(dict(result_json)), suite_id, case_index),
+        )
+        updated = cur.fetchone()
+        if updated is None:
+            raise TaskCaseRepositoryError(f"task_cases({suite_id}, {case_index}) does not exist")
+        return _parse_row(updated)
+
+
 def list_suite_cases(
     conn: psycopg.Connection[Any],
     suite_id: UUID,
@@ -437,6 +498,8 @@ __all__ = [
     "enqueue_task_cases",
     "list_suite_cases",
     "purge_suite_cases",
+    "release_specific_claims",
     "release_worker_claims",
     "save_task_case_checkpoint",
+    "update_task_case_result_json",
 ]

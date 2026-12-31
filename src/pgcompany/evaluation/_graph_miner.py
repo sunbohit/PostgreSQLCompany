@@ -331,16 +331,36 @@ def mine_evidence_graph_supply(
                 comp_nodes.sort()
                 etypes = tuple(sorted({by_id[n].entity_type for n in comp_nodes}))
                 if len(etypes) >= 2:
+                    # Preserve carrier diversity before capping seeds to 4: pick the first sorted
+                    # node of each distinct entity_type first, then fill remaining slots!
+                    picked_seeds: list[str] = []
+                    seen_types: set[str] = set()
+                    for n in comp_nodes:
+                        et = by_id[n].entity_type
+                        if et not in seen_types:
+                            seen_types.add(et)
+                            picked_seeds.append(n)
+                            if len(picked_seeds) >= 4:
+                                break
+                    if len(picked_seeds) < 4:
+                        picked_set = set(picked_seeds)
+                        for n in comp_nodes:
+                            if n not in picked_set:
+                                picked_seeds.append(n)
+                                picked_set.add(n)
+                                if len(picked_seeds) >= 4:
+                                    break
+                    seed_types = tuple(sorted({by_id[n].entity_type for n in picked_seeds}))
                     found_for_pat.append(
                         MinedEvidenceSubgraph(
                             pattern_id=pat,
                             subgraph_id=f"{pat}:{comp_nodes[0]}+{len(comp_nodes)}",
-                            seed_entity_ids=tuple(comp_nodes[:4]),
-                            entity_types=etypes,
+                            seed_entity_ids=tuple(picked_seeds),
+                            entity_types=seed_types,
                             edge_kinds=tuple(sorted(comp_edges)),
                             hop_depth=max(1, len(comp_nodes) - 1),
                             summary=(
-                                f"Cross-carrier component across {list(etypes)} "
+                                f"Cross-carrier component across {list(seed_types)} "
                                 f"({len(comp_nodes)} records)"
                             ),
                         )

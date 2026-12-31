@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import psycopg
@@ -32,9 +32,12 @@ from pgcompany.contracts.evidence import (
     RecordPage,
     ScopeCompletenessReceipt,
 )
+from pgcompany.contracts.kernel import ObligationKind, ObligationState
 from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
 from pgcompany.contracts.observation import ObservationEnvelope, ObservedRecord
 from pgcompany.contracts.retrieval import CharSpan, RetrievalQuery, RetrievalResult
+from pgcompany.contracts.tools import ObligationSnapshot
+from pgcompany.contracts.verification import TaskKind
 from pgcompany.prompts import RenderedPrompt, render_prompt
 from pgcompany.retrieval import (
     EntityPredicate,
@@ -47,6 +50,9 @@ from pgcompany.retrieval import (
     read_record_page,
 )
 from pgcompany.simulation.observe import observe
+from pgcompany.store import readonly
+
+_VALID_ACTION_KINDS: frozenset[str] = frozenset({"qa_read", "constrained_write", "boundary_pair"})
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,7 @@ class AskerInfoGapCard:
     as_of: datetime
     topic: str
     intent_summary: str
+    requested_action_kind: TaskKind = "qa_read"
     visible_entity_ids: tuple[str, ...] = ()
     visible_titles: tuple[str, ...] = ()
     visible_snippets: tuple[str, ...] = ()
@@ -80,6 +87,8 @@ class AskerInfoGapCard:
             raise ValueError("AskerInfoGapCard.topic must be non-empty")
         if not self.intent_summary.strip():
             raise ValueError("AskerInfoGapCard.intent_summary must be non-empty")
+        if self.requested_action_kind not in _VALID_ACTION_KINDS:
+            raise ValueError(f"Unsupported requested_action_kind={self.requested_action_kind!r}")
         if self.as_of.tzinfo is None:
             raise ValueError("AskerInfoGapCard.as_of must be timezone-aware")
 
@@ -107,6 +116,7 @@ class AskerInfoGapCard:
             "as_of": self.as_of.isoformat(),
             "topic": self.topic,
             "intent_summary": self.intent_summary,
+            "requested_action_kind": self.requested_action_kind,
             "visible_entity_ids": list(self.visible_entity_ids),
             "visible_titles": list(self.visible_titles),
             "visible_snippets": list(self.visible_snippets),
@@ -216,6 +226,7 @@ class AskerLens:
         *,
         topic: str,
         intent_summary: str,
+        requested_action_kind: TaskKind = "qa_read",
         search_query: str | None = None,
         max_visible_refs: int = 5,
     ) -> AskerInfoGapCard:
@@ -254,6 +265,7 @@ class AskerLens:
             as_of=self._as_of,
             topic=topic.strip(),
             intent_summary=intent_summary.strip(),
+            requested_action_kind=requested_action_kind,
             visible_entity_ids=tuple(vis_ids),
             visible_titles=tuple(vis_titles),
             visible_snippets=tuple(vis_snippets),
@@ -304,6 +316,68 @@ class SolverEvidenceLens:
             limit=limit,
             branch=self._branch,
         )
+
+    def list_solver_open_obligations(
+        self, *, active_only: bool = True
+    ) -> tuple[ObligationSnapshot, ...]:
+        """Read solver's bitemporal obligations at ``(S, T)`` via ``readonly`` (zero new SQL)."""
+
+        def _query(cur: psycopg.Cursor[Any]) -> tuple[ObligationSnapshot, ...]:
+            rows = readonly.fetch_actor_obligations_at_slice(
+                cur,
+                company_id=self._company_id,
+                actor_id=self._solver_id,
+                snapshot_seq=self._snapshot_seq,
+                as_of=self._as_of,
+                active_only=active_only,
+            )
+            out: list[ObligationSnapshot] = []
+            for r in rows:
+                okind_raw = str(r[4])
+                okind: ObligationKind = (
+                    "outcome"
+                    if okind_raw == "outcome"
+                    else "routine"
+                    if okind_raw == "routine"
+                    else "promise"
+                    if okind_raw == "promise"
+                    else "task"
+                )
+                ostate_raw = str(r[5])
+                ostate: ObligationState = (
+                    "waiting"
+                    if ostate_raw == "waiting"
+                    else "done"
+                    if ostate_raw == "done"
+                    else "missed"
+                    if ostate_raw == "missed"
+                    else "cancelled"
+                    if ostate_raw == "cancelled"
+                    else "open"
+                )
+                out.append(
+                    ObligationSnapshot(
+                        obligation_id=str(r[0]),
+                        owner_id=str(r[1]),
+                        requester_id=str(r[2]),
+                        source_entity_id=str(r[3]),
+                        obligation_kind=okind,
+                        state=ostate,
+                        due_at=r[6],
+                        required_artifact=str(r[7]) if r[7] is not None else None,
+                        witness_commit_seq=int(r[8]) if r[8] is not None else None,
+                        cadence=dict(r[9]) if isinstance(r[9], Mapping) else None,
+                    )
+                )
+            return tuple(out)
+
+        in_tx = self._conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+        if in_tx:
+            with self._conn.cursor() as cur:
+                return _query(cur)
+        with self._conn.transaction(), self._conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            return _query(cur)
 
     def search(self, query_text: str, *, limit: int = 15) -> RetrievalResult:
         return self._retriever.search(
@@ -584,16 +658,35 @@ class BoundedUserSimulator:
         *,
         profile_id: str | None = None,
     ) -> tuple[LLMRequest, RenderedPrompt]:
-        """Build the exact ``LLMRequest`` for one user-simulator turn (zero hidden truth)."""
+        """Build a KV-prefix-stable ``LLMRequest`` for one user-simulator turn (zero hidden truth).
+
+        Static role/visible context stays in ``system_prefix`` (maximizing KV Prefix Cache hits
+        across multi-turn dialogs), while dynamic ``conversation_history`` is passed in
+        ``messages``. Blank or whitespace-only history entries are rejected fail-closed.
+        """
         if not conversation_history:
             raise ValueError(
                 "BoundedUserSimulator requires genuine conversation_history "
                 "(never fabricate trivial greeting turns)"
             )
-        hist_lines = [
-            f"{str(turn.get('role', 'user')).upper()}: {str(turn.get('content', '')).strip()}"
-            for turn in conversation_history
-        ]
+        msg_turns: list[LLMMessage] = []
+        for idx, turn in enumerate(conversation_history):
+            raw_content = str(turn.get("content", "")).strip()
+            if not raw_content:
+                raise ValueError(
+                    f"conversation_history[{idx}] has blank content; "
+                    "multi-turn simulation requires non-empty substantive turns"
+                )
+            raw_role = str(turn.get("role", "user")).strip().lower()
+            # Map perspective for the user simulator (assistant questions -> user input to reply to)
+            msg_role: Literal["user", "assistant"] = "assistant" if raw_role == "user" else "user"
+            msg_turns.append(LLMMessage(role=msg_role, content=raw_content))
+        msg_turns.append(
+            LLMMessage(
+                role="user",
+                content="Provide your next concise reply strictly within your visible context.",
+            )
+        )
         rendered = render_prompt(
             "evaluation/user_simulator_turn",
             {
@@ -601,18 +694,12 @@ class BoundedUserSimulator:
                 "asker_title": self._card.asker_title,
                 "info_gap_summary": f"{self._card.topic} — {self._card.intent_summary}",
                 "asker_visible_context": self._format_visible_context(),
-                "conversation_history": "\n".join(hist_lines),
             },
             override_dir=self._override_dir,
         )
         req = LLMRequest(
             system_prefix=rendered.text,
-            messages=(
-                LLMMessage(
-                    role="user",
-                    content="Provide your next concise reply strictly within your visible context.",
-                ),
-            ),
+            messages=tuple(msg_turns),
             profile_id=profile_id,
             company_id=self._card.company_id,
             caller_family="eval_user_simulator",

@@ -12,6 +12,3 @@ You are playing the role of workplace colleague `{{asker_name}}` (`{{asker_title
 
 ## Your Visible Context
 {{asker_visible_context}}
-
-## Conversation History
-{{conversation_history}}

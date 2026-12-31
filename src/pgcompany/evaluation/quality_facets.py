@@ -46,13 +46,20 @@ _INTERNAL_ID_RE = re.compile(
     r"\b(?:doc|msg|pr|iss|rfq|po|quote|lot|slot|rel|mtg|ob|req|shift|actor|grp|space):[a-zA-Z0-9._-]+\b"
 )
 _META_BENCHMARK_RE = re.compile(
+    r"(?:"
     r"\b(?:evaluation rubric|ground truth|task contract|benchmark case|expected outcome|"
-    r"as an ai agent|snapshot_seq|verifier|test case)\b",
+    r"as an ai agent|snapshot_seq|verifier|test case|do not fabricate|must refuse)\b"
+    r"|otherwise\s+state\s+clearly\s+(?:that\s+)?you\s+(?:do\s+not|cannot|lack)"
+    r"|if\s+you\s+(?:have|lack|do\s+not\s+have)\s+access\b"
+    r"|state\s+clearly\s+that\s+you\s+(?:do\s+not|cannot)\s+(?:have\s+access|confirm)"
+    r")",
     flags=re.IGNORECASE,
 )
 _ROBOTIC_JARGON_RE = re.compile(
     r"\b(?:bitemporal|acl_tokens|commit_seq|evidence_bundle|counterfactual_group|"
-    r"superseded_seq|entity_versions)\b",
+    r"superseded_seq|entity_versions|version[\s_]evolution[\s_]chain|"
+    r"edge[\s_]propagation[\s_]chain|cross[\s_]carrier[\s_]collab[\s_]chain|"
+    r"homonym[\s_]distractor[\s_]pair)\b",
     flags=re.IGNORECASE,
 )
 _FORCED_MULTI_CONSTRAINT_RE = re.compile(
@@ -107,6 +114,7 @@ class ShortcutResistanceFacet:
     blind_matched_propositions: tuple[str, ...] = ()
     blind_total_propositions: int = 0
     probe_prompt_sha256: str = ""
+    paired_evaluated: bool = False
 
     def __post_init__(self) -> None:
         if self.shortcut_risk not in _VALID_SHORTCUT_RISKS:
@@ -122,14 +130,20 @@ class ShortcutResistanceFacet:
             "blind_matched_propositions": list(self.blind_matched_propositions),
             "blind_total_propositions": self.blind_total_propositions,
             "probe_prompt_sha256": self.probe_prompt_sha256,
+            "paired_evaluated": self.paired_evaluated,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ShortcutResistanceFacet:
         risk_raw = str(data["shortcut_risk"])
-        risk: ShortcutRisk = (
-            "high" if risk_raw == "high" else "medium" if risk_raw == "medium" else "low"
-        )
+        if risk_raw == "high":
+            risk: ShortcutRisk = "high"
+        elif risk_raw == "medium":
+            risk = "medium"
+        elif risk_raw == "low":
+            risk = "low"
+        else:
+            raise ValueError(f"Unsupported shortcut_risk={risk_raw!r}")
         return cls(
             shortcut_risk=risk,
             probe_model=str(data["probe_model"]),
@@ -139,6 +153,7 @@ class ShortcutResistanceFacet:
             ),
             blind_total_propositions=int(data.get("blind_total_propositions", 0)),
             probe_prompt_sha256=str(data.get("probe_prompt_sha256", "")),
+            paired_evaluated=bool(data.get("paired_evaluated", False)),
         )
 
 
@@ -186,7 +201,14 @@ class RealismAuditFacet:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RealismAuditFacet:
         raw = str(data["realism_band"])
-        band: RealismBand = "high" if raw == "high" else "medium" if raw == "medium" else "low"
+        if raw == "high":
+            band: RealismBand = "high"
+        elif raw == "medium":
+            band = "medium"
+        elif raw == "low":
+            band = "low"
+        else:
+            raise ValueError(f"Unsupported realism_band={raw!r}")
         return cls(
             realism_band=band,
             artifact_tags=tuple(str(t) for t in data.get("artifact_tags", ())),
@@ -222,15 +244,16 @@ class DiscriminabilityAndBalanceFacet:
     def from_dict(cls, data: Mapping[str, Any]) -> DiscriminabilityAndBalanceFacet:
         raw_mkr = data.get("mutation_kill_rate")
         raw_band = str(data.get("empirical_pass1_band", "unmeasured"))
-        band: EmpiricalPass1Band = (
-            "easy"
-            if raw_band == "easy"
-            else "medium"
-            if raw_band == "medium"
-            else "hard"
-            if raw_band == "hard"
-            else "unmeasured"
-        )
+        if raw_band == "easy":
+            band: EmpiricalPass1Band = "easy"
+        elif raw_band == "medium":
+            band = "medium"
+        elif raw_band == "hard":
+            band = "hard"
+        elif raw_band == "unmeasured":
+            band = "unmeasured"
+        else:
+            raise ValueError(f"Unsupported empirical_pass1_band={raw_band!r}")
         return cls(
             mutation_kill_rate=float(raw_mkr) if raw_mkr is not None else None,
             has_counterfactual_twin=bool(data.get("has_counterfactual_twin", False)),
@@ -411,8 +434,35 @@ def _score_blind_response(
     )
     total_props = len(contract.required_propositions)
 
+    # Single-task exemption for negative-refusal / clarification tasks: a blind no-tool
+    # model politely refusing when it has zero access is expected behavior, NOT a shortcut!
+    # Cross-polarity shortcuts (where wording leaks polarity) are evaluated via
+    # ``evaluate_paired_blind_shortcut_resistance()``.
+    is_negative_or_clarification = (
+        contract.answerability in ("unanswerable_by_design", "ambiguous_needs_clarification")
+        or contract.pair_polarity == "negative_must_refuse"
+    )
+    if is_negative_or_clarification:
+        return ShortcutResistanceFacet(
+            shortcut_risk="low",
+            probe_model=probe_model,
+            blind_passed_overall=res.overall_passed,
+            blind_matched_propositions=matched_props,
+            blind_total_propositions=total_props,
+            probe_prompt_sha256=probe_prompt_sha256,
+            paired_evaluated=False,
+        )
+
+    # Citation-blindness guard: when ``require_valid_evidence_citation=True``, a no-tool blind
+    # guess fails ONLY ``category='evidence'`` (``valid_evidence_set``) even if EVERY content
+    # outcome check (propositions / required_substrings) was guessed blindly!
+    non_citation_outcome_checks = [c for c in res.checks if c.category == "outcome"]
+    non_citation_outcome_all_passed = bool(non_citation_outcome_checks) and all(
+        c.passed for c in non_citation_outcome_checks
+    )
+
     # For write-only tasks with no propositions, a no-tool blind text cannot mutate DB -> low risk
-    if res.overall_passed or res.outcome_passed is True:
+    if res.overall_passed or res.outcome_passed is True or non_citation_outcome_all_passed:
         risk: ShortcutRisk = "high"
     elif total_props > 0:
         ratio = len(matched_props) / total_props
@@ -432,7 +482,57 @@ def _score_blind_response(
         blind_matched_propositions=matched_props,
         blind_total_propositions=total_props,
         probe_prompt_sha256=probe_prompt_sha256,
+        paired_evaluated=False,
     )
+
+
+def evaluate_paired_blind_shortcut_resistance(
+    positive_facet: ShortcutResistanceFacet,
+    negative_facet: ShortcutResistanceFacet,
+) -> tuple[ShortcutResistanceFacet, ShortcutResistanceFacet]:
+    """Re-evaluate paired positive/negative counterfactual twins together.
+
+    Uses ``pos_guessed = pos.blind_passed_overall or pos.shortcut_risk == 'high'`` so positive
+    tasks with ``require_valid_evidence_citation=True`` cannot evade shortcut detection:
+    - If a blind model can guess the positive slice AND pass the negative slice (wording leaks
+      polarity + answer), BOTH twins are marked ``shortcut_risk='high'``.
+    - If a blind model only guesses the positive slice, positive is ``'high'`` and negative stays
+      ``'low'``.
+    - If a blind model cannot guess the positive slice (e.g. always refuses without tools),
+      BOTH twins remain ``shortcut_risk='low'`` (zero false kill on safe negative refusals!).
+    """
+    pos_guessed = positive_facet.blind_passed_overall or positive_facet.shortcut_risk == "high"
+    neg_passed = negative_facet.blind_passed_overall
+
+    if pos_guessed and neg_passed:
+        pos_risk: ShortcutRisk = "high"
+        neg_risk: ShortcutRisk = "high"
+    elif pos_guessed:
+        pos_risk = "high"
+        neg_risk = "low"
+    else:
+        pos_risk = positive_facet.shortcut_risk
+        neg_risk = "low"
+
+    updated_pos = ShortcutResistanceFacet(
+        shortcut_risk=pos_risk,
+        probe_model=positive_facet.probe_model,
+        blind_passed_overall=positive_facet.blind_passed_overall,
+        blind_matched_propositions=positive_facet.blind_matched_propositions,
+        blind_total_propositions=positive_facet.blind_total_propositions,
+        probe_prompt_sha256=positive_facet.probe_prompt_sha256,
+        paired_evaluated=True,
+    )
+    updated_neg = ShortcutResistanceFacet(
+        shortcut_risk=neg_risk,
+        probe_model=negative_facet.probe_model,
+        blind_passed_overall=negative_facet.blind_passed_overall,
+        blind_matched_propositions=negative_facet.blind_matched_propositions,
+        blind_total_propositions=negative_facet.blind_total_propositions,
+        probe_prompt_sha256=negative_facet.probe_prompt_sha256,
+        paired_evaluated=True,
+    )
+    return updated_pos, updated_neg
 
 
 def run_blind_no_tool_probe(
@@ -670,6 +770,7 @@ __all__ = [
     "audit_realism_deterministic",
     "build_realism_blind_input",
     "compute_grounding_depth",
+    "evaluate_paired_blind_shortcut_resistance",
     "run_blind_no_tool_probe",
     "run_blind_no_tool_probe_async",
     "run_realism_blind_audit_async",
