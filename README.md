@@ -43,9 +43,9 @@
 
 | `0.35 s` / `$0` | `3 Industries` | `0.077 ms` / `0 Drift` | `0 B Copy` |
 |---|---|---|---|
-| **Zero-Key Quickstart on PG 17**<br/><sub>`quickstart_2min.py` · `20` companies in `8.86 s`</sub> | **Zero Kernel Edits to Extend**<br/><sub>`Collab` · `SWE` · `Supply Chain` · `376` CI tests</sub> | **Bitemporal ACL & Hybrid Search**<br/><sub>`0` revocation fallback · `0.000000` BM25 drift</sub> | **Instant Company Forking**<br/><sub>`6.06 ms` snap · `398.4 ms` fork (`10k` + `50 MiB`)</sub> |
+| **Zero-Key Quickstart on PG 17**<br/><sub>`quickstart_2min.py` · `20` companies in `8.86 s`</sub> | **Zero Kernel Edits to Extend**<br/><sub>`Collab` · `SWE` · `Supply Chain` · `416` CI tests</sub> | **Bitemporal ACL & Hybrid Search**<br/><sub>`0` revocation fallback · `0.000000` BM25 drift</sub> | **Instant Company Forking**<br/><sub>`6.06 ms` snap · `398.4 ms` fork (`10k` + `50 MiB`)</sub> |
 
-*Status: Core kernel, 3 built-in industries, `$0` procedural company/task synthesis, 5-category cross-domain diagnostics, and live multi-agent LLM runtime are implemented and CI-verified on PostgreSQL 17 (`376` tests). Pooled `UNLOGGED` RL rollout slots, OpenEnv/MCP adapters, and distributed scale-out are next — see [Section 6](#status).*
+*Status (`v0.1.0`): Shared deterministic core, 3 built-in industries, the complete Track A RLVR stack (procedural synthesis, 8-slot pooled `UNLOGGED` Overlay, pure-stdlib OpenEnv/MCP Gym servers, `ToolShellRandomizer`, Parquet/RFT/DPO data factory & 3-ruler transfer benchmark), and live multi-agent LLM runtime with Director/Inspector are implemented and CI-verified on PostgreSQL 17 (`416` tests) — see [Section 6](#status).*
 
 **Contents**: [1. Try It in 2 Minutes](#quickstart) · [2. Why Put a Company Inside PostgreSQL?](#why) · [3. Architecture & Built-in Industries](#architecture) · [4. Formal Model & Core Invariants](#formal-model) · [5. Empirical Evaluation & Cost Model](#evaluation) · [6. Status, Development & Citation](#status)
 
@@ -389,7 +389,7 @@ Workload: 10,000 documents ingested via `COPY` with `HALFVEC(384)` embeddings, p
 ### 5.2 Synthesis Throughput, CI Quality Bar & Mutation Proof
 
 - **Zero-LLM Multi-Industry Synthesis**: Batch-synthesizing **`20` orthogonal companies** across `knowledge_collab`, `software_eng`, and `supply_chain` — including 5-check read-only structural closure audits and **`120` mutation-calibrated counterfactual tasks** — completes in **`8.86 s` at `$0`** on live PostgreSQL 17.
-- **CI Test Totals (`376` tests)**: `220` offline unit tests (`--disable-socket`), `138` live PostgreSQL 17 integration tests (with 28-table zero-zombie & zero-`idle in transaction` teardown checks), and `18` black-box Project Meridian acceptance tests (`~0.8–0.9 s` on GitHub Actions `ubuntu-latest`, `$0` LLM cost).
+- **CI Test Totals (`416` tests)**: `243` offline unit tests (`--disable-socket`), `155` live PostgreSQL 17 integration tests (with 40-table zero-zombie & zero-`idle in transaction` teardown checks), and `18` black-box Project Meridian acceptance tests (`~0.8–0.9 s` on GitHub Actions `ubuntu-latest`, `$0` LLM cost).
 - **Strict Hygiene & Mutation Proof**: `filterwarnings = ["error"]`, `mypy --strict` with **`0` `# type: ignore`** in `src/`, `scripts/`, `examples/`, and `benchmarks/`, isolated wheel verification across `[core]`, `[env]`, and `[llm]`, and `SQLTaskVerifier` `kill_rate == 1.0` across all three industries (rejecting toothless assertions automatically).
 
 <details>
@@ -444,7 +444,7 @@ Because PostgreSQLCompany separates **one-time company creation** from **zero-co
 
 | Track / Component | Status | Scope & Key Modules |
 |---|---|---|
-| **Core: Schema, Triggers & CAS** | Implemented | 28 tables, 9 Alembic migrations (`0001`–`0009`), 5 trigger groups, SHA-256 CAS, `store_map`, strict config CLI (`pgcompany-config-migrate`) |
+| **Core: Schema, Triggers & CAS** | Implemented | 28 core tables + 12 pooled `UNLOGGED` overlay tables (96 leaf partitions), 11 Alembic migrations (`0001`–`0011`), 5 trigger groups, SHA-256 CAS, `store_map`, strict config CLI (`pgcompany-config-migrate`) |
 | **Core: ACID Commit & `observe()`** | Implemented | 5-in-1 commit, `current_epoch` fencing, `tstzrange` GiST exclusion, O(1) bitemporal `observe()`, `INT4[]` ACLs |
 | **Core: Domain Packs, Session & Fork** | Implemented | `knowledge_collab` (14 tools / 8 entities, incl. typed carriers & non-digital `venue_receipt`), `software_eng` (9 tools / 5 entities), `supply_chain` (7 tools / 5 entities, 0 kernel edits), `LocalEnvSession`, 18-check golden suite, logical snapshots & zero-copy `fork_company()` |
 | **Core: Hybrid Search, Evidence & SQL Verifier** | Implemented | `PgHybridRetriever` + `_pg_sql.py` (pure HNSW + visible-set BM25), async `EmbedWorker`, `read_record_page(at=...)`, immutable `EvidenceBundle`, `WITH RECURSIVE` absence proofs, seven-element `TaskContract`, triple `SQLTaskVerifier` & automated mutation calibration (`kill_rate == 1.0`) |
@@ -452,7 +452,7 @@ Because PostgreSQLCompany separates **one-time company creation** from **zero-co
 | **Runtime: Multi-Provider LLM, Memory & Logs** | Implemented | `pgcompany[llm]` (`httpx`-only 5 wire drivers + `pgcompany-llm-probe`), `LLMDecisionAdapter`, 3-tier `actor_memories` + 5-point compaction, contention-free zstd `log_segments` & `256 KiB` Spool breaker |
 | **Runtime: Virtual Scheduler, Bootstrap & Continuation** | Implemented | `DiscreteEventScheduler` (0 ms gap skip), 3-phase `DecisionBarrier`, named SHA-256 RNG, packaged `.md` prompts (`prompts/`), 6-axis LHS `sample_enterprise_structures()`, cross-timezone `ActorLocalClock`, 5-layer work supply, atomic `bootstrap_company()`, and zero-copy `continue_company()` |
 | **Runtime: Restricted Director & Dual-Lens Inspector** | Implemented | Three-stage lifecycle-locked `operations/director.py` (design launch gate, pure `READ ONLY` 5-step running blockage diagnostics, authorized supply stimuli & deadband/cooldown weight adjustments, terminal read-only lock, immutable `control_interventions`), `operations/inspector.py` (Principal Slice & Causal Audit lenses + `explain_visibility_gap()`), isolated by `R11-DIRECTOR-NO-EVAL-SECRETS` |
-| **Track A: `pgcompany[env]` RL Rollout & Adapters** | Planned | **Pre-allocated pooled `UNLOGGED` overlay slots with batch-level `TRUNCATE` reuse** (avoiding per-rollout `pg_class` catalog locks), thin OpenEnv / MCP adapters, `TrajectoryRecord` Parquet export & `ToolShellRandomizer` |
+| **Track A: `pgcompany[env]` RL Rollout, OpenEnv/MCP & Data Factory** | Implemented | 8-slot pooled `UNLOGGED` Overlay (`pg_class_delta=0`, O(1) `TRUNCATE`, `320/320` @ 64 concurrency), pure-stdlib `OpenEnvServer` (HTTP/WS) & MCP `2025-06-18` `MCPToolGateway` with `SplitTagFirewall`, `ToolShellRandomizer`, lazy-`pyarrow` Parquet + strict RFT / single-prompt Counterfactual DPO / RLVR Manifest factory, and 3-ruler `benchmarks/eval_cross_domain_transfer.py` |
 | **Track B: Eval Suite & Distributed Scale** | Planned | 4-path task gen, `pass^k` scorecards & judge calibration, 5-dim health report, `COPY BINARY` ETL, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
 
 ### 6.2 Development & CI Verification
@@ -460,10 +460,10 @@ Because PostgreSQLCompany separates **one-time company creation** from **zero-co
 Contributors can run the exact same gates executed by GitHub Actions locally:
 
 ```bash
-# Fast gate: ruff (incl. S rules), mypy --strict (0 type: ignore), 11 static rules (R1–R11), 220 unit tests
+# Fast gate: ruff (incl. S rules), mypy --strict (0 type: ignore), 11 static rules (R1–R11), 243 unit tests
 uv run python scripts/ci_local.py fast
 
-# Live PG 17 gate: Alembic head -> base -> head (0 residual), 138 integration tests, 18 golden checks (376 total)
+# Live PG 17 gate: Alembic head -> base -> head (0 residual), 155 integration tests, 18 golden checks (416 total)
 uv run python scripts/ci_local.py pg
 
 # 10,000-document cold/warm/hot in-database hybrid retrieval benchmark

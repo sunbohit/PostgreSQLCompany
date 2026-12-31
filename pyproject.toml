@@ -8,7 +8,33 @@ version = "0.1.0"
 description = "General-purpose organization simulation platform backed by PostgreSQL 17"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "PostgreSQLCompany Contributors" },
+]
+keywords = [
+    "postgresql",
+    "ai-agents",
+    "agent-evaluation",
+    "rlvr",
+    "organization-simulation",
+    "bitemporal",
+    "mcp",
+    "openenv",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
     "pydantic>=2.9,<3",
     "pyyaml>=6.0.2,<7",
@@ -58,6 +84,7 @@ docs = [
 Homepage = "https://github.com/sunbohit/PostgreSQLCompany"
 Repository = "https://github.com/sunbohit/PostgreSQLCompany"
 Documentation = "https://sunbohit.github.io/PostgreSQLCompany/"
+Changelog = "https://github.com/sunbohit/PostgreSQLCompany/blob/main/CHANGELOG.md"
 Issues = "https://github.com/sunbohit/PostgreSQLCompany/issues"
 
 [tool.uv]
@@ -71,6 +98,20 @@ pgcompany-llm-probe = "pgcompany.llm.probe:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pgcompany"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/pgcompany/**",
+    "alembic/**",
+    "alembic.ini",
+    "configs/*.example.yaml",
+    "examples/quickstart_2min.py",
+    "README.md",
+    "README_zh.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "pyproject.toml",
+]
 
 [tool.ruff]
 target-version = "py312"

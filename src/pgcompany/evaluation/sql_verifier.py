@@ -561,7 +561,7 @@ def _evaluate_leg1_outcomes(
 
 
 class SQLTaskVerifier:
-    """Domain-neutral Triple Deterministic SQL Verifier (TC-21)."""
+    """Domain-neutral Triple Deterministic SQL Verifier."""
 
     def fetch_state(
         self,

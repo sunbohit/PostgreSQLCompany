@@ -27,6 +27,80 @@ jobs:
       - name: Run unified fast CI gate
         run: uv run python scripts/ci_local.py fast
 
+  build-dist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - name: Build wheel and sdist with uv build
+        run: uv build --out-dir dist
+      - name: Verify wheel & sdist contents, metadata, and clean wheel install
+        run: |
+          python3 - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          dist = Path("dist")
+          wheels = sorted(dist.glob("pgcompany-*.whl"))
+          sdists = sorted(dist.glob("pgcompany-*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          whl_path, sdist_path = wheels[0], sdists[0]
+
+          forbidden_prefixes = (
+              "plans/",
+              "reports/",
+              "internal-docs/",
+              "papers/",
+              "tests/",
+              ".env",
+              ".git/",
+          )
+
+          with zipfile.ZipFile(whl_path) as zf:
+              wnames = zf.namelist()
+              assert any(n.endswith("pgcompany/__init__.py") for n in wnames)
+              assert any(n.endswith("pgcompany/prompts/agents/actor_org_rules.md") for n in wnames)
+              assert any(n.endswith("pgcompany/prompts/agents/role_work_profile.md") for n in wnames)
+              assert any(n.endswith(".dist-info/licenses/LICENSE") or n.endswith(".dist-info/LICENSE") for n in wnames)
+              for n in wnames:
+                  for bad in forbidden_prefixes:
+                      assert not n.startswith(bad) and f"/{bad}" not in n, f"Forbidden in wheel: {n}"
+              meta_name = next(n for n in wnames if n.endswith(".dist-info/METADATA"))
+              meta_text = zf.read(meta_name).decode("utf-8")
+              assert "Name: pgcompany" in meta_text
+              assert "Version: 0.1.0" in meta_text
+              assert "License-Expression: Apache-2.0" in meta_text
+              assert "Requires-Python: >=3.12" in meta_text
+              assert "Provides-Extra: env" in meta_text
+
+          with tarfile.open(sdist_path, "r:gz") as tf:
+              snames = [m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name]
+              assert "pyproject.toml" in snames
+              assert "README.md" in snames
+              assert "CHANGELOG.md" in snames
+              assert "LICENSE" in snames
+              assert "src/pgcompany/__init__.py" in snames
+              for n in snames:
+                  for bad in forbidden_prefixes:
+                      assert not n.startswith(bad), f"Forbidden in sdist: {n}"
+
+          print(f"Verified wheel ({len(wnames)} files) & sdist ({len(snames)} files): {whl_path.name}, {sdist_path.name}")
+          PY
+          uv venv --python 3.12 .venv-wheel
+          uv pip install --python .venv-wheel/bin/python dist/pgcompany-*.whl
+          .venv-wheel/bin/python -c "import pgcompany, pgcompany.env_adapters as ea; assert pgcompany.__version__ == '0.1.0'; assert hasattr(ea, 'OpenEnvServer') and hasattr(ea, 'ToolShellRandomizer')"
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgcompany-dist
+          path: dist/
+          retention-days: 14
+
   extras-isolation:
     runs-on: ubuntu-latest
     timeout-minutes: 5

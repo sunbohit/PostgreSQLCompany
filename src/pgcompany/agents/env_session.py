@@ -155,9 +155,11 @@ def _format_tool_receipt_text(receipt: ToolExecutionReceipt) -> str:
 class LocalEnvSession:
     """Single-machine ``EnvSession`` supporting ``frozen_company`` mode on PostgreSQL 17.
 
-    Async note (TC-P1/TC-P2): Phase 1 executes synchronous ``psycopg`` queries directly inside
-    ``async def`` methods for minimal single-machine overhead. High-concurrency Path A rollouts
-    (64+ concurrent episodes) will offload via ``asyncio.to_thread`` or ``AsyncConnectionPool``.
+    Executes short synchronous ``psycopg`` queries inside ``async def`` methods for minimal
+    single-machine overhead. For high-concurrency RLVR rollouts (64–128+ parallel episodes),
+    wrap via ``AsyncRLVREpisodeManager`` over pooled ``UNLOGGED`` Overlay branches, which
+    offloads short database calls with ``asyncio.to_thread`` and holds zero connections while
+    the model thinks.
     """
 
     def __init__(

@@ -43,9 +43,9 @@
 
 | `0.35 s` / `$0` | `3 个行业` | `0.077 ms` / `0 漂移` | `0 B 复制` |
 |---|---|---|---|
-| **PG 17 零 Key 极速体验**<br/><sub>`quickstart_2min.py` · `20` 家公司 `8.86 s`</sub> | **扩展新行业零内核改动**<br/><sub>`协作` · `研发` · `供应链` · `376` 项 CI 测试</sub> | **双时态权限与同库检索**<br/><sub>`0` 撤权回退 · `0.000000` BM25 侧信道</sub> | **亚秒级零拷贝公司分叉**<br/><sub>快照 `6.06 ms` · 分叉 `398.4 ms`（`1 万` + `50 MiB`）</sub> |
+| **PG 17 零 Key 极速体验**<br/><sub>`quickstart_2min.py` · `20` 家公司 `8.86 s`</sub> | **扩展新行业零内核改动**<br/><sub>`协作` · `研发` · `供应链` · `416` 项 CI 测试</sub> | **双时态权限与同库检索**<br/><sub>`0` 撤权回退 · `0.000000` BM25 侧信道</sub> | **亚秒级零拷贝公司分叉**<br/><sub>快照 `6.06 ms` · 分叉 `398.4 ms`（`1 万` + `50 MiB`）</sub> |
 
-*当前进度：共享内核、3 套内置行业包、`$0` 程序化公司与反事实任务合成、三行业五类失败诊断基准与真机多主体 LLM 运行时均已落地并通过 PostgreSQL 17 CI 验证（`376` 项测试）；池化 `UNLOGGED` RL 并发槽位、OpenEnv/MCP 适配层与分布式扩容按路线推进，详见 [第 6 节](#status)。*
+*当前进度（`v0.1.0`）：共享确定性内核、3 套内置行业包、完整路径 A RLVR 全栈（程序化公司/任务合成、8 槽池化 `UNLOGGED` Overlay、纯标准库 OpenEnv/MCP 服务、`ToolShellRandomizer`、Parquet/RFT/DPO 轨迹数据工厂与三尺迁移基准）以及真机多主体 LLM 运行时与 Director/Inspector 均已落地并通过 PostgreSQL 17 CI 验证（`416` 项测试），详见 [第 6 节](#status)。*
 
 **目录**：[1. 两分钟上手体验](#quickstart) · [2. 为什么要把整家公司放进 PostgreSQL？](#why) · [3. 架构与内置行业包](#architecture) · [4. 形式化模型与核心不变量](#formal-model) · [5. 实证评估与成本账](#evaluation) · [6. 状态、开发与引用](#status)
 
@@ -389,7 +389,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 ### 5.2 合成吞吐、CI 质量门禁与变异证明
 
 - **零 LLM 跨三行业批量合成**：一次性合成 **`20` 家正交公司**（覆盖 `knowledge_collab`、`software_eng`、`supply_chain`），含五项纯只读结构闭合审计与 **`120` 道变异校准反事实任务**，在真机 PostgreSQL 17 上总耗时仅 **`8.86 s`（`$0`）**。
-- **CI 测试规模（`376` 项）**：`220` 项离线单元测试（`--disable-socket`）、`138` 项真机 PostgreSQL 17 集成测试（含 28 表零僵尸与零 `idle in transaction` 收尾审计）以及 `18` 项 Project Meridian 黑盒验收测试（GitHub Actions `ubuntu-latest` 实测 `~0.8–0.9 s`、`$0` 模型费）。
+- **CI 测试规模（`416` 项）**：`243` 项离线单元测试（`--disable-socket`）、`155` 项真机 PostgreSQL 17 集成测试（含 40 表零僵尸与零 `idle in transaction` 收尾审计）以及 `18` 项 Project Meridian 黑盒验收测试（GitHub Actions `ubuntu-latest` 实测 `~0.8–0.9 s`、`$0` 模型费）。
 - **工程卫生与变异证明**：全局 `filterwarnings = ["error"]`、`mypy --strict` 且 `src/`、`scripts/`、`examples/`、`benchmarks/` 全部 **`0` 处 `# type: ignore`**、`[core]` / `[env]` / `[llm]` 三隔离 wheel 校验，以及 `SQLTaskVerifier` 跨三行业 `kill_rate == 1.0`（无牙齿断言自动拦截）。
 
 <details>
@@ -444,7 +444,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 
 | 轨道 / 模块 | 状态 | 范围与核心实现 |
 |---|---|---|
-| **核心：Schema、触发器与 CAS** | 已实现 | 28 张表、9 个 Alembic 迁移（`0001`–`0009`）、5 组触发器、SHA-256 CAS、`store_map`、严格配置 CLI（`pgcompany-config-migrate`） |
+| **核心：Schema、触发器与 CAS** | 已实现 | 28 张核心表 + 12 张池化 `UNLOGGED` 叠加表（96 张叶子分区）、11 个 Alembic 迁移（`0001`–`0011`）、5 组触发器、SHA-256 CAS、`store_map`、严格配置 CLI（`pgcompany-config-migrate`） |
 | **核心：ACID 提交与 `observe()`** | 已实现 | 五合一提交、`current_epoch` Fencing、`tstzrange` GiST 排他、O(1) 双时态 `observe()`、`INT4[]` ACL |
 | **核心：Domain Pack、会话与分叉** | 已实现 | `knowledge_collab`（14 工具 / 8 实体，含强类型协作载体与非数字场所 `venue_receipt`）、`software_eng`（9 工具 / 5 实体）、`supply_chain`（7 工具 / 5 实体，零内核改动）、`LocalEnvSession`、18 项黄金套件、逻辑快照与零拷贝 `fork_company()` |
 | **核心：混合检索、证据包与三联 SQL 验收** | 已实现 | `PgHybridRetriever` + `_pg_sql.py`（纯净 HNSW + 可见集 BM25）、异步 `EmbedWorker`、`read_record_page(at=...)`、不可变 `EvidenceBundle`、`WITH RECURSIVE` 完备负向证明、七要素 `TaskContract`、三联 `SQLTaskVerifier` 与自动变异校准（`kill_rate == 1.0`） |
@@ -452,7 +452,7 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 | **运行时：多厂商 LLM、记忆与分段日志** | 已实现 | `pgcompany[llm]`（仅 `httpx` 的 5 套线协议驱动 + `pgcompany-llm-probe`）、`LLMDecisionAdapter`、三层 `actor_memories` + 五项压缩保真、无争用 zstd `log_segments` 与 `256 KiB` Spool 熔断 |
 | **运行时：虚拟调度、初始化与续跑** | 已实现 | `DiscreteEventScheduler`（0 ms 空窗跳跃）、三段式 `DecisionBarrier`、SHA-256 命名随机流、打包外置 `.md` Prompt（`prompts/`）、6 轴 LHS `sample_enterprise_structures()`、跨时区 `ActorLocalClock`、五层工作供给、五步原子 `bootstrap_company()` 与零拷贝 `continue_company()` |
 | **运行时：受限 Director 与双视角只读 Inspector** | 已实现 | 三阶段生命周期锁定的 `operations/director.py`（设计态开跑门禁、纯 `READ ONLY` 五步运行态阻滞诊断、受权供给刺激与死区/冷却权重微调、终态只读锁、不可变 `control_interventions` 审计）、`operations/inspector.py`（主体视角与因果审计双镜 + `explain_visibility_gap()`），由 `R11-DIRECTOR-NO-EVAL-SECRETS` 隔离 |
-| **路径 A：`pgcompany[env]` RL 并发与协议适配** | 规划中 | **预创建池化 `UNLOGGED` 槽位 + 批级 `TRUNCATE` 复用**（避免逐 Rollout `pg_class` 目录锁争用）、OpenEnv / MCP 薄适配、`TrajectoryRecord` Parquet 导出与 `ToolShellRandomizer` |
+| **路径 A：`pgcompany[env]` RL 并发、OpenEnv/MCP 与轨迹数据工厂** | 已实现 | 8 槽池化 `UNLOGGED` Overlay（`pg_class_delta=0`、O(1) `TRUNCATE`、64 并发 `320/320` 全过）、纯标准库 `OpenEnvServer`（HTTP/WS）与 MCP `2025-06-18` `MCPToolGateway`（含 `SplitTagFirewall` 防火墙）、`ToolShellRandomizer`、懒加载 `pyarrow` Parquet + 严格 RFT / 单 Prompt 反事实 DPO / RLVR Manifest 导出，以及三尺 `benchmarks/eval_cross_domain_transfer.py` |
 | **路径 B：评测套件与集群扩容** | 规划中 | 四路径出题、`pass^k` 成绩单与裁判校准、五维体检、`COPY BINARY` ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关与 Pilot Light 灾备 |
 
 ### 6.2 本地开发与 CI 验证
@@ -460,10 +460,10 @@ SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
 贡献者可在本地运行与 GitHub Actions 完全一致的质量门禁：
 
 ```bash
-# 快速门禁：ruff（含安全规则）、mypy --strict（0 type: ignore）、11 条静态规则（R1–R11）、220 项单测
+# 快速门禁：ruff（含安全规则）、mypy --strict（0 type: ignore）、11 条静态规则（R1–R11）、243 项单测
 uv run python scripts/ci_local.py fast
 
-# 真机 PG 17 门禁：Alembic head -> base -> head（0 残留）、138 项集成测试、18 项黄金验收（共 376 项）
+# 真机 PG 17 门禁：Alembic head -> base -> head（0 残留）、155 项集成测试、18 项黄金验收（共 416 项）
 uv run python scripts/ci_local.py pg
 
 # 10,000 文档同库冷/温/热混合检索基准

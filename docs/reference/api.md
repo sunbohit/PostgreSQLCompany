@@ -49,7 +49,7 @@ All signatures and docstrings below are generated automatically from `src/pgcomp
 
 ---
 
-## Track A: Synthesis, Task Extraction & Pooled Overlay (`pgcompany.env_adapters`)
+## Track A: Synthesis, Pooled Overlay, OpenEnv/MCP & Data Factory (`pgcompany.env_adapters`)
 
 ::: pgcompany.env_adapters.synthesize_light_companies
 
@@ -58,6 +58,20 @@ All signatures and docstrings below are generated automatically from `src/pgcomp
 ::: pgcompany.env_adapters.extract_rl_tasks_from_company
 
 ::: pgcompany.env_adapters.OverlayStoreAdapter
+
+::: pgcompany.env_adapters.OpenEnvServer
+
+::: pgcompany.env_adapters.MCPToolGateway
+
+::: pgcompany.env_adapters.ToolShellRandomizer
+
+::: pgcompany.env_adapters.export_trajectories_parquet
+
+::: pgcompany.env_adapters.export_rft_dataset
+
+::: pgcompany.env_adapters.export_counterfactual_dpo_dataset
+
+::: pgcompany.env_adapters.export_rlvr_manifest_jsonl
 
 ---
 

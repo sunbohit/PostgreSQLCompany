@@ -259,9 +259,9 @@ class Director:
     ) -> InterventionResult:
         """Selection-control knob with measurable-act guard, deadband, and cooldown.
 
-        Note: In M3, bounded weights are durably persisted to
+        Bounded weights are durably persisted to
         ``companies.config_json["director_selection_weights"]`` alongside an immutable
-        ``control_interventions`` audit row for downstream runtime orchestration and ``TC-30``.
+        ``control_interventions`` audit row for downstream runtime orchestration and control loops.
         """
         return execute_selection_weight_adjustment(
             conn,

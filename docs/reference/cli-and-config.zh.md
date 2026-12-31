@@ -72,7 +72,7 @@ uv run mkdocs serve
 | **共享核心：行业包、检索与 SQL 验卷** | **已实现** | `knowledge_collab`（14 工具）、`software_eng`（9 工具）、`supply_chain`（7 工具）、可见集 BM25 + `pgvector` HNSW、分页读取、`EvidenceBundle`、`fork_company()`、三联 `SQLTaskVerifier` + 变异证明 |
 | **路径 A：合成、诊断与池化 Overlay** | **已实现** | `quickstart_2min.py`、6 轴 LHS 程序化合成（`8.86 s` / 20 家公司）、`extract_rl_tasks_from_company()`、三行业 36 题五类诊断、8 槽 `UNLOGGED` Overlay（64 并发 `110.4 steps/s`） |
 | **路径 B：多模型、虚拟时间、Director 与 Inspector** | **已实现** | `pgcompany[llm]`（纯 `httpx` 5 方言）、`LLMDecisionAdapter`、三层记忆、库外 zstd `log_segments`、`DiscreteEventScheduler`、三段式 `DecisionBarrier`、`bootstrap_company()`、`continue_company()`、受限 `Director`、双透镜 `Inspector` |
-| **路径 A：OpenEnv / MCP 与轨迹数据工厂** | **规划中** | 基于池化 Overlay 的 OpenEnv / MCP 薄壳 Gym 服务、Parquet `TrajectoryRecord` 导出（RFT / 反事实 DPO）、`ToolShellRandomizer` |
+| **路径 A：OpenEnv / MCP 与轨迹数据工厂** | **已实现** | 纯标准库 OpenEnv HTTP/WS 与 MCP `2025-06-18` Gym 服务（含 `SplitTagFirewall` 防火墙）、`ToolShellRandomizer`、懒加载 `pyarrow` Parquet + 严格 RFT / 单 Prompt 反事实 DPO / `verl`・`TRL`・`OpenRLHF` Manifest 数据工厂与三尺跨域迁移基准 |
 | **路径 B：评测平台与分布式扩容** | **规划中** | 四路径任务生成、`pass^k` 成绩单与裁判校准、五维体检报告、`COPY BINARY` 高速 ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关、Pilot Light 灾备 |
 
 ---

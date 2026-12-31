@@ -72,7 +72,7 @@ uv run mkdocs serve
 | **Shared Core: Domain Packs, Retrieval & SQL Verifier** | **Implemented** | `knowledge_collab` (14 tools), `software_eng` (9 tools), `supply_chain` (7 tools), visible-set BM25 + `pgvector` HNSW, `read_record_page()`, `EvidenceBundle`, `fork_company()`, triple `SQLTaskVerifier` + mutation proof |
 | **Track A: Synthesis, Diagnostics & Pooled Overlay** | **Implemented** | `quickstart_2min.py`, 6-axis LHS procedural synth (`20` companies in `8.86 s`), `extract_rl_tasks_from_company()`, 5-category 36-task diagnostics, 8-slot `UNLOGGED` Overlay (`110.4 steps/s` @ 64 concurrency) |
 | **Track B: LLM Layer, Virtual Time, Director & Inspector** | **Implemented** | `pgcompany[llm]` (`httpx`-only 5 dialects), `LLMDecisionAdapter`, 3-tier memory, off-PG zstd `log_segments`, `DiscreteEventScheduler`, 3-phase `DecisionBarrier`, `bootstrap_company()`, `continue_company()`, restricted `Director`, Dual-Lens `Inspector` |
-| **Track A: OpenEnv / MCP & Trajectory Factory** | **Planned** | Thin OpenEnv & MCP Gym servers over pooled Overlay, Parquet `TrajectoryRecord` export (RFT / counterfactual DPO), `ToolShellRandomizer` |
+| **Track A: OpenEnv / MCP & Trajectory Factory** | **Implemented** | Pure-stdlib OpenEnv HTTP/WS & MCP `2025-06-18` Gym servers over pooled Overlay with `SplitTagFirewall`, `ToolShellRandomizer`, lazy-`pyarrow` Parquet + strict RFT / single-prompt Counterfactual DPO / `verl`・`TRL`・`OpenRLHF` manifest factory, and 3-ruler transfer benchmark |
 | **Track B: Eval Platform & Distributed Scale** | **Planned** | 4-path task generation, `pass^k` scorecards & judge calibration, 5-dim health reports, `COPY BINARY` ETL, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
 
 ---

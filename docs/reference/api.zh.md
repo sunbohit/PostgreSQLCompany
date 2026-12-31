@@ -49,7 +49,7 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 
 ---
 
-## 路径 A：程序化合成、抽题与池化 Overlay（`pgcompany.env_adapters`）
+## 路径 A：程序化合成、池化 Overlay、OpenEnv/MCP 与轨迹工厂（`pgcompany.env_adapters`）
 
 ::: pgcompany.env_adapters.synthesize_light_companies
 
@@ -58,6 +58,20 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 ::: pgcompany.env_adapters.extract_rl_tasks_from_company
 
 ::: pgcompany.env_adapters.OverlayStoreAdapter
+
+::: pgcompany.env_adapters.OpenEnvServer
+
+::: pgcompany.env_adapters.MCPToolGateway
+
+::: pgcompany.env_adapters.ToolShellRandomizer
+
+::: pgcompany.env_adapters.export_trajectories_parquet
+
+::: pgcompany.env_adapters.export_rft_dataset
+
+::: pgcompany.env_adapters.export_counterfactual_dpo_dataset
+
+::: pgcompany.env_adapters.export_rlvr_manifest_jsonl
 
 ---
 

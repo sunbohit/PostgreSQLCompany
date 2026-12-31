@@ -1,4 +1,4 @@
-"""PostgreSQLCompany 2-Minute Open-Source Quickstart (TC-P0 / ``pgcompany[core]``).
+"""PostgreSQLCompany 2-Minute Open-Source Quickstart (``pgcompany[core]``).
 
 Requires ONLY ``pgcompany[core]`` + a single PostgreSQL 17 container (zero Path B platform,
 zero LLM HTTP SDK, zero GPU). Completes end-to-end in seconds:

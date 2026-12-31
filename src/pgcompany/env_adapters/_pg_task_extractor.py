@@ -73,8 +73,9 @@ def extract_rl_tasks_from_company(
 
     Note on frozen terminal companies (``lifecycle_state in ('finished', 'stopped', 'archived')``):
     read-only QA and paired boundary tasks can run directly against the frozen slice, whereas
-    ``constrained_write`` tasks require either ``fork_company()`` into a writable child (until
-    ``TC-P1`` ``UNLOGGED`` Overlay lands) — signalled via ``batch.requires_fork_for_writes=True``.
+    ``constrained_write`` tasks should execute on an isolated ``UNLOGGED`` Overlay branch via
+    ``OverlayStoreAdapter`` (or ``fork_company()`` into a writable child) — signalled via
+    ``batch.requires_fork_for_writes=True``.
     """
     if type(max_tasks) is not int or max_tasks < 1:
         raise ValueError("max_tasks must be an integer >= 1")

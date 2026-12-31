@@ -15,7 +15,7 @@ description: Synthesize orthogonal multi-industry companies at $0, extract calib
 
 ## 1. Zero-LLM Procedural Synthesis & Calibrated Counterfactual Tasks
 
-Instead of burning hundreds of dollars generating homogeneous synthetic worlds, `pgcompany.env_adapters` combines a **6-axis stratified Latin Hypercube structure sampler** with deterministic industry templates:
+Instead of burning hundreds of dollars generating homogeneous synthetic companies, `pgcompany.env_adapters` combines a **6-axis stratified Latin Hypercube structure sampler** with deterministic industry templates:
 
 - Synthesizes **`20` orthogonal companies** across `knowledge_collab`, `software_eng`, and `supply_chain` — plus 5-check read-only structural closure audits and **`120` mutation-calibrated counterfactual tasks** — in **`8.86 s` at `$0`** on PostgreSQL 17.
 - Every task is paired by single-factor counterfactuals (e.g., authorized vs. revoked ACL, early vs. post-release time cutoff) so blind guessing or always-refusing scores **`0%`** on paired checks.
