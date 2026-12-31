@@ -18,6 +18,25 @@ PostgreSQLCompany 采用 fail-closed 的 Pydantic v2 配置校验（`extra="forb
 
 ### `pgcompany-db-upgrade`
 
+直接读取 `pgcompany` wheel 内置的 Alembic 迁移脚本初始化、查看或升级 PostgreSQL 17 数据库（**无需 `git clone`**）：
+
+```bash
+# 将目标 PostgreSQL 17 升级至随包最新 Schema 版本
+pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+
+# 或直接从 YAML 配置文件读取 database.direct_dsn
+pgcompany-db-upgrade --config configs/local.example.yaml
+
+# 查看当前库版本或离线查看随包最新迁移头
+pgcompany-db-upgrade current --dsn "postgresql://..."
+pgcompany-db-upgrade heads --verbose
+
+# 干净回退迁移（如回退一步或回退至空库 base）
+pgcompany-db-upgrade downgrade -1 --dsn "postgresql://..."
+```
+
+### `pgcompany-db-upgrade`
+
 直接使用随 `pgcompany` wheel 打包的 Alembic 迁移脚本初始化、查看或升级 PostgreSQL 17 数据库（无需 `git clone`）：
 
 ```bash
@@ -81,12 +100,13 @@ uv run mkdocs serve
 
 | 轨道 / 模块 | 当前状态 | 核心内容 |
 |---|---|---|
-| **共享核心：双时态权限、提交内核与 CAS** | **已实现** | 28 张核心表 + 12 张池化 `UNLOGGED` 叠加表（96 张叶子分区）、5 组触发器、五合一 ACID 提交、`current_epoch` Fencing、`tstzrange` GiST 排他、`O(1)` `observe()`、SHA-256 CAS |
-| **共享核心：行业包、检索与 SQL 验卷** | **已实现** | `knowledge_collab`（14 工具）、`software_eng`（9 工具）、`supply_chain`（7 工具）、可见集 BM25 + `pgvector` HNSW、分页读取、`EvidenceBundle`、`fork_company()`、三联 `SQLTaskVerifier` + 变异证明 |
+| **共享核心：双时态权限、提交内核与 CAS** | **已实现** | 28 张核心表 + 12 张池化 `UNLOGGED` 叠加表（96 张叶子分区）、5 组触发器、五合一 ACID 提交、`current_epoch` Fencing、`tstzrange` GiST 排他、`O(1)` `observe()`、SHA-256 CAS、随包 `pgcompany-db-upgrade` CLI（`v0.1.1` 已上 PyPI） |
+| **共享核心：行业包、检索与 SQL 验卷** | **已实现** | `knowledge_collab`（14 工具）、`software_eng`（9 工具）、`supply_chain`（7 工具）、可见集 BM25 + `pgvector` HNSW、支持 Overlay 分支的 `read_record_page()` 与可选 `search_records`/`read_record_page`（`enable_retrieval_tools=True`）、`EvidenceBundle`、`fork_company()`、三联 `SQLTaskVerifier` + 变异证明 |
 | **路径 A：合成、诊断与池化 Overlay** | **已实现** | `quickstart_2min.py`、6 轴 LHS 程序化合成（`8.86 s` / 20 家公司）、`extract_rl_tasks_from_company()`、三行业 36 题五类诊断、8 槽 `UNLOGGED` Overlay（64 并发 `110.4 steps/s`） |
 | **路径 B：多模型、虚拟时间、Director 与 Inspector** | **已实现** | `pgcompany[llm]`（纯 `httpx` 5 方言）、`LLMDecisionAdapter`、三层记忆、库外 zstd `log_segments`、`DiscreteEventScheduler`、三段式 `DecisionBarrier`、`bootstrap_company()`、`continue_company()`、受限 `Director`、双透镜 `Inspector` |
-| **路径 A：OpenEnv / MCP 与轨迹数据工厂** | **已实现** | 纯标准库 OpenEnv HTTP/WS 与 MCP `2025-06-18` Gym 服务（含 `SplitTagFirewall` 防火墙）、`ToolShellRandomizer`、懒加载 `pyarrow` Parquet + 严格 RFT / 单 Prompt 反事实 DPO / `verl`・`TRL`・`OpenRLHF` Manifest 数据工厂与三尺跨域迁移基准 |
-| **路径 B：评测平台与分布式扩容** | **规划中** | 四路径任务生成、`pass^k` 成绩单与裁判校准、五维体检报告、`COPY BINARY` 高速 ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关、Pilot Light 灾备 |
+| **路径 A：OpenEnv / MCP 与轨迹数据工厂** | **已实现** | 纯标准库 OpenEnv HTTP/WS（`POST /read_page`、`WS read_page`）与 MCP `2025-06-18`（`env_read_page`）Gym 服务（含 `SplitTagFirewall` 防火墙）、`ToolShellRandomizer`、懒加载 `pyarrow` Parquet + 严格 RFT / 单 Prompt 反事实 DPO / `verl`・`TRL`・`OpenRLHF` Manifest 数据工厂与三尺跨域迁移基准 |
+| **路径 B：证据扎根出题与 `QualityFacets`** | **已实现** | 双透镜 `EvidenceAuthoringSession`（`AskerLens` / `SolverEvidenceLens`）、`BoundedUserSimulator`、四条生成路径（目标、边际+成对联合 TV 分布、UTF-8 字节级槽位改写、证据图挖掘）、非阻断四维 `QualityFacets` 与成对盲答重评、`FOR UPDATE SKIP LOCKED` 并发分片 |
+| **路径 B：成绩单、高速 ETL 与分布式扩容** | **规划中** | 五维分层成绩单（`pass^k` 与裁判校准）、五维体检报告、`COPY BINARY` 高速 ETL、双队列 `SKIP LOCKED`、Prefix-Cache 网关、Pilot Light 灾备 |
 
 ---
 

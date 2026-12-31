@@ -24,13 +24,13 @@ hide_title: true
 <div class="pgc-kpi-grid">
   <div class="pgc-kpi-card">
     <div class="pgc-kpi-value">0.35 s / $0</div>
-    <div class="pgc-kpi-label">PG 17 零 Key 极速体验</div>
-    <div class="pgc-kpi-sub"><code>quickstart_2min.py</code> · 8.86 s 合成 20 家跨行业公司 + 120 道变异校准题</div>
+    <div class="pgc-kpi-label">PyPI v0.1.1 · 零 Key 极速体验</div>
+    <div class="pgc-kpi-sub"><code>pip install pgcompany</code> + <code>pgcompany-db-upgrade</code> · 8.86 s 合成 20 家公司</div>
   </div>
   <div class="pgc-kpi-card pgc-kpi-emerald">
-    <div class="pgc-kpi-value">3 个行业 · 30 个工具</div>
+    <div class="pgc-kpi-value">3 个行业 · 446 项测试</div>
     <div class="pgc-kpi-label">扩展新行业零内核改动</div>
-    <div class="pgc-kpi-sub">知识协作 · 软件工程 · 供应链，全部以可插拔 <code>DomainPack</code> 注入</div>
+    <div class="pgc-kpi-sub">知识协作 · 软件工程 · 供应链（30 工具）+ 可选检索与分页工具</div>
   </div>
   <div class="pgc-kpi-card">
     <div class="pgc-kpi-value">0.077 ms / 0 漂移</div>
@@ -39,13 +39,14 @@ hide_title: true
   </div>
   <div class="pgc-kpi-card pgc-kpi-emerald">
     <div class="pgc-kpi-value">110.4 steps/s · 0 B 复制</div>
-    <div class="pgc-kpi-label">池化 UNLOGGED 并发与零拷贝分叉</div>
-    <div class="pgc-kpi-sub">64 并发隔离 Rollout · 0 <code>pg_class</code> 膨胀 · 398 ms 亚秒级分叉</div>
+    <div class="pgc-kpi-label">OpenEnv/MCP · 池化 Overlay</div>
+    <div class="pgc-kpi-sub">64 并发隔离 Rollout · 0 <code>pg_class</code> 膨胀 · Parquet RFT/DPO 工厂</div>
   </div>
 </div>
 
-[两分钟上手体验](getting-started/quickstart.md){ .md-button .md-button--primary }
+[两分钟上手（`pip install`）](getting-started/quickstart.md){ .md-button .md-button--primary }
 [看懂双时态权限](getting-started/concepts.md){ .md-button }
+[评测任务生成与刻面](guides/task-authoring-and-facets.md){ .md-button }
 [查看实证基准](benchmarks.md){ .md-button }
 
 ---
@@ -114,5 +115,5 @@ hide_title: true
 
 </div>
 
-!!! info "当前进展"
-    **共享确定性核心**（3 套内置行业包、双时态 ACL、同库混合检索、`EvidenceBundle`、零拷贝 `fork_company()`、三联 SQL Verifier）、**路径 A** 的程序化合成、跨行业五类失败诊断与**预建池化 `UNLOGGED` Overlay**（64 并发压测通过），以及**路径 B** 的多厂商 `httpx` LLM 层、虚拟时间调度器、原子初始化/续篇演化、受限 Director 与双透镜透视器均已落地并通过 PostgreSQL 17 CI 验证。OpenEnv/MCP 薄壳、Parquet 轨迹工厂、多路径评测成绩单与分布式扩容正在按[路线图](reference/cli-and-config.md#roadmap)推进。
+!!! info "当前进展（`pgcompany v0.1.1` 已发布 PyPI · `446` 项 CI 测试全绿）"
+    **`pgcompany 0.1.1`** 已正式上线 [PyPI](https://pypi.org/project/pgcompany/)，支持随包迁移（`pgcompany-db-upgrade`）与 PEP 561 `py.typed`。**共享确定性核心**（3 套内置行业包、双时态 ACL、同库混合检索、`EvidenceBundle`、零拷贝 `fork_company()`、三联 SQL Verifier）、**完整路径 A RLVR 全栈**（程序化合成、8 槽池化 `UNLOGGED` Overlay、纯标准库 OpenEnv HTTP/WS 与 MCP `2025-06-18` Gym 服务、可选 `search_records` / `read_record_page` 与诚实 `read_scope`、`ToolShellRandomizer`、Parquet RFT/DPO 数据工厂）、以及**路径 B** 的多模型虚拟时间运行时、受限 Director/Inspector 与**双透镜四路径评测任务生成和非阻断四维 `QualityFacets`** 均已落地并通过 PostgreSQL 17 CI 验证（共 **`446` 项测试**：`266` 离线单测、`162` 真机 PG 17 集成、`18` 黄金反事实验收）。后续平台演进详见[路线图](reference/cli-and-config.md#roadmap)。

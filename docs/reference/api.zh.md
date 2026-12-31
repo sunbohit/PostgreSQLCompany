@@ -9,11 +9,13 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 
 ---
 
-## 数据契约与严格配置（`pgcompany.contracts`）
+## 数据契约、严格配置与随包迁移（`pgcompany.contracts`、`pgcompany.store.migrate`）
 
 ::: pgcompany.contracts.branch.BranchScope
 
 ::: pgcompany.contracts.config.load_config
+
+::: pgcompany.store.migrate.upgrade_database
 
 ---
 
@@ -72,6 +74,24 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 ::: pgcompany.env_adapters.export_counterfactual_dpo_dataset
 
 ::: pgcompany.env_adapters.export_rlvr_manifest_jsonl
+
+---
+
+## 评测任务生成、联合分布 TV 与质量刻面（`pgcompany.evaluation`）
+
+::: pgcompany.evaluation.slot_rewrite.apply_strict_slot_rewrite
+
+::: pgcompany.evaluation.distribution.DistributionTargetSpec
+
+::: pgcompany.evaluation.quality_facets.GroundingDepthFacet
+
+::: pgcompany.evaluation.quality_facets.ShortcutResistanceFacet
+
+::: pgcompany.evaluation.quality_facets.RealismAuditFacet
+
+::: pgcompany.evaluation.quality_facets.DiscriminabilityAndBalanceFacet
+
+::: pgcompany.evaluation.quality_facets.evaluate_paired_blind_shortcut_resistance
 
 ---
 

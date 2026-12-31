@@ -7,6 +7,12 @@ description: Live PostgreSQL 17 measurements for 10k hybrid retrieval, O(1) bite
 
 All database measurements below were collected on single-host Docker **PostgreSQL 17.12** (`paradedb/paradedb:0.28.4-pg17`, `pgvector 0.8.7`, `btree_gist 1.7`, `intarray`) behind **PgBouncer** (`transaction` pooling). Every section explicitly distinguishes **measured** figures from **modeled** scale projections.
 
+!!! success "Latest CI Quality Bar (`main` · `446` Tests Passing, `0` Skipped, `0` Warnings)"
+    - **`266`** offline unit tests (`--disable-socket`, ~`4.4 s`)
+    - **`162`** live PostgreSQL 17 integration tests (40-table zero-zombie & zero-`idle in transaction` teardown)
+    - **`18`** black-box Project Meridian golden counterfactual & crash-injection acceptance tests (`0.81 s`, `$0`)
+    - **`mypy --strict`** (`0` `# type: ignore`), PEP 561 `py.typed`, isolated wheel checks (`[core]`, `[env]`, `[llm]`), and **`100%` verifier mutation kill rate** across all 3 industries.
+
 ---
 
 ## 1. Pooled `UNLOGGED` Overlay — 64-Concurrency RLVR Rollouts

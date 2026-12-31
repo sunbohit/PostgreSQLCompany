@@ -100,7 +100,71 @@ uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
 
 ---
 
-## 3. Cross-Industry 5-Category Failure Diagnostics
+## 3. Opt-In Session Retrieval & Long-Document Pagination (`enable_retrieval_tools=True`)
+
+By default, `LocalEnvSession` exposes only the domain pack's business tools (`enable_retrieval_tools=False`, preserving exact `visible_tools` and `prefix_sha256` for existing benchmarks). Passing **`enable_retrieval_tools=True`** unlocks two shared, zero-DDL, ACL-enforced read-only tools across **all three industries** — with **zero edits to `domains/`** and full support for isolated `UNLOGGED` Overlay `BranchScope`s:
+
+- **`search_records`** (`query_text`, `limit`, `enable_vector`) — runs bitemporal ACL-filtered BM25/hybrid search over `base ⊕ branch_delta`.
+- **`read_record_page`** (`entity_id`, `char_start`, `char_end`, `search_term`, `page_chars`) — reads short records in full or positioned character-offset spans of long records (`> 6k` chars), returning outline landmarks plus **honest single-page and cumulative `ReadCoverage` `read_scope`** (`'full'` vs. `'partial(start..end/total)'`). Strict schema validation (`additionalProperties=False`) rejects unknown keys and empty spans (`char_end <= char_start`).
+
+### Parity Across In-Process, OpenEnv HTTP/WS & MCP
+
+| Surface | Retrieval & Pagination Entrypoint | Auditing & Safety Parity |
+|---|---|---|
+| **In-process Python** | `LocalEnvSession(..., enable_retrieval_tools=True)` → `search_records` / `read_record_page` | Tracks cumulative `ReadCoverage`, `canonical_tool_calls`, and `shown` receipts |
+| **OpenEnv HTTP / WS** | `POST /search`, `POST /read_page` & `WS read_page` | Unified into episode session turns, `ReadCoverage`, `shown` receipts (both committed & `AccessDeniedError` rejected probes), `409 EPISODE_DONE` guard after episode termination |
+| **MCP `2025-06-18`** | `env_search` & `env_read_page` (Streamable HTTP + async stdio) | Identical turn/receipt auditing & included in exported `TrajectoryArtifact.visible_tools` |
+| **Domain Randomization** | `ToolShellRandomizer(..., include_retrieval_tools=True)` | Randomizes exposed names, parameter styles & layouts without altering canonical semantics |
+
+```python
+from pgcompany.agents.env_session import LocalEnvSession
+from pgcompany.contracts import ActionProposal
+from pgcompany.evaluation import SQLTaskVerifier
+
+async with LocalEnvSession(
+    pool.connection,
+    verifier=SQLTaskVerifier(),
+    enable_retrieval_tools=True,  # Opt-in: adds search_records + read_record_page
+) as session:
+    await session.reset(task.contract.anchor, branch=branch)
+
+    # 1. Search authorized base ⊕ branch_delta records
+    search_step = await session.step(
+        ActionProposal(
+            proposal_kind="tool_call",
+            tool_name="search_records",
+            arguments={"query_text": "delivery schedule", "limit": 5},
+        )
+    )
+
+    # 2. Paginate a long document with honest read_scope ('partial(0..2000/6400)' -> 'full')
+    page_step = await session.step(
+        ActionProposal(
+            proposal_kind="tool_call",
+            tool_name="read_record_page",
+            arguments={"entity_id": target_doc_id, "char_start": 0, "char_end": 2000},
+        )
+    )
+```
+
+---
+
+## 4. OpenEnv / MCP Gym Servers, `ToolShellRandomizer` & Parquet RFT/DPO Factory
+
+The complete Track A post-training stack ships inside `pgcompany[env]` with **zero FastAPI/Uvicorn/HTTP client bloat**:
+
+- **Pure-Stdlib `OpenEnvServer` & `MCPToolGateway`**:
+  - `OpenEnvServer` implements RFC 9112 HTTP/1.1 (chunked transfer + CL/TE anti-smuggling) and RFC 6455 WebSockets (`/reset`, `/reset/batch`, `/step`, `/verify`, `/state`, `/close`, `/schema`, `/tasks`, `/search`, `/read_page`, `/manifest`, `/pareto`, `WS /ws`).
+  - `MCPToolGateway` implements **MCP `2025-06-18`** JSON-RPC 2.0 over Streamable HTTP (`POST`/`DELETE /mcp`) and async stdio, with idle-session TTL reaping.
+  - **Dual-layer `SplitTagFirewall`**: defaults to `access_mode="train_only"`, blocking `eval_holdout` tasks at both live DB lookup and catalog layers so holdout splits can never leak into RL rollouts.
+- **`ToolShellRandomizer` & `StatefulFaultInjector`**: Randomizes tool naming (`double_underscore`, aliases), parameter conventions, and 4 receipt layouts — plus cross-episode auto-resetting transient fault injection — so policies learn **organizational invariants** rather than memorizing tool schemas.
+- **Lazy `pyarrow` Parquet / RFT / Counterfactual DPO Exporter**:
+  - `export_trajectories_parquet()`, `export_rft_dataset()`, `export_counterfactual_dpo_dataset()`, and `export_rlvr_manifest_jsonl()` (for `verl`, `TRL`, and generic RL runners).
+  - Enforces code + SQL `eval_holdout` anti-contamination walls, single-prompt same-shell DPO mathematical guardrails (requiring explicit `allow_cross_prompt_pairs=True` for cross-context pairs), declarative `QualityFacetFilter` screening, and `HonestDataLedger` accounting.
+
+---
+
+## 5. Cross-Industry 5-Category Failure Diagnostics & 3-Ruler Transfer
 
 `benchmarks/cross_domain_model_diag.py` synthesizes **36 single-factor counterfactual tasks** across `knowledge_collab`, `software_eng`, and `supply_chain` (12 per industry, all verified at `100%` verifier mutation kill rate) and attributes every failure cleanly with strict accounting (`Passed + Failures == Valid`, with `InfraErr` — `psycopg.Error` / `LLMError` — strictly excluded from model scores):
 
@@ -128,9 +192,4 @@ uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
       --max-usd 1.0
     ```
 
----
-
-## 4. What's Next on Track A
-
-- **Thin OpenEnv / MCP Adapters**: Expose `LocalEnvSession` + `OverlayStoreAdapter` as drop-in OpenEnv Gym and MCP servers for `verl`, `TRL`, and external agent harnesses.
-- **`TrajectoryRecord` Offline Factory**: Export verified episodes with `split_tag` anti-contamination guards into RFT and paired counterfactual DPO Parquet datasets, paired with `ToolShellRandomizer` so models learn organizational invariants rather than memorizing tool names.
+For post-training validation, `benchmarks/eval_cross_domain_transfer.py` evaluates models on the **3-ruler transfer harness** (OOD industry generalization with safety/collateral Pareto veto, `pass^k` with `infra_error` exclusion, and alignment-tax checks).

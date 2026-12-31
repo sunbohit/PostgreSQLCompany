@@ -18,6 +18,25 @@ PostgreSQLCompany enforces fail-closed Pydantic v2 configuration (`extra="forbid
 
 ### `pgcompany-db-upgrade`
 
+Initializes, inspects, or upgrades a PostgreSQL 17 database using the Alembic migrations bundled directly inside the `pgcompany` wheel (**zero `git clone` required**):
+
+```bash
+# Upgrade target PostgreSQL 17 database to the latest packaged head
+pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+
+# Or read database.direct_dsn from a YAML config file
+pgcompany-db-upgrade --config configs/local.example.yaml
+
+# Inspect current DB revision or packaged heads (offline)
+pgcompany-db-upgrade current --dsn "postgresql://..."
+pgcompany-db-upgrade heads --verbose
+
+# Revert cleanly (e.g. one step back or back to base)
+pgcompany-db-upgrade downgrade -1 --dsn "postgresql://..."
+```
+
+### `pgcompany-db-upgrade`
+
 Initializes, inspects, or migrates a PostgreSQL 17 database using the Alembic scripts bundled inside the `pgcompany` wheel (no `git clone` required):
 
 ```bash
@@ -81,12 +100,13 @@ uv run mkdocs serve
 
 | Track / Component | Status | Highlights |
 |---|---|---|
-| **Shared Core: Bitemporal ACL, Commit & CAS** | **Implemented** | 28 core tables + 12 pooled `UNLOGGED` overlay tables (96 leaf partitions), 5 trigger groups, 5-in-1 ACID commit, `current_epoch` fencing, `tstzrange` GiST exclusion, `O(1)` `observe()`, SHA-256 CAS |
-| **Shared Core: Domain Packs, Retrieval & SQL Verifier** | **Implemented** | `knowledge_collab` (14 tools), `software_eng` (9 tools), `supply_chain` (7 tools), visible-set BM25 + `pgvector` HNSW, `read_record_page()`, `EvidenceBundle`, `fork_company()`, triple `SQLTaskVerifier` + mutation proof |
+| **Shared Core: Bitemporal ACL, Commit & CAS** | **Implemented** | 28 core tables + 12 pooled `UNLOGGED` overlay tables (96 leaf partitions), 5 trigger groups, 5-in-1 ACID commit, `current_epoch` fencing, `tstzrange` GiST exclusion, `O(1)` `observe()`, SHA-256 CAS, packaged `pgcompany-db-upgrade` CLI (`v0.1.1` on PyPI) |
+| **Shared Core: Domain Packs, Retrieval & SQL Verifier** | **Implemented** | `knowledge_collab` (14 tools), `software_eng` (9 tools), `supply_chain` (7 tools), visible-set BM25 + `pgvector` HNSW, Overlay-aware `read_record_page()` + opt-in `search_records` / `read_record_page` (`enable_retrieval_tools=True`), `EvidenceBundle`, `fork_company()`, triple `SQLTaskVerifier` + mutation proof |
 | **Track A: Synthesis, Diagnostics & Pooled Overlay** | **Implemented** | `quickstart_2min.py`, 6-axis LHS procedural synth (`20` companies in `8.86 s`), `extract_rl_tasks_from_company()`, 5-category 36-task diagnostics, 8-slot `UNLOGGED` Overlay (`110.4 steps/s` @ 64 concurrency) |
 | **Track B: LLM Layer, Virtual Time, Director & Inspector** | **Implemented** | `pgcompany[llm]` (`httpx`-only 5 dialects), `LLMDecisionAdapter`, 3-tier memory, off-PG zstd `log_segments`, `DiscreteEventScheduler`, 3-phase `DecisionBarrier`, `bootstrap_company()`, `continue_company()`, restricted `Director`, Dual-Lens `Inspector` |
-| **Track A: OpenEnv / MCP & Trajectory Factory** | **Implemented** | Pure-stdlib OpenEnv HTTP/WS & MCP `2025-06-18` Gym servers over pooled Overlay with `SplitTagFirewall`, `ToolShellRandomizer`, lazy-`pyarrow` Parquet + strict RFT / single-prompt Counterfactual DPO / `verl`・`TRL`・`OpenRLHF` manifest factory, and 3-ruler transfer benchmark |
-| **Track B: Eval Platform & Distributed Scale** | **Planned** | 4-path task generation, `pass^k` scorecards & judge calibration, 5-dim health reports, `COPY BINARY` ETL, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
+| **Track A: OpenEnv / MCP & Trajectory Factory** | **Implemented** | Pure-stdlib OpenEnv HTTP/WS (`POST /read_page`, `WS read_page`) & MCP `2025-06-18` (`env_read_page`) Gym servers over pooled Overlay with `SplitTagFirewall`, `ToolShellRandomizer`, lazy-`pyarrow` Parquet + strict RFT / single-prompt Counterfactual DPO / `verl`・`TRL`・`OpenRLHF` manifest factory, and 3-ruler transfer benchmark |
+| **Track B: Grounded Task Authoring & `QualityFacets`** | **Implemented** | Dual-Lens `EvidenceAuthoringSession` (`AskerLens` / `SolverEvidenceLens`), `BoundedUserSimulator`, 4 generation paths (goal, marginal + pairwise joint TV distribution, UTF-8 byte-level slot rewrite, evidence-graph mining), non-blocking 4-dim `QualityFacets` + paired blind probe, `FOR UPDATE SKIP LOCKED` worker sharding |
+| **Track B: Scorecards, ETL & Distributed Scale** | **Planned** | 5-dim stratified scorecards (`pass^k` & judge calibration), 5-dim health reports, `COPY BINARY` ETL, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
 
 ---
 

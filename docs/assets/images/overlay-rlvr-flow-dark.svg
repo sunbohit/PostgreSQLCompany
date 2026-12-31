@@ -115,10 +115,10 @@
   <text x="724" y="188" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Perm · Time · Attrib · Collat</text>
   <text x="724" y="201" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">Over-Refusal · InfraErr excl.</text>
 
-  <rect x="714" y="224" width="210" height="56" rx="3" fill="#0D1117" stroke="#484F58" stroke-width="1" stroke-dasharray="3.5 2"/>
-  <text x="724" y="240" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">RL Trainers (Next)</text>
-  <text x="724" y="254" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">OpenEnv / MCP thin adapters</text>
-  <text x="724" y="267" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">RFT / Counterfactual DPO</text>
+  <rect x="714" y="224" width="210" height="56" rx="3" fill="#0D1117" stroke="#059669" stroke-width="1.1"/>
+  <text x="724" y="240" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">OpenEnv / MCP &amp; DPO</text>
+  <text x="724" y="254" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">POST /read_page · env_read_page</text>
+  <text x="724" y="267" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2" font-weight="600">Parquet RFT/DPO · ShellRand</text>
 
   <!-- ==================== BOTTOM MEASURED METRICS STRIP ==================== -->
   <rect x="24" y="304" width="912" height="44" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1"/>

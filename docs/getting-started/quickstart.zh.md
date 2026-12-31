@@ -9,13 +9,33 @@ description: 使用 Docker Compose 一键拉起 PostgreSQL 17，在 0.35 秒内�
 
 ## 环境要求
 
-- **Python 3.12+**
-- **[`uv`](https://docs.astral.sh/uv/)**（推荐）或 `pip`
-- **Docker**（含 Docker Compose v2）
+- **Python 3.12+**（内置 PEP 561 `py.typed`，原生支持下游 `mypy --strict`）
+- **PostgreSQL 17**（含 ParadeDB `pg_search`、`pgvector`、`btree_gist`、`intarray`，或使用 **Docker** + Docker Compose v2 一键本地启动）
+- **`pip`** 或 **[`uv`](https://docs.astral.sh/uv/)**
 
-## 1. 安装依赖并拉起 PostgreSQL 17
+## 1. 安装并初始化 PostgreSQL 17
 
-=== "uv（推荐）"
+=== "pip — PyPI v0.1.1（无需 git clone）"
+
+    直接从 [PyPI](https://pypi.org/project/pgcompany/) 安装，并通过随包内置的 `pgcompany-db-upgrade` 一键建表——**零源码克隆即可运行**：
+
+    ```bash
+    # 极简确定性核心（零 LLM / Web / Parquet 依赖）
+    pip install pgcompany
+
+    # 可选：加装路径 A RLVR 离线 Parquet 数据工厂（RFT / DPO / RLVR Manifest）
+    pip install "pgcompany[env]"
+
+    # 可选：加装零厂商 SDK 多模型传输层（仅依赖 httpx）
+    pip install "pgcompany[llm]"
+
+    # 直接用 wheel 内置的 Alembic 脚本初始化或升级 PostgreSQL 17 Schema
+    pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+    ```
+
+=== "源码 + Docker PG 17（uv）"
+
+    如需使用仓库自带的 `docker-compose.yml`、演示脚本与基准压测套件：
 
     ```bash
     git clone https://github.com/sunbohit/PostgreSQLCompany.git
@@ -23,10 +43,10 @@ description: 使用 Docker Compose 一键拉起 PostgreSQL 17，在 0.35 秒内�
 
     uv sync --python 3.12 --extra dev
     docker compose up -d --wait
-    uv run alembic upgrade head
+    uv run pgcompany-db-upgrade
     ```
 
-=== "pip"
+=== "源码安装（pip）"
 
     ```bash
     git clone https://github.com/sunbohit/PostgreSQLCompany.git
@@ -37,11 +57,11 @@ description: 使用 Docker Compose 一键拉起 PostgreSQL 17，在 0.35 秒内�
     # Windows PowerShell: .venv\Scripts\Activate.ps1
     pip install -e ".[dev]"
     docker compose up -d --wait
-    alembic upgrade head
+    pgcompany-db-upgrade
     ```
 
-!!! tip "Docker Compose 自动配置了什么"
-    `docker-compose.yml` 会启动单实例 **PostgreSQL 17**（预装 `btree_gist`、`intarray`、`pgvector` 与 ParadeDB `pg_search`）以及事务池化模式的 **PgBouncer**，并在数据库角色层写死了 `idle_in_transaction_session_timeout = '5s'` 与 `statement_timeout = '15s'`。
+!!! tip "随包数据库迁移与 Docker Compose"
+    `pgcompany-db-upgrade` 直接读取 wheel 内置迁移目录（`pgcompany/_migrations/`），支持 `upgrade`、`downgrade`、`current`、`heads` 与 `--dsn` / `--config` 参数。本地通过 `docker-compose.yml` 拉起时，PostgreSQL 17（ParadeDB + `pgvector` + `btree_gist` + `intarray`）会挂在事务池化模式 **PgBouncer** 之后，并在角色层写死 `idle_in_transaction_session_timeout = '5s'` 与 `statement_timeout = '15s'`。
 
 ## 2. 运行端到端演示与跨行业诊断
 
@@ -167,10 +187,10 @@ assert bundle.verify_integrity() is True
 
 | Extra | 安装命令 | 新增依赖 | 适用场景 |
 |---|---|---|---|
-| `core` | `uv sync --extra core` | 仅基础 PG + Pydantic | 确定性双时态内核、3 套行业包、混合检索、三联 SQL 验卷 |
-| `env` | `uv sync --extra env` | 零新增 HTTP/Web 依赖 | 程序化轻公司合成、任意 PG 公司抽题、池化 `UNLOGGED` Overlay、五类失败诊断 |
-| `llm` | `uv sync --extra llm` | 仅 `httpx`（零厂商 SDK） | 多厂商大模型直连驱动（`openai_responses`、`openai_chat`、`anthropic_messages`、嵌入与重排） |
-| `platform` | `uv sync --extra platform` | `httpx`、`fastapi`、`uvicorn` | 长周期多主体虚拟时间仿真、受限 Director、双透镜透视器与控制面 |
+| `core` | `pip install pgcompany` | 仅基础 PG + Pydantic（`0` HTTP/Web/Parquet） | 确定性内核、3 套行业包、混合检索、三联 SQL 验卷、`pgcompany-db-upgrade`、纯标准库 OpenEnv/MCP 服务 |
+| `env` | `pip install "pgcompany[env]"` | 仅 `pyarrow`（`0` HTTP/Web 框架） | 完整路径 A RLVR 栈：程序化合成、池化 `UNLOGGED` Overlay、`ToolShellRandomizer`、Parquet RFT/DPO 数据工厂 |
+| `llm` | `pip install "pgcompany[llm]"` | 仅 `httpx`（零厂商 SDK） | 多厂商大模型直连驱动（`openai_responses`、`openai_chat`、`anthropic_messages`、嵌入与重排） |
+| `platform` | `pip install "pgcompany[platform]"` | `httpx`、`fastapi`、`uvicorn` | 长周期多主体仿真、四路径任务生成与 `QualityFacets`、受限 Director、双透镜透视器 |
 | `docs` | `uv sync --extra docs --extra llm` | MkDocs Material 插件与 `jieba` | 本地预览文档站（`uv run mkdocs serve`） |
 
 ---

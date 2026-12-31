@@ -7,6 +7,12 @@ description: 真实 PostgreSQL 17 实测数据：64 并发 UNLOGGED Overlay 压�
 
 以下所有数据库实测数据均采集于单机 Docker **PostgreSQL 17.12**（`paradedb/paradedb:0.28.4-pg17`、`pgvector 0.8.7`、`btree_gist 1.7`、`intarray`）+ **PgBouncer**（`transaction` 池化模式）。全文严格区分**实测值**与**大规模推算值**。
 
+!!! success "最新 CI 质量门禁（`main` · `446` 项测试全绿 · `0` 跳过 · `0` 告警）"
+    - **`266`** 项离线单元测试（`--disable-socket`，约 `4.4 s`）
+    - **`162`** 项真实 PostgreSQL 17 集成测试（40 表零僵尸行 + 零 `idle in transaction` 门禁）
+    - **`18`** 项 Project Meridian 黄金反事实与崩溃注入黑盒验收测试（`0.81 s`，`$0`）
+    - 全仓 **`mypy --strict`**（`0` 处 `# type: ignore`）、PEP 561 `py.typed`、`[core]`/`[env]`/`[llm]` 隔离 Wheel 检验与跨三行业 **`100%` 变异击杀率**。
+
 ---
 
 ## 1. 池化 `UNLOGGED` Overlay — 64 并发 RLVR Rollout 压测

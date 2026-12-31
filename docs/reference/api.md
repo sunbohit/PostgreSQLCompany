@@ -9,11 +9,13 @@ All signatures and docstrings below are generated automatically from `src/pgcomp
 
 ---
 
-## Contracts & Configuration (`pgcompany.contracts`)
+## Contracts, Configuration & Packaged Migrations (`pgcompany.contracts`, `pgcompany.store.migrate`)
 
 ::: pgcompany.contracts.branch.BranchScope
 
 ::: pgcompany.contracts.config.load_config
+
+::: pgcompany.store.migrate.upgrade_database
 
 ---
 
@@ -72,6 +74,24 @@ All signatures and docstrings below are generated automatically from `src/pgcomp
 ::: pgcompany.env_adapters.export_counterfactual_dpo_dataset
 
 ::: pgcompany.env_adapters.export_rlvr_manifest_jsonl
+
+---
+
+## Grounded Task Authoring, Distribution TV & Quality Facets (`pgcompany.evaluation`)
+
+::: pgcompany.evaluation.slot_rewrite.apply_strict_slot_rewrite
+
+::: pgcompany.evaluation.distribution.DistributionTargetSpec
+
+::: pgcompany.evaluation.quality_facets.GroundingDepthFacet
+
+::: pgcompany.evaluation.quality_facets.ShortcutResistanceFacet
+
+::: pgcompany.evaluation.quality_facets.RealismAuditFacet
+
+::: pgcompany.evaluation.quality_facets.DiscriminabilityAndBalanceFacet
+
+::: pgcompany.evaluation.quality_facets.evaluate_paired_blind_shortcut_resistance
 
 ---
 

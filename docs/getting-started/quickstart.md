@@ -9,13 +9,33 @@ Run a complete simulated company inside local PostgreSQL 17, test access-control
 
 ## Prerequisites
 
-- **Python 3.12+**
-- **[`uv`](https://docs.astral.sh/uv/)** (recommended) or `pip`
-- **Docker** with Docker Compose v2
+- **Python 3.12+** (ships PEP 561 `py.typed` for strict downstream `mypy --strict`)
+- **PostgreSQL 17** with `pg_search` (ParadeDB), `vector` (`pgvector`), `btree_gist`, and `intarray` (or **Docker** with Docker Compose v2 for one-command local bootstrap)
+- **`pip`** or **[`uv`](https://docs.astral.sh/uv/)**
 
-## 1. Install & Boot PostgreSQL 17
+## 1. Install & Initialize PostgreSQL 17
 
-=== "uv (Recommended)"
+=== "pip — PyPI v0.1.1 (Zero git clone)"
+
+    Install directly from [PyPI](https://pypi.org/project/pgcompany/) and apply the wheel-bundled Alembic migrations via `pgcompany-db-upgrade` — **no repository clone required**:
+
+    ```bash
+    # Minimal deterministic core (zero LLM / web / Parquet dependencies)
+    pip install pgcompany
+
+    # Optional: add Track A RLVR Parquet data factory (RFT / DPO / RLVR Manifest)
+    pip install "pgcompany[env]"
+
+    # Optional: add zero-SDK multi-provider LLM transport (httpx only)
+    pip install "pgcompany[llm]"
+
+    # Initialize or upgrade your PostgreSQL 17 database directly from the wheel
+    pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+    ```
+
+=== "From Source with Docker PG 17 (uv)"
+
+    Clone the repo if you want the bundled `docker-compose.yml`, demo scripts, and benchmark suites:
 
     ```bash
     git clone https://github.com/sunbohit/PostgreSQLCompany.git
@@ -23,10 +43,10 @@ Run a complete simulated company inside local PostgreSQL 17, test access-control
 
     uv sync --python 3.12 --extra dev
     docker compose up -d --wait
-    uv run alembic upgrade head
+    uv run pgcompany-db-upgrade
     ```
 
-=== "pip"
+=== "From Source (pip)"
 
     ```bash
     git clone https://github.com/sunbohit/PostgreSQLCompany.git
@@ -37,11 +57,11 @@ Run a complete simulated company inside local PostgreSQL 17, test access-control
     # Windows PowerShell: .venv\Scripts\Activate.ps1
     pip install -e ".[dev]"
     docker compose up -d --wait
-    alembic upgrade head
+    pgcompany-db-upgrade
     ```
 
-!!! tip "What Docker Compose Boots"
-    `docker-compose.yml` starts a single **PostgreSQL 17** instance (with `btree_gist`, `intarray`, `pgvector`, and ParadeDB `pg_search`) behind **PgBouncer** in transaction-pooling mode, with role-level `idle_in_transaction_session_timeout = '5s'` and `statement_timeout = '15s'` pre-configured.
+!!! tip "Packaged Migrations & Docker Compose"
+    `pgcompany-db-upgrade` reads migrations bundled inside the installed wheel (`pgcompany/_migrations/`) and supports `upgrade`, `downgrade`, `current`, and `heads` with `--dsn` or `--config`. When booting locally via `docker-compose.yml`, PostgreSQL 17 (ParadeDB + `pgvector` + `btree_gist` + `intarray`) runs behind **PgBouncer** in transaction-pooling mode with role-level `idle_in_transaction_session_timeout = '5s'` and `statement_timeout = '15s'`.
 
 ## 2. Run the End-to-End Demo & Diagnostics
 
@@ -165,12 +185,12 @@ assert bundle.verify_integrity() is True
 
 `pyproject.toml` isolates installation footprints so lightweight RL and sandbox consumers never pull in heavy HTTP or web frameworks:
 
-| Extra | Command | Added Dependencies | Use Case |
+| Extra | Install Command | Added Dependencies | Use Case |
 |---|---|---|---|
-| `core` | `uv sync --extra core` | Base PG + Pydantic only | Deterministic kernel, 3 Domain Packs, hybrid search, SQL Verifier |
-| `env` | `uv sync --extra env` | Zero extra HTTP/web deps | Procedural synthesis, task extractor, pooled `UNLOGGED` Overlay, 5-category diagnostics |
-| `llm` | `uv sync --extra llm` | `httpx` only (`0` vendor SDKs) | Multi-provider LLM wire drivers (`openai_responses`, `openai_chat`, `anthropic_messages`, embeddings, rerank) |
-| `platform` | `uv sync --extra platform` | `httpx`, `fastapi`, `uvicorn` | Long-horizon multi-agent virtual simulation, Director, Dual-Lens Inspector, control plane |
+| `core` | `pip install pgcompany` | Base PG + Pydantic only (`0` HTTP/web/Parquet) | Deterministic kernel, 3 Domain Packs, hybrid search, SQL Verifier, `pgcompany-db-upgrade`, OpenEnv/MCP stdlib servers |
+| `env` | `pip install "pgcompany[env]"` | `pyarrow` only (`0` HTTP/web frameworks) | Full Track A RLVR stack: procedural synthesis, pooled `UNLOGGED` Overlay, `ToolShellRandomizer`, Parquet RFT/DPO data factory |
+| `llm` | `pip install "pgcompany[llm]"` | `httpx` only (`0` vendor SDKs) | Multi-provider LLM wire drivers (`openai_responses`, `openai_chat`, `anthropic_messages`, embeddings, rerank) |
+| `platform` | `pip install "pgcompany[platform]"` | `httpx`, `fastapi`, `uvicorn` | Long-horizon multi-agent simulation, 4-path task authoring & `QualityFacets`, Director, Dual-Lens Inspector |
 | `docs` | `uv sync --extra docs --extra llm` | MkDocs Material + plugins + `jieba` | Local documentation preview (`uv run mkdocs serve`) |
 
 ---

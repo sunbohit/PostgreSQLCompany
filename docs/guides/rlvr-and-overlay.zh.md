@@ -100,7 +100,71 @@ uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
 
 ---
 
-## 3. 跨三行业五类失败诊断基准
+## 3. 可选会话检索与长文档分页工具（`enable_retrieval_tools=True`）
+
+默认情况下 `LocalEnvSession` 仅暴露行业包的业务工具（`enable_retrieval_tools=False`，严格保持既有任务的 `visible_tools` 与 `prefix_sha256` 稳定）。显式开启 **`enable_retrieval_tools=True`** 后，无需改动 `domains/` 或任何数据库表，即可跨三大行业统一解锁两个只读权限安全工具，并原生支持隔离的 `UNLOGGED` Overlay `BranchScope`：
+
+- **`search_records`**（`query_text`、`limit`、`enable_vector`）：在 `base ⊕ branch_delta` 上执行双时态 ACL 过滤的 BM25 / 混合检索；
+- **`read_record_page`**（`entity_id`、`char_start`、`char_end`、`search_term`、`page_chars`）：短文档整篇直出，长文档（`> 6k` 字符）按字符偏移精确分页，返回目录地标及**诚实的单页与累计 `ReadCoverage` `read_scope`**（`'full'` 或 `'partial(start..end/total)'`）。严格参数校验（`additionalProperties=False`）自动拒绝未知字段与空区间（`char_end <= char_start`）。
+
+### 进程内、OpenEnv HTTP/WS 与 MCP 三端完全对齐
+
+| 接入形态 | 检索与分页入口 | 审计与安全一致性 |
+|---|---|---|
+| **进程内 Python** | `LocalEnvSession(..., enable_retrieval_tools=True)` → `search_records` / `read_record_page` | 完整记账累计 `ReadCoverage`、`canonical_tool_calls` 与 `shown` 可见性回执 |
+| **OpenEnv HTTP / WS** | `POST /search`、`POST /read_page` 与 `WS read_page` | 统一并入会话轮次、`ReadCoverage` 与 `shown` 回执（含 `AccessDeniedError` 拒载路径），回合结束后严格返回 `409 EPISODE_DONE` |
+| **MCP `2025-06-18`** | `env_search` 与 `env_read_page`（Streamable HTTP + 异步 stdio） | 与 HTTP/进程内审计口径完全一致，并自动写入导出的 `TrajectoryArtifact.visible_tools` |
+| **工具外壳随机化** | `ToolShellRandomizer(..., include_retrieval_tools=True)` | 同步随机化暴露工具名、参数风格与返回排版，不改动规范语义 |
+
+```python
+from pgcompany.agents.env_session import LocalEnvSession
+from pgcompany.contracts import ActionProposal
+from pgcompany.evaluation import SQLTaskVerifier
+
+async with LocalEnvSession(
+    pool.connection,
+    verifier=SQLTaskVerifier(),
+    enable_retrieval_tools=True,  # 显式开启 search_records + read_record_page
+) as session:
+    await session.reset(task.contract.anchor, branch=branch)
+
+    # 1. 在授权的 base ⊕ branch_delta 记录上检索
+    search_step = await session.step(
+        ActionProposal(
+            proposal_kind="tool_call",
+            tool_name="search_records",
+            arguments={"query_text": "delivery schedule", "limit": 5},
+        )
+    )
+
+    # 2. 长文档分段续读，诚实返回 read_scope（'partial(0..2000/6400)' -> 'full'）
+    page_step = await session.step(
+        ActionProposal(
+            proposal_kind="tool_call",
+            tool_name="read_record_page",
+            arguments={"entity_id": target_doc_id, "char_start": 0, "char_end": 2000},
+        )
+    )
+```
+
+---
+
+## 4. OpenEnv / MCP Gym 服务、`ToolShellRandomizer` 与 Parquet RFT/DPO 工厂
+
+完整路径 A 后训练栈已在 `pgcompany[env]` 全面落地，且**零 FastAPI / Uvicorn / HTTP 客户端框架依赖**：
+
+- **纯标准库 `OpenEnvServer` 与 `MCPToolGateway`**：
+  - `OpenEnvServer` 基于 Python 3.12 标准库 `asyncio` 实现 RFC 9112 HTTP/1.1（含 chunked 传输与 CL/TE 防走私）及 RFC 6455 WebSocket（`/reset`、`/reset/batch`、`/step`、`/verify`、`/state`、`/close`、`/schema`、`/tasks`、`/search`、`/read_page`、`/manifest`、`/pareto`、`WS /ws`）；
+  - `MCPToolGateway` 实现 **MCP `2025-06-18`** JSON-RPC 2.0（Streamable HTTP `POST`/`DELETE /mcp` + 异步 stdio），内置空闲会话 TTL 回收；
+  - **双层 `SplitTagFirewall`**：默认 `access_mode="train_only"`，在实时数据库查表与目录双层严封 `eval_holdout`，杜绝测试集泄漏进 RL 训练。
+- **`ToolShellRandomizer` 与 `StatefulFaultInjector`**：支持 OpenAI 合规工具名风格、无碰撞参数风格、4 种返回排版及跨回合自动归零的瞬时故障注入，迫使策略学会**组织不变量**而非死记工具 Schema。
+- **懒加载 `pyarrow` Parquet / RFT / 反事实 DPO 离线导出器**：
+  - 提供 `export_trajectories_parquet()`、`export_rft_dataset()`、`export_counterfactual_dpo_dataset()` 与 `export_rlvr_manifest_jsonl()`（直连 `verl`、`TRL` 等训练栈）；
+  - 内置代码 + SQL 双层 `eval_holdout` 防污染墙、默认单 Prompt 同外壳 DPO 数学护栏（跨上下文需显式 `allow_cross_prompt_pairs=True`）、声明式 `QualityFacetFilter` 筛选与 `HonestDataLedger` 诚实账本。
+
+---
+
+## 5. 跨三行业五类失败诊断与三尺迁移基准
 
 `benchmarks/cross_domain_model_diag.py` 跨 `knowledge_collab`、`software_eng` 与 `supply_chain` 合成 **36 道单因子反事实读写题**（每行业 12 题，全部 `100%` 变异击杀），并对每轮结果严格平账（`通过 + 失败 == 有效题`，`psycopg.Error`/`LLMError` 等基础设施异常严格剔除出模型得分）：
 
@@ -128,9 +192,4 @@ uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
       --max-usd 1.0
     ```
 
----
-
-## 4. 路径 A 下一步规划
-
-- **OpenEnv / MCP 标准化薄壳**：将 `LocalEnvSession` + `OverlayStoreAdapter` 封装为轻量异步 RLVR Gym 服务，零改动对接 `verl`、`TRL` 与外部 Agent 框架；
-- **`TrajectoryRecord` 离线数据工厂**：导出带 `split_tag` 防污染墙的标准 RFT 与成对反事实 DPO Parquet 数据集，并配合 `ToolShellRandomizer` 做工具外壳随机化，训练模型学会组织不变量而非死记工具名。
+在后训练迁移验证方面，`benchmarks/eval_cross_domain_transfer.py` 提供了**三尺跨行业迁移评测套件**（含安全/附带损伤 Pareto 否决、剔除设施异常的 `pass^k` 及通用能力对齐税核查）。

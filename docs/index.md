@@ -24,13 +24,13 @@ hide_title: true
 <div class="pgc-kpi-grid">
   <div class="pgc-kpi-card">
     <div class="pgc-kpi-value">0.35 s / $0</div>
-    <div class="pgc-kpi-label">Zero-Key Quickstart on PG 17</div>
-    <div class="pgc-kpi-sub"><code>quickstart_2min.py</code> · 20 orthogonal companies + 120 calibrated tasks in 8.86 s</div>
+    <div class="pgc-kpi-label">PyPI v0.1.1 · Zero-Key Quickstart</div>
+    <div class="pgc-kpi-sub"><code>pip install pgcompany</code> + <code>pgcompany-db-upgrade</code> · 20 companies in 8.86 s</div>
   </div>
   <div class="pgc-kpi-card pgc-kpi-emerald">
-    <div class="pgc-kpi-value">3 Industries · 30 Tools</div>
+    <div class="pgc-kpi-value">3 Industries · 446 Tests</div>
     <div class="pgc-kpi-label">Zero Kernel Edits to Extend</div>
-    <div class="pgc-kpi-sub">Knowledge Collab · Software Eng · Supply Chain via pluggable <code>DomainPack</code>s</div>
+    <div class="pgc-kpi-sub">Collab · SWE · Supply Chain (30 tools) + opt-in retrieval/pagination</div>
   </div>
   <div class="pgc-kpi-card">
     <div class="pgc-kpi-value">0.077 ms / 0 Drift</div>
@@ -39,13 +39,14 @@ hide_title: true
   </div>
   <div class="pgc-kpi-card pgc-kpi-emerald">
     <div class="pgc-kpi-value">110.4 steps/s · 0 B Copy</div>
-    <div class="pgc-kpi-label">Pooled UNLOGGED RLVR &amp; Fork</div>
-    <div class="pgc-kpi-sub">64 concurrent isolated rollouts · 0 <code>pg_class</code> bloat · 398 ms zero-copy fork</div>
+    <div class="pgc-kpi-label">OpenEnv/MCP · UNLOGGED Overlay</div>
+    <div class="pgc-kpi-sub">64 concurrent isolated rollouts · 0 <code>pg_class</code> bloat · Parquet RFT/DPO factory</div>
   </div>
 </div>
 
-[Get Started in 2 Minutes](getting-started/quickstart.md){ .md-button .md-button--primary }
+[Get Started (`pip install`)](getting-started/quickstart.md){ .md-button .md-button--primary }
 [Understand Bitemporal ACL](getting-started/concepts.md){ .md-button }
+[Task Authoring &amp; Facets](guides/task-authoring-and-facets.md){ .md-button }
 [Explore Benchmarks](benchmarks.md){ .md-button }
 
 ---
@@ -114,5 +115,5 @@ PostgreSQLCompany ships **one minimal shared core** (`pgcompany[core]`) and **tw
 
 </div>
 
-!!! info "Project Maturity"
-    The **shared deterministic core** (3 built-in industries, bitemporal ACL, hybrid retrieval, `EvidenceBundle`, zero-copy `fork_company()`, triple SQL Verifier), **Track A** procedural synthesis, cross-domain failure diagnostics, and **pre-allocated pooled `UNLOGGED` Overlay** (64-concurrency verified), plus the **Track B** multi-provider LLM layer, virtual-time scheduler, atomic bootstrap/continuation, restricted Director, and Dual-Lens Inspector are all implemented and CI-verified on live PostgreSQL 17. Thin OpenEnv/MCP adapters, `TrajectoryRecord` Parquet/DPO export, multi-path evaluation scorecards, and distributed platform scale-out are next on the [Roadmap](reference/cli-and-config.md#roadmap).
+!!! info "Project Maturity (`pgcompany v0.1.1` on PyPI · `446` CI Tests)"
+    **`pgcompany 0.1.1`** is live on [PyPI](https://pypi.org/project/pgcompany/) with wheel-packaged migrations (`pgcompany-db-upgrade`) and PEP 561 `py.typed`. The **shared deterministic core** (3 built-in industries, bitemporal ACL, hybrid retrieval, `EvidenceBundle`, zero-copy `fork_company()`, triple SQL Verifier), the **complete Track A RLVR stack** (procedural synthesis, 8-slot pooled `UNLOGGED` Overlay, pure-stdlib OpenEnv HTTP/WS & MCP `2025-06-18` Gym servers, opt-in `search_records` / `read_record_page` with honest `read_scope`, `ToolShellRandomizer`, Parquet RFT/DPO factory), and the **Track B** multi-provider LLM runtime, virtual-time scheduler, Director/Inspector, plus **Dual-Lens 4-path task authoring & non-blocking `QualityFacets`** are all implemented and CI-verified on live PostgreSQL 17 (**`446` tests**: `266` unit, `162` live PG 17 integration, `18` golden acceptance). See the [Roadmap](reference/cli-and-config.md#roadmap) for upcoming platform milestones.

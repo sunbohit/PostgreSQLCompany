@@ -75,6 +75,7 @@ plugins:
             Guides: 使用指南
             Track A — RLVR & Pooled Overlay: 路径 A：RLVR 与池化 Overlay
             Track B — Simulation & Control Plane: 路径 B：长周期仿真与控制面
+            Task Authoring & Quality Facets: 评测任务生成与质量刻面
             Benchmarks: 实证基准
             Reference: 参考文档
             Python API Reference: Python API 参考
@@ -145,6 +146,7 @@ nav:
   - Guides:
       - Track A — RLVR & Pooled Overlay: guides/rlvr-and-overlay.md
       - Track B — Simulation & Control Plane: guides/simulation-and-ops.md
+      - Task Authoring & Quality Facets: guides/task-authoring-and-facets.md
   - Benchmarks: benchmarks.md
   - Reference:
       - Python API Reference: reference/api.md

@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 424" width="960" height="424" role="img" aria-label="Grounded Evaluation Task Authoring: Dual-Lens Anti-Spoiler Isolation, 4 Generation Paths, Byte-Level Slot Rewrites, Joint TV Control, and Non-Blocking 4-Dim QualityFacets">
+  <defs>
+    <marker id="ta-arr-blue-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58A6FF"/>
+    </marker>
+    <marker id="ta-arr-em-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="ta-arr-red-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#F87171"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="423" rx="4" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="24" y="25" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">
+    Grounded Task Authoring &amp; QualityFacets — Hard Validity Decoupled from Soft Quality Preferences
+  </text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" fill="#8B949E">
+    <circle cx="634" cy="21" r="4" fill="#58A6FF"/>
+    <text x="643" y="24.5">Dual-Lens / Paths</text>
+    <circle cx="754" cy="21" r="4" fill="#F87171"/>
+    <text x="763" y="24.5">Hard Drop Gate</text>
+    <circle cx="856" cy="21" r="4" fill="#34D399"/>
+    <text x="865" y="24.5">Soft Filter Tags</text>
+  </g>
+  <line x1="24" y1="36" x2="936" y2="36" stroke="#21262D" stroke-width="1"/>
+
+  <!-- ==================== ROW 1: DUAL-LENS AUTHORING ==================== -->
+  <rect x="24" y="48" width="912" height="106" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="38" y="67" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">
+    1. Dual-Lens Read-Only Authoring Session (EvidenceAuthoringSession) — Physically Prevents God-View Spoilers
+  </text>
+
+  <!-- AskerLens -->
+  <rect x="38" y="77" width="286" height="66" rx="3" fill="#102038" stroke="#1F6FEB" stroke-width="1.1"/>
+  <text x="49" y="94" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.3" font-weight="700">AskerLens (observe(asker) only)</text>
+  <text x="49" y="109" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">• Sees ONLY asker's ACL/time slice (S, T)</text>
+  <text x="49" y="122" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">• Emits AskerInfoGapCard + drafts prompt</text>
+  <text x="49" y="135" fill="#F87171" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2" font-weight="600">• ZERO access to private/future answers</text>
+
+  <!-- Physical Wall divider -->
+  <line x1="340" y1="77" x2="340" y2="143" stroke="#F87171" stroke-width="1.6" stroke-dasharray="3 2"/>
+  <rect x="331" y="99" width="18" height="22" rx="2" fill="#2A1215" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="340" y="113.5" text-anchor="middle" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.5" font-weight="700">||</text>
+
+  <!-- SolverEvidenceLens -->
+  <rect x="356" y="77" width="310" height="66" rx="3" fill="#0D2B22" stroke="#059669" stroke-width="1.1"/>
+  <text x="367" y="94" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.3" font-weight="700">SolverEvidenceLens (Ground Truth Only)</text>
+  <text x="367" y="109" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">• Freezes hash-bound EvidenceBundle + receipts</text>
+  <text x="367" y="122" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3">• Lists solver open obligations &amp; write targets</text>
+  <text x="367" y="135" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2" font-weight="600">• Emits SQL assertions (never edits prompt)</text>
+
+  <!-- BoundedUserSimulator -->
+  <rect x="680" y="77" width="242" height="66" rx="3" fill="#2A1F0A" stroke="#B45309" stroke-width="1.1"/>
+  <text x="691" y="94" fill="#FBBF24" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.1" font-weight="700">BoundedUserSimulator</text>
+  <text x="691" y="109" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">• Accepts AskerInfoGapCard only</text>
+  <text x="691" y="122" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2">• Stable KV-cache system_prefix</text>
+  <text x="691" y="135" fill="#FBBF24" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.2" font-weight="600">• Cannot see TaskContract / oracle</text>
+
+  <!-- Down arrow Row 1 -> Row 2 -->
+  <line x1="480" y1="154" x2="480" y2="170" stroke="#58A6FF" stroke-width="1.6" marker-end="url(#ta-arr-blue-d)"/>
+
+  <!-- ==================== ROW 2: FOUR GENERATION PATHS ==================== -->
+  <rect x="24" y="174" width="912" height="104" rx="4" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="38" y="193" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">
+    2. Four Generation Paths + Stateless Multi-Worker Sharding (FOR UPDATE SKIP LOCKED + input_sha256 Guard)
+  </text>
+
+  <!-- Path 1 -->
+  <rect x="38" y="203" width="210" height="64" rx="3" fill="#0D1117" stroke="#1F6FEB" stroke-width="1.1"/>
+  <text x="48" y="219" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">Path 1: Goal-Driven</text>
+  <text x="48" y="234" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Targeted capability &amp; ACL/time</text>
+  <text x="48" y="246" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Native empty-seed negative slices</text>
+  <text x="48" y="258" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Anti-meta-fallback regex guard</text>
+
+  <!-- Path 2 -->
+  <rect x="258" y="203" width="214" height="64" rx="3" fill="#0D1117" stroke="#1F6FEB" stroke-width="1.1"/>
+  <text x="268" y="219" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">Path 2: Distribution TV</text>
+  <text x="268" y="234" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Marginal + Pairwise Joint TV</text>
+  <text x="268" y="246" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">TV = 0.5 * sum(|P - Q|)</text>
+  <text x="268" y="258" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Honest short delivery (0 fudge)</text>
+
+  <!-- Path 3 -->
+  <rect x="482" y="203" width="216" height="64" rx="3" fill="#0D1117" stroke="#1F6FEB" stroke-width="1.1"/>
+  <text x="492" y="219" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">Path 3: Byte Slot Rewrite</text>
+  <text x="492" y="234" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">exact_verbatim / slot_constrained</text>
+  <text x="492" y="246" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">O(N*L) memoized UTF-8 byte check</text>
+  <text x="492" y="258" fill="#F87171" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">0 edits to dates/negations/not</text>
+
+  <!-- Path 4 -->
+  <rect x="708" y="203" width="214" height="64" rx="3" fill="#0D1117" stroke="#1F6FEB" stroke-width="1.1"/>
+  <text x="718" y="219" fill="#58A6FF" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9" font-weight="700">Path 4: Evidence Graph</text>
+  <text x="718" y="234" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Version chains · Edge propagation</text>
+  <text x="718" y="246" fill="#8B949E" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Cross-carrier diversity floor</text>
+  <text x="718" y="258" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.1">Homonym distractors + citations</text>
+
+  <!-- Down arrows Row 2 -> Row 3 -->
+  <line x1="166" y1="278" x2="166" y2="294" stroke="#F87171" stroke-width="1.6" marker-end="url(#ta-arr-red-d)"/>
+  <line x1="636" y1="278" x2="636" y2="294" stroke="#34D399" stroke-width="1.6" marker-end="url(#ta-arr-em-d)"/>
+
+  <!-- ==================== ROW 3: HARD GATE vs SOFT QUALITY FACETS ==================== -->
+  <!-- Left: Hard Validity Gate -->
+  <rect x="24" y="298" width="286" height="110" rx="4" fill="#2A1215" stroke="#7F1D1D" stroke-width="1.2"/>
+  <rect x="24" y="298" width="286" height="24" rx="4" fill="#B91C1C"/>
+  <text x="167" y="314" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
+    Hard Validity Gate (Blocking — Drops Bad Tasks)
+  </text>
+  <text x="36" y="339" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.4">• audit_asker_knowledge() == PASS (0 spoiler)</text>
+  <text x="36" y="355" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.4">• Non-slot UTF-8 byte fidelity == 100%</text>
+  <text x="36" y="371" fill="#FCA5A5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.4">• SQLTaskVerifier mutation kill_rate == 1.0</text>
+  <text x="36" y="388" fill="#F87171" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.3" font-weight="600">→ Fails here? Dropped &amp; logged in funnel.</text>
+
+  <!-- Right: Non-Blocking 4-Dim QualityFacets -->
+  <rect x="326" y="298" width="610" height="110" rx="4" fill="#0D2B22" stroke="#059669" stroke-width="1.2"/>
+  <rect x="326" y="298" width="610" height="24" rx="4" fill="#047857"/>
+  <text x="631" y="314" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700">
+    Non-Blocking 4-Dim QualityFacets (Persisted as Versioned Tags — Filter at Export, Never Silently Deleted)
+  </text>
+
+  <rect x="338" y="330" width="138" height="68" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="346" y="345" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6" font-weight="700">1. Grounding ($0)</text>
+  <text x="346" y="359" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">hop_count · carriers</text>
+  <text x="346" y="371" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">requires_pagination</text>
+  <text x="346" y="383" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">evidence_cluster_id</text>
+
+  <rect x="484" y="330" width="146" height="68" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="492" y="345" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6" font-weight="700">2. Shortcut Probe</text>
+  <text x="492" y="359" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">Blind no-tool probe</text>
+  <text x="492" y="371" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9" font-weight="600">Paired twin re-eval</text>
+  <text x="492" y="383" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">0 false refusal kills</text>
+
+  <rect x="638" y="330" width="138" height="68" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="646" y="345" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6" font-weight="700">3. Blind Realism</text>
+  <text x="646" y="359" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">RealismBlindInput</text>
+  <text x="646" y="371" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">0 path/answer leaks</text>
+  <text x="646" y="383" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">low/medium/high band</text>
+
+  <rect x="784" y="330" width="140" height="68" rx="3" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="792" y="345" fill="#34D399" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="8.6" font-weight="700">4. Balance &amp; Twin</text>
+  <text x="792" y="359" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">mutation_kill_rate</text>
+  <text x="792" y="371" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">has_counterfactual_twin</text>
+  <text x="792" y="383" fill="#C9D1D9" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="7.9">pass1_band + history</text>
+</svg>
