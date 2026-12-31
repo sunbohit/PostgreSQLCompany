@@ -38,6 +38,10 @@ description: 深入理解四层事实分离、双时态权限 (S, T) 先切片�
 
 ### 命题 1 — `O(1)` 行级先切片再鉴权（Slice-then-Authorize）
 
+一次读取由 $(c, p, S, T, \pi)$ 确定：公司、员工身份、快照序号、业务可见时刻和策略版本 `policy_version`。常数时间指**每行的版本判断**，不是整条查询的耗时。
+
+在 [Meridian 验收案例](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/acceptance/test_golden_tasks.py)中，Maya 在 13:00 读过草稿。14:00 发布的新版只允许 Priya 和 Helena 查看，`strict_revoke` 同时使 Maya 的记忆引用失效。14:30 查询时，若先按权限过滤再选版本，就会错误返回旧草稿。对照测试还会判定以 Priya 身份拒答的智能体失败。
+
 触发器 `trg_entity_versions_monotonic` 保证同一实体的递增版本 $v_i < v_{i+1}$ 满足单调不变量：
 
 $$s_i < s_{i+1} \;\land\; t_{\text{avail},i} \le t_{\text{avail},i+1}$$
@@ -49,7 +53,9 @@ $$s_i \le S \;\land\; t_{\text{avail},i} \le T \;\land\; \bigl(s_i^{\mathrm{sup}
 在同一 `WHERE` 中直接追加紧凑 `INT4[]` 权限交集（`acl_tokens && principal_tokens`，走 `intarray` `gin__int_ops` 索引），在数学上 **100% 等价于“先按 `(S, T)` 锁版本、再对该版本鉴权”**——彻底消灭 `DISTINCT ON` 全历史排序与撤权回退旧版漏洞。
 
 ```sql
-SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.body_text
+SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
+       ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
+       ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
   FROM entity_versions ev
  WHERE ev.company_id = %s
    AND ev.commit_seq <= %s

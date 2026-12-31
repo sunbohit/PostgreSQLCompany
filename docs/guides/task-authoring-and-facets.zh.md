@@ -5,6 +5,8 @@ description: 双透镜防剧透出题、四条任务生成路径、UTF-8 字节�
 
 # 证据扎根的评测任务生成与质量刻面
 
+本页适用于 **`main` 源码版**。PyPI 0.1.1 可以[程序化合成任务](rlvr-and-overlay.md)，但不包含下述出题流水线和成绩单。
+
 评测集建设最常踩进两个极端：要么**上帝视角 LLM 出题悄悄剧透答案、自由改写丢掉否定词**，要么**靠一刀切的硬门槛乱删题，把本来合法的题目洗没了**。PostgreSQLCompany 的评测任务生成管线将**“硬合法性红线”**与**“软质量刻面偏好”**彻底解耦，兼顾零剧透、精确分布与可复核筛选。
 
 ![证据扎根的评测任务生成与非阻断四维质量刻面架构](../assets/images/task-authoring-facets-light.svg#only-light)
@@ -158,3 +160,13 @@ assert res.rewritten_text == "请确认 Project Helios 的预算上限在 2026-0
 - **丢锁防残与兄弟行立即释放**：若 `batch_size > 1` 期间中途丢失租约（`TaskCaseClaimLostError`），`release_specific_claims()` 立即释放本批未执行的剩余兄弟行租约，零僵尸滞留；
 - **输入指纹防混版**：每条任务强绑定 `input_sha256`（含外置 `.md` Prompt 的 `template_sha256`），配置或 Prompt 变更时默认抛 `InputFingerprintMismatchError` 拒载，除非显式 `reset`；
 - **孪生回填与诚实淘汰漏斗**：`backfill_counterfactual_twins_and_paired_shortcuts()` 幂等回填反事实孪生标记并执行成对盲答重评，`build_elimination_funnel()` 输出完整可追溯的 `SuiteEliminationFunnelReport`。
+
+## 5. 如何读成绩单，避免遗漏未验证的试验 {#scorecards}
+
+`ScorecardRecord` 把五个问题分开记录：题目是否有效（`task_validity`）、是否执行（`execution_status`）、能否验证（`verification_status`）、结果是否通过（`outcome_verdict`）、能否发布（`release_status`）。
+
+`build_stratified_scorecard()` 同时报告**有效且已验证的试验通过率**与**全部请求中有效通过的占比**，并列出排除项。例如请求 10 次，其中 8 次有效且可验证，6 次通过，两个比例分别为 75% 和 60%。设施故障、未运行和回答缺失不算模型答错。缺失的原始回答标为 `unverified_answer`，不能用参考答案补齐。
+
+同一场景下，若 `n` 次有效且已验证的试验中有 `c` 次通过，`pass@k` 估计 **k 次至少一次成功**的概率 `1 − C(n−c,k)/C(n,k)`；`pass^k` 估计 **k 次全部成功**的概率 `C(c,k)/C(n,k)`。可用试验不足 `k` 次时报告 `None`。按质量刻面筛选时须同时披露条件和排除比例。
+
+无效题被判通过会阻止发布，已批准的内容被修改后原审批指纹失效。**离线语义复核**会隐藏模型名称，交换 A/B 顺序评判并用黄金集校准。两次判断不一致则送审；印象分再高也不能抵消关键命题失败。语义裁判不参与在线 RLVR 奖励计算。

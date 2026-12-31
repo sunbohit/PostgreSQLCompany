@@ -20,6 +20,7 @@
   --md-accent-fg-color: #58a6ff;
   --md-default-bg-color: #0d1117;
   --md-default-fg-color: #e6edf3;
+  --md-typeset-a-color: var(--pgc-blue);
   --pgc-surface: #161b22;
   --pgc-border: #30363d;
   --pgc-emerald: #34d399;
@@ -42,9 +43,52 @@
   display: none !important;
 }
 
-.pgc-hero-banner img {
-  margin-top: 0 !important;
-  margin-bottom: 1.25rem !important;
+.md-typeset:has(> .pgc-hero-banner) {
+  max-width: min(36rem, 100% - 1.6rem);
+  margin-inline: auto;
+}
+
+.md-typeset:has(> .pgc-hero-banner) .md-typeset__table {
+  display: block;
+}
+
+.md-typeset:has(> .pgc-hero-banner) table:not([class]) {
+  display: table;
+  width: 100%;
+}
+
+.pgc-hero-banner h1 {
+  margin: 0.55rem 0;
+  color: var(--md-default-fg-color);
+  font-size: clamp(1.2rem, 3vw, 1.4rem);
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+.pgc-hero-banner p,
+.pgc-hero-banner .highlight {
+  margin: 0.6rem 0;
+}
+
+.md-typeset .pgc-hero-banner img {
+  display: block;
+  margin: 0;
+}
+
+.pgc-hero-banner .pgc-caption {
+  text-wrap: balance;
+}
+
+.pgc-hero-banner .md-button {
+  padding-inline: 0.6rem;
+  margin: 0 0.2rem 0.3rem 0;
+}
+
+[data-md-color-scheme="slate"] .pgc-hero-banner .md-button {
+  --md-primary-fg-color: var(--pgc-blue);
+  --md-primary-bg-color: var(--md-default-bg-color);
+  --md-accent-fg-color: var(--md-default-fg-color);
+  --md-accent-bg-color: var(--md-default-bg-color);
 }
 
 /* Editorial KPI Metric Strip — always balanced 4x1, 2x2, or 1x4 (never 3+1 orphan) */

@@ -5,7 +5,7 @@ description: Auto-generated typed API documentation for PostgreSQLCompany's publ
 
 # Python API Reference
 
-All signatures and docstrings below are generated automatically from `src/pgcompany/` (`mypy --strict`, zero `# type: ignore`).
+These signatures come from `main`, not the latest wheel. Check the [release comparison](cli-and-config.md#roadmap) before using source-only features with PyPI 0.1.1.
 
 ---
 
@@ -93,6 +93,14 @@ All signatures and docstrings below are generated automatically from `src/pgcomp
 
 ::: pgcompany.evaluation.quality_facets.evaluate_paired_blind_shortcut_resistance
 
+## Scorecards, reliability and offline calibration (`main`)
+
+::: pgcompany.evaluation.scorecard.build_stratified_scorecard
+
+::: pgcompany.evaluation.reliability.compute_reliability_report
+
+::: pgcompany.evaluation.judge_calibration.calibrate_judge_on_golden_set
+
 ---
 
 ## Multi-Provider LLM Transport (`pgcompany.llm`)
@@ -106,3 +114,11 @@ All signatures and docstrings below are generated automatically from `src/pgcomp
 ::: pgcompany.operations.Director
 
 ::: pgcompany.operations.explain_visibility_gap
+
+## Company creation, simulation and health (`main`)
+
+::: pgcompany.simulation.facade.create_company
+
+::: pgcompany.simulation.facade.run_company_simulation
+
+::: pgcompany.evaluation.health_report.generate_company_health_report

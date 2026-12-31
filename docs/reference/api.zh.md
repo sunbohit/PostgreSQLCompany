@@ -5,7 +5,7 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 
 # Python API 参考
 
-以下全部类型签名与文档说明由 `src/pgcompany/`（`mypy --strict` 零 `# type: ignore`）源码自动解析生成。
+以下签名来自 `main`，不代表当前 wheel。使用 PyPI 0.1.1 时，请先查看[版本对照表](cli-and-config.md#roadmap)，确认哪些功能仅在源码版提供。
 
 ---
 
@@ -93,6 +93,14 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 
 ::: pgcompany.evaluation.quality_facets.evaluate_paired_blind_shortcut_resistance
 
+## 成绩单、可靠性与离线裁判校准（`main`）
+
+::: pgcompany.evaluation.scorecard.build_stratified_scorecard
+
+::: pgcompany.evaluation.reliability.compute_reliability_report
+
+::: pgcompany.evaluation.judge_calibration.calibrate_judge_on_golden_set
+
 ---
 
 ## 多厂商 LLM 传输层（`pgcompany.llm`）
@@ -106,3 +114,11 @@ description: 由 src/pgcompany/ 强类型源码自动生成的 PostgreSQLCompany
 ::: pgcompany.operations.Director
 
 ::: pgcompany.operations.explain_visibility_gap
+
+## 创建公司、运行模拟与体检（`main`）
+
+::: pgcompany.simulation.facade.create_company
+
+::: pgcompany.simulation.facade.run_company_simulation
+
+::: pgcompany.evaluation.health_report.generate_company_health_report

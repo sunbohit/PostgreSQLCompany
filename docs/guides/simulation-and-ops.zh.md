@@ -46,10 +46,38 @@ description: 使用 pgcompany[llm]、离散事件虚拟时间、三层记忆、�
 
 ## 3. 原子五步初始化与零拷贝跨季续写
 
-- **原子 `bootstrap_company()`**：校验强类型 `CompanyBootstrapSpec`（可由 6 轴 LHS 采样器 `sample_enterprise_structures()` 生成，也可由自然语言编译得到），上线前核验岗位负荷算术，一次性原子写入 `tick-0` 完整企业底座；
+- **原子 `bootstrap_company()`**：校验 `CompanyBootstrapSpec` 与岗位负荷，在同一事务中写入 `tick-0` 初始状态；
 - **零拷贝 `continue_company()`**：以零拷贝分叉方式把冻结企业无损续写到下一季度（Q1 → Q2 → Q3，`0 B` CAS 复制），按 `ContinuationDelta` 施加新员工入职、员工离职（原子撤权清空 `@internal` + 失效记忆，同时保全其离职前 Q1 历史回溯）、汇报线调整与新项目，继承未决 `obligations`，并确保父季度历史 **100% 不可篡改**。
 
 ---
+
+### 创建并运行公司（仅 `main`） {#create-company}
+
+先按[源码安装指南](../getting-started/quickstart.md)初始化 PostgreSQL。PyPI 0.1.1 已有底层初始化和续跑接口，但没有下述高阶接口或 `pgcompany-create` 命令。
+
+[命令行工具](../reference/cli-and-config.md#pgcompany-create)有三种模式：`light` 合成一家公司，`bootstrap` 建立初始状态，`simulate` 还会推进虚拟时钟。后两种模式可以使用显式参数，或传入经校验的 YAML/JSON 规格。配置入口是命令行和 Python，不是自然语言输入框或网页控制台。
+
+```bash
+uv run pgcompany-create --mode simulate --days 2 --freeze-snapshot --json
+```
+
+使用 Python 时，创建公司传入数据库连接，调度时传入**获取连接的函数**。以下示例采用 Compose 默认配置：
+
+```python
+from psycopg_pool import ConnectionPool
+from pgcompany.contracts import DatabaseConfig
+from pgcompany.simulation.facade import create_company, run_company_simulation
+
+with ConnectionPool(DatabaseConfig().pooled_dsn) as pool:
+    with pool.connection() as conn:
+        boot = create_company(conn, actors=4, days=2, seed="readme-demo")
+    run = run_company_simulation(
+        pool.connection, company_id=boot.company_id, freeze_snapshot=True
+    )
+    print(run.company_id, run.split_tag, run.frozen_snapshot)
+```
+
+两种方式都会在库中保留公司。默认决策器不调用模型。快照只记录历史时点，设置 `mark_finished=True` 才会将公司转为只读终态。默认的 `eval_holdout` 数据不得用于训练；训练实验应另建 `train` 公司。
 
 ## 4. 受限实验控制面（Director）与双透镜只读透视器（Inspector）
 
@@ -73,14 +101,39 @@ description: 使用 pgcompany[llm]、离散事件虚拟时间、三层记忆、�
 ```python
 from pgcompany.operations import explain_visibility_gap, inspect_principal_slice
 
-# 纯只读 SQL 解释为什么 Maya 在 (seq=10, 14:30) 看不到 doc:budget_cap
+# 使用 Meridian 案例的公司 ID 和 14:30 UTC 的评测时刻。
 gap = explain_visibility_gap(
     conn,
     company_id=company_id,
     principal_id="actor:maya",
-    entity_id="doc:budget_cap",
+    entity_id="doc:meridian_budget_cap",
     snapshot_seq=10,
     as_of=t_eval,
 )
 print(gap.reason, gap.explanation)
 ```
+
+## 5. 这家公司适合用来评测吗？（仅 `main`） {#health}
+
+接上面的建企 Python 示例，单独检查**模拟公司的质量**。这份报告不给智能体打分：
+
+```python
+import psycopg
+from pgcompany.evaluation.health_report import generate_company_health_report
+
+with psycopg.connect(DatabaseConfig().pooled_dsn) as conn:
+    report = generate_company_health_report(conn, company_id=run.company_id)
+print(report.format_markdown())
+```
+
+`FiveDimHealthReport` 分五个维度列出 20 项指标，不合成总分。每项指标都说明统计对象、时间窗、分子、分母、排除项及测量版本。
+
+| 维度 | 检查示例 |
+|---|---|
+| 结构健康 | 汇报关系是否成环？权限与版本是否一致？ |
+| 过程因果 | 任务真的卡住了，还是下一位审批人已经下班？ |
+| 行为真实性 | 员工是否反复执行没有进展的动作？ |
+| 材料可用性 | 记录是否有实质内容？内容是否随时间修订？ |
+| 任务供给 | 已验证任务由多少个独立的证据簇支撑？ |
+
+另列五项 RLVR 就绪度指标：长文档、多版本或未来记录、撤权与离职、未完成的非常规写入任务、干扰实体密度。所有 SQL 查询使用同一个只读快照。可选的行为分类在**事务结束后**运行。只有测量版本相同的结果才能比较趋势；缺失的分类不能算作负例。

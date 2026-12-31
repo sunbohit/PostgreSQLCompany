@@ -11,7 +11,9 @@ Adding both **`software_eng`** and **`supply_chain`** on top of `knowledge_colla
 
 ---
 
-## 1. Three Built-in Domain Packs (30 Semantic Tools)
+## 1. Three built-in domain packs
+
+The packs define **18 entity types** and register **30 business tools** (14 + 9 + 7). `read_record` appears in all three, so there are 28 distinct names. The [optional session tools](../guides/rlvr-and-overlay.md#session-retrieval) are counted separately.
 
 | Domain Pack | Entity Types | Business Semantic Tools | Enforced Domain Invariants |
 |---|---|---|---|

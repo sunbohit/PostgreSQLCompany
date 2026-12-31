@@ -18,35 +18,15 @@ PostgreSQLCompany enforces fail-closed Pydantic v2 configuration (`extra="forbid
 
 ### `pgcompany-db-upgrade`
 
-Initializes, inspects, or upgrades a PostgreSQL 17 database using the Alembic migrations bundled directly inside the `pgcompany` wheel (**zero `git clone` required**):
+PyPI 0.1.1 bundles the migrations. This CLI manages the **schema**; it does not install PostgreSQL, create roles or start a server. See [database prerequisites](../getting-started/quickstart.md). With the repository's local Compose defaults:
 
 ```bash
-# Upgrade target PostgreSQL 17 database to the latest packaged head
-pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
-
-# Or read database.direct_dsn from a YAML config file
-pgcompany-db-upgrade --config configs/local.example.yaml
-
-# Inspect current DB revision or packaged heads (offline)
-pgcompany-db-upgrade current --dsn "postgresql://..."
-pgcompany-db-upgrade heads --verbose
-
-# Revert cleanly (e.g. one step back or back to base)
-pgcompany-db-upgrade downgrade -1 --dsn "postgresql://..."
+pgcompany-db-upgrade heads --verbose  # Offline: inspect the packaged migrations
+pgcompany-db-upgrade                 # Apply up to the packaged head
+pgcompany-db-upgrade current         # Inspect the database revision
 ```
 
-### `pgcompany-db-upgrade`
-
-Initializes, inspects, or migrates a PostgreSQL 17 database using the Alembic scripts bundled inside the `pgcompany` wheel (no `git clone` required):
-
-```bash
-# Upgrade PostgreSQL 17 schema to the latest packaged revision (head)
-pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
-
-# Inspect packaged head revision (offline) or current DB revision
-pgcompany-db-upgrade heads
-pgcompany-db-upgrade current --config configs/local.example.yaml
-```
+For another development database, set `PGCOMPANY_ALEMBIC_DSN` to its direct admin DSN, or supply **one** of `--dsn` and `--config`. The latter reads `database.direct_dsn` from a local YAML file. `downgrade -1` reverts one migration and may drop data.
 
 ### `pgcompany-config-migrate`
 
@@ -70,9 +50,9 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
-### `pgcompany-create`
+### `pgcompany-create` {#pgcompany-create}
 
-Pure-stdlib thin CLI & high-level Python facade (`pgcompany.simulation.facade.create_company` / `run_company_simulation`) for one-command light synthesis, atomic `tick-0` bootstrapping, virtual-time simulation, and logical snapshot freezing — zero extra core dependencies and fail-closed `split_tag='eval_holdout'` defaults:
+**Source only, not in PyPI 0.1.1.** Use an activated environment installed from `main`, or prefix each command with `uv run` in the checkout. The [Python equivalents](../guides/simulation-and-ops.md#create-company) are `create_company()` and `run_company_simulation()`. The default split is `eval_holdout`, excluded from training.
 
 ```bash
 # 1. $0 light company synthesis (JSON output for scripting)
@@ -86,7 +66,7 @@ pgcompany-create --mode bootstrap --spec path/to/company_spec.yaml --json
 pgcompany-create --mode simulate --domain-pack supply_chain --days 2 \
   --freeze-snapshot --snapshot-kind daily --mark-finished --json
 
-# 4. Live LLM simulation (requires pip install 'pgcompany[llm]', --confirm-live, and explicit caps;
+# 4. Live LLM simulation (install the llm extra from source; requires --confirm-live and caps;
 #    inherits database.pooled_dsn from --llm-config when --dsn/--config are omitted)
 pgcompany-create --mode simulate \
   --days 2 \
@@ -127,17 +107,22 @@ uv run mkdocs serve
 
 ---
 
-## 4. Public Roadmap {#roadmap}
+## 4. Release comparison and roadmap {#roadmap}
+
+[PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/) includes the first three commands above. A `main` row describes a later source change, not an upgrade obtained by adding an extra to that wheel.
 
 | Track / Component | Status | Highlights |
 |---|---|---|
 | **Shared Core: Bitemporal ACL, Commit & CAS** | **Implemented** | 28 core tables + 12 pooled `UNLOGGED` overlay tables (96 leaf partitions), 5 trigger groups, 5-in-1 ACID commit, `current_epoch` fencing, `tstzrange` GiST exclusion, `O(1)` `observe()`, SHA-256 CAS, packaged `pgcompany-db-upgrade` CLI (`v0.1.1` on PyPI) |
-| **Shared Core: Domain Packs, Retrieval & SQL Verifier** | **Implemented** | `knowledge_collab` (14 tools), `software_eng` (9 tools), `supply_chain` (7 tools), visible-set BM25 + `pgvector` HNSW, Overlay-aware `read_record_page()` + opt-in `search_records` / `read_record_page` (`enable_retrieval_tools=True`), `EvidenceBundle`, `fork_company()`, triple `SQLTaskVerifier` + mutation proof |
+| **Shared Core: Domain Packs, Retrieval & SQL Verifier** | **0.1.1** | `knowledge_collab` (14 tools), `software_eng` (9 tools), `supply_chain` (7 tools), visible-set BM25 + `pgvector` HNSW, base `read_record_page()`, `EvidenceBundle`, `fork_company()`, triple `SQLTaskVerifier` + mutation proof |
 | **Track A: Synthesis, Diagnostics & Pooled Overlay** | **Implemented** | `quickstart_2min.py`, 6-axis LHS procedural synth (`20` companies in `8.86 s`), `extract_rl_tasks_from_company()`, 5-category 36-task diagnostics, 8-slot `UNLOGGED` Overlay (`110.4 steps/s` @ 64 concurrency) |
 | **Track B: LLM Layer, Virtual Time, Director & Inspector** | **Implemented** | `pgcompany[llm]` (`httpx`-only 5 dialects), `LLMDecisionAdapter`, 3-tier memory, off-PG zstd `log_segments`, `DiscreteEventScheduler`, 3-phase `DecisionBarrier`, `bootstrap_company()`, `continue_company()`, restricted `Director`, Dual-Lens `Inspector` |
-| **Track A: OpenEnv / MCP & Trajectory Factory** | **Implemented** | Pure-stdlib OpenEnv HTTP/WS (`POST /read_page`, `WS read_page`) & MCP `2025-06-18` (`env_read_page`) Gym servers over pooled Overlay with `SplitTagFirewall`, `ToolShellRandomizer`, lazy-`pyarrow` Parquet + strict RFT / single-prompt Counterfactual DPO / `verl`・`TRL`・`OpenRLHF` manifest factory, and 3-ruler transfer benchmark |
-| **Track B: Grounded Task Authoring, Scorecards & Calibration** | **Implemented** | Dual-Lens `EvidenceAuthoringSession` (`AskerLens` / `SolverEvidenceLens`), `BoundedUserSimulator`, 4 generation paths (goal, marginal + pairwise joint TV distribution, UTF-8 byte-level slot rewrite, evidence-graph mining), non-blocking 4-dim `QualityFacets` + paired blind probe, `FOR UPDATE SKIP LOCKED` worker sharding, plus 5-field stratified `pass^k`/`pass@k` scorecards & anti-bias judge calibration |
-| **Track B: CLI Facade, Health & Distributed Scale** | **Planned** | `pgcompany-create` thin CLI & Python facade (`create_company` / `run_company_simulation`), 5-dim health reports, `COPY BINARY` ETL & Enterprise Archive Zoo, dual-lane `SKIP LOCKED`, Prefix-Cache gateway, Pilot Light DR |
+| **Track A: OpenEnv / MCP & trajectories** | **0.1.1** | HTTP/WS and MCP `2025-06-18`, `SplitTagFirewall`, `ToolShellRandomizer`, Parquet, RFT, DPO and training manifests for `verl`, `TRL` and `OpenRLHF` |
+| **Session tools** | **`main`** | [Opt-in search and paging](../guides/rlvr-and-overlay.md#session-retrieval) on base and overlay records, OpenEnv `POST /read_page` and WS `read_page`, MCP `env_read_page` |
+| **Task generation and evaluation** | **`main`** | [Four authoring paths](../guides/task-authoring-and-facets.md), separate asker and solver views, `QualityFacets`, resumable workers, [five-field scorecards and calibrated offline judges](../guides/task-authoring-and-facets.md#scorecards) |
+| **Creation and health** | **`main`** | `pgcompany-create`, `create_company()`, `run_company_simulation()` and [five-dimensional health reports](../guides/simulation-and-ops.md#health) |
+| **Import** | **`main`** | Binary bulk copy, archive restoration and resumable corpus import |
+| **Distributed scale** | **Planned** | Dual-lane queues, prefix-cache gateway and failover drills |
 
 ---
 

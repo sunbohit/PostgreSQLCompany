@@ -38,6 +38,10 @@ In temporal database theory, **bitemporal** means tracking every fact along **tw
 
 ### Proposition 1 — `O(1)` Row-Level Slice-then-Authorize
 
+A read is anchored to $(c, p, S, T, \pi)$: company, principal, snapshot sequence, business visibility time and `policy_version`. The constant-time claim concerns the version predicate **per row**, not the whole query.
+
+In [Project Meridian](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/acceptance/test_golden_tasks.py), Maya reads the draft at 13:00. At 14:00 a new version restricts access to Priya and Helena, and `strict_revoke` invalidates Maya's stored reference. At 14:30, filtering by ACL before resolving the version would incorrectly reveal the draft. The paired test also fails an agent that refuses to answer as Priya.
+
 Database trigger `trg_entity_versions_monotonic` guarantees that successive versions $v_i < v_{i+1}$ of the same entity satisfy:
 
 $$s_i < s_{i+1} \;\land\; t_{\text{avail},i} \le t_{\text{avail},i+1}$$
@@ -49,7 +53,9 @@ $$s_i \le S \;\land\; t_{\text{avail},i} \le T \;\land\; \bigl(s_i^{\mathrm{sup}
 Conjoining this pure row-level predicate with compact `INT4[]` ACL overlap (`acl_tokens && principal_tokens`, indexed via `intarray` `gin__int_ops`) is mathematically equivalent to locking the latest version at $(S, T)$ **first** and checking authorization **second** — with **zero `DISTINCT ON` sorts** and **zero revocation fallback**.
 
 ```sql
-SELECT ev.entity_id, ev.version, ev.entity_type, ev.title, ev.body_text
+SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
+       ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
+       ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
   FROM entity_versions ev
  WHERE ev.company_id = %s
    AND ev.commit_seq <= %s

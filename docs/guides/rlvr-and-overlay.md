@@ -18,7 +18,9 @@ description: Synthesize orthogonal multi-industry companies at $0, extract calib
 Instead of burning hundreds of dollars generating homogeneous synthetic companies, `pgcompany.env_adapters` combines a **6-axis stratified Latin Hypercube structure sampler** with deterministic industry templates:
 
 - Synthesizes **`20` orthogonal companies** across `knowledge_collab`, `software_eng`, and `supply_chain` — plus 5-check read-only structural closure audits and **`120` mutation-calibrated counterfactual tasks** — in **`8.86 s` at `$0`** on PostgreSQL 17.
-- Every task is paired by single-factor counterfactuals (e.g., authorized vs. revoked ACL, early vs. post-release time cutoff) so blind guessing or always-refusing scores **`0%`** on paired checks.
+- The permission and timing pairs change one factor at a time. An agent that always refuses cannot pass both sides of a pair.
+
+Use an open application connection `conn` as in the [Python walkthrough](../getting-started/quickstart.md). The batch below creates training companies; keep them separate from evaluation data.
 
 ```python
 from pgcompany.env_adapters import (
@@ -35,8 +37,8 @@ companies = synthesize_light_companies(
 batch = build_counterfactual_tasks_for_batch(companies)
 assert all(t.mutation_report.kill_rate == 1.0 for t in batch.tasks)
 
-# 2. Or scan ANY existing frozen PG company (e.g., evolved by Track B) in pure read-only SQL
-#    to mine paired ACL, temporal-boundary, and constrained-write tasks automatically
+# 2. Extract more tasks from an existing snapshot, here the first company.
+company = companies[0]
 extracted = extract_rl_tasks_from_company(
     conn, company.company_id, snapshot_seq=company.anchors.late_seq
 )
@@ -52,7 +54,7 @@ Naive database-backed RL environments either run `CREATE DATABASE ... TEMPLATE` 
 
 - **Zero dynamic DDL (`pg_class_delta = 0`)**: 12 overlay tables (`branch_entity_versions`, `branch_search_chunks`, `branch_obligations`, `branch_resource_reservations`, `branch_group_memberships`, etc.) are pre-partitioned by `LIST (slot_id)` across **8 slots (96 `UNLOGGED` leaf tables)**.
 - **Transparent `base ⊕ branch_delta` merge**: `observe()`, `PgHybridRetriever`, `execute_tool()`, `LocalEnvSession.reset(..., branch=...)`, and `SQLTaskVerifier` all seamlessly overlay branch writes, logical delete tombstones, ACL downgrades, dynamic group removals, and per-slot `tstzrange` GiST reservation checks onto an **immutable frozen base company** — with **0 lines changed** in `domains/`.
-- **O(1) slot recycling**: Once a batch finishes, `pgcompany_truncate_overlay_slot(slot_id)` reclaims all 12 leaf tables for that slot in **`<= 44.2 ms`** without blocking active rollouts on other slots (and refuses to truncate slots holding active branches).
+- **Slot recycling**: Once a batch finishes, `pgcompany_truncate_overlay_slot(slot_id)` reclaims all 12 leaf tables for that slot (worst observed **`44.24 ms`**). It refuses to truncate a slot with active branches.
 
 ```python
 from pgcompany.agents.env_session import LocalEnvSession
@@ -92,15 +94,17 @@ Run the 64-concurrency rollout benchmark yourself on local PG 17:
 uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
 ```
 
-!!! success "Measured 64-Concurrency SLA (5 Rounds × 64 = 320 Rollouts)"
-    - **320 / 320** concurrent episodes passed triple `SQLTaskVerifier`
+!!! success "Single-host benchmark (5 rounds × 64 = 320 rollouts)"
+    - **320 / 320** episodes passed `SQLTaskVerifier`. The benchmark ran 64 concurrent branches, not 64 physical slots.
     - **110.4 steps/s** zero-think-time burst throughput (**`9.05 ms/step`** amortized) · **`23.05 ms`** uncontended hot step p50 *(in real RL rollouts, multi-second LLM calls naturally stagger DB queries; saturating a 24-connection pool with 64 zero-think threads incurs higher queueing latency)*
     - **`44.24 ms`** worst-case O(1) slot `TRUNCATE`
     - **`pg_class_delta = 0`** · **`0` bytes changed** on the frozen base company · **`0` `idle in transaction`**
 
 ---
 
-## 3. Opt-In Session Retrieval & Long-Document Pagination (`enable_retrieval_tools=True`)
+## 3. Opt-In Session Retrieval & Long-Document Pagination (`enable_retrieval_tools=True`) {#session-retrieval}
+
+**`main` only.** PyPI 0.1.1 has the base record reader and hybrid retriever. The session flag, overlay-aware paging, OpenEnv `read_page` and MCP `env_read_page` were added after that release.
 
 By default, `LocalEnvSession` exposes only the domain pack's business tools (`enable_retrieval_tools=False`, preserving exact `visible_tools` and `prefix_sha256` for existing benchmarks). Passing **`enable_retrieval_tools=True`** unlocks two shared, zero-DDL, ACL-enforced read-only tools across **all three industries** — with **zero edits to `domains/`** and full support for isolated `UNLOGGED` Overlay `BranchScope`s:
 
@@ -114,7 +118,7 @@ By default, `LocalEnvSession` exposes only the domain pack's business tools (`en
 | **In-process Python** | `LocalEnvSession(..., enable_retrieval_tools=True)` → `search_records` / `read_record_page` | Tracks cumulative `ReadCoverage`, `canonical_tool_calls`, and `shown` receipts |
 | **OpenEnv HTTP / WS** | `POST /search`, `POST /read_page` & `WS read_page` | Unified into episode session turns, `ReadCoverage`, `shown` receipts (both committed & `AccessDeniedError` rejected probes), `409 EPISODE_DONE` guard after episode termination |
 | **MCP `2025-06-18`** | `env_search` & `env_read_page` (Streamable HTTP + async stdio) | Identical turn/receipt auditing & included in exported `TrajectoryArtifact.visible_tools` |
-| **Domain Randomization** | `ToolShellRandomizer(..., include_retrieval_tools=True)` | Randomizes exposed names, parameter styles & layouts without altering canonical semantics |
+| **Domain Randomization** | `ToolShellRandomizer.randomize_pack(..., include_retrieval_tools=True)` | Randomizes exposed names, parameter styles & layouts without altering canonical semantics |
 
 ```python
 from pgcompany.agents.env_session import LocalEnvSession

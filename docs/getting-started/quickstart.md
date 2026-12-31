@@ -5,32 +5,32 @@ description: Boot PostgreSQL 17 with Docker Compose and run an end-to-end ACL se
 
 # 2-Minute Quickstart (Zero API Keys)
 
-Run a complete simulated company inside local PostgreSQL 17, test access-controlled hybrid retrieval, execute a constrained agent write, and verify both final state and collateral damage with read-only SQL — in **~0.35 seconds at `$0`**.
+Run an access check and a constrained write in a synthetic company. The demo uses scripted actions, a real PostgreSQL database and no model API keys. The sample time below excludes installation and database startup.
 
 ## Prerequisites
 
 - **Python 3.12+** (ships PEP 561 `py.typed` for strict downstream `mypy --strict`)
-- **PostgreSQL 17** with `pg_search` (ParadeDB), `vector` (`pgvector`), `btree_gist`, and `intarray` (or **Docker** with Docker Compose v2 for one-command local bootstrap)
+- **PostgreSQL 17** with `pg_search` (ParadeDB), `vector` (`pgvector`), `btree_gist` and `intarray`, or **Docker Compose v2** with the repository's local services
 - **`pip`** or **[`uv`](https://docs.astral.sh/uv/)**
 
 ## 1. Install & Initialize PostgreSQL 17
 
 === "pip — PyPI v0.1.1 (Zero git clone)"
 
-    Install directly from [PyPI](https://pypi.org/project/pgcompany/) and apply the wheel-bundled Alembic migrations via `pgcompany-db-upgrade` — **no repository clone required**:
+    Use [PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/) with an existing development database. The wheel provides the library and migrations, **not the database, Compose files, demo or benchmark scripts**. For the walkthrough in §2 choose a source tab instead.
+
+    Provision the extensions and `pgcompany_app` role with the required grants first (see the [local initialization SQL](https://github.com/sunbohit/PostgreSQLCompany/blob/main/infra/postgres/init.sql)). Set `PGCOMPANY_ALEMBIC_DSN` to a direct admin connection for the target database, not the PgBouncer application connection.
 
     ```bash
     # Minimal deterministic core (zero LLM / web / Parquet dependencies)
-    pip install pgcompany
+    pip install pgcompany==0.1.1
+    pgcompany-db-upgrade
 
     # Optional: add Track A RLVR Parquet data factory (RFT / DPO / RLVR Manifest)
-    pip install "pgcompany[env]"
+    pip install "pgcompany[env]==0.1.1"
 
     # Optional: add zero-SDK multi-provider LLM transport (httpx only)
-    pip install "pgcompany[llm]"
-
-    # Initialize or upgrade your PostgreSQL 17 database directly from the wheel
-    pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+    pip install "pgcompany[llm]==0.1.1"
     ```
 
 === "From Source with Docker PG 17 (uv)"
@@ -65,6 +65,8 @@ Run a complete simulated company inside local PostgreSQL 17, test access-control
 
 ## 2. Run the End-to-End Demo & Diagnostics
 
+From the repository root after source setup. With an activated `pip` environment, omit `uv run`. This demo compares Helena and Maya on a reserve document, then approves a $48,000 upgrade. It is different from the [Maya/Priya revocation experiment](concepts.md).
+
 ```bash
 # 1. End-to-end PG 17 walkthrough: 4-person company, ACL hybrid retrieval,
 #    agent write episode, triple SQL verifier & mutation calibration (~0.35s, $0)
@@ -74,7 +76,7 @@ uv run python examples/quickstart_2min.py
 uv run python benchmarks/cross_domain_model_diag.py
 ```
 
-Expected output from `examples/quickstart_2min.py`:
+Sample output from `examples/quickstart_2min.py` (database version and elapsed time vary):
 
 ```text
 === PostgreSQLCompany 2-Minute Core Quickstart ===
@@ -132,10 +134,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-1. `reset()` runs a short `< 5 ms` read transaction to build `ObservationEnvelope`, then returns the connection to PgBouncer immediately.
+1. `reset()` uses a short read transaction to build `ObservationEnvelope`, then returns the connection to the pool.
 2. Replace this loop with your own LLM harness, ReAct loop, or RL policy generating `ActionProposal` objects.
 
 ### Hybrid Retrieval, Positioned Reader & `EvidenceBundle`
+
+The following snippet uses the `company` and `conn` from `main()` above. Insert it immediately after synthesis, inside `with pool.connection() as conn:`. For optional tools inside the agent loop, see [session retrieval on `main`](../guides/rlvr-and-overlay.md#session-retrieval).
 
 ```python
 from pgcompany.contracts.retrieval import CharSpan, RetrievalQuery
@@ -187,15 +191,17 @@ assert bundle.verify_integrity() is True
 
 | Extra | Install Command | Added Dependencies | Use Case |
 |---|---|---|---|
-| `core` | `pip install pgcompany` | Base PG + Pydantic only (`0` HTTP/web/Parquet) | Deterministic kernel, 3 Domain Packs, hybrid search, SQL Verifier, `pgcompany-db-upgrade`, OpenEnv/MCP stdlib servers |
+| `core` | `pip install pgcompany` | Base dependencies, no HTTP SDK or Parquet | Deterministic kernel, 3 Domain Packs, hybrid search, SQL Verifier, `pgcompany-db-upgrade`, OpenEnv/MCP stdlib servers |
 | `env` | `pip install "pgcompany[env]"` | `pyarrow` only (`0` HTTP/web frameworks) | Full Track A RLVR stack: procedural synthesis, pooled `UNLOGGED` Overlay, `ToolShellRandomizer`, Parquet RFT/DPO data factory |
 | `llm` | `pip install "pgcompany[llm]"` | `httpx` only (`0` vendor SDKs) | Multi-provider LLM wire drivers (`openai_responses`, `openai_chat`, `anthropic_messages`, embeddings, rerank) |
-| `platform` | `pip install "pgcompany[platform]"` | `httpx`, `fastapi`, `uvicorn` | Long-horizon multi-agent simulation, 4-path task authoring & `QualityFacets`, Director, Dual-Lens Inspector |
+| `platform` | `pip install "pgcompany[platform]"` | `httpx`, `fastapi`, `uvicorn` | Multi-agent simulation, Director and Inspector. No web console. |
 | `docs` | `uv sync --extra docs --extra llm` | MkDocs Material + plugins + `jieba` | Local documentation preview (`uv run mkdocs serve`) |
 
 ---
 
 ## 5. Optional: Live LLM Smoke Test
+
+Use a checkout with the `llm` extra. Configure a real provider endpoint, deployment and environment variable in a local copy of the sample configuration. The `primary_reasoning` example uses Azure, not the public OpenAI endpoint. For Entra ID, also install `azure-auth`. These commands can incur charges.
 
 `pgcompany[llm]` validates YAML configs fail-closed against plaintext API keys (environment variables only). Running `pgcompany-llm-probe` without `--confirm-live` exits with code `2` to prevent accidental spend:
 
@@ -208,7 +214,7 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
-To benchmark your own model across all 36 counterfactual tasks across 3 industries under a hard USD cap:
+To run the 36 tasks across three industries, set a budget **per company**. This is not a cap for the whole benchmark:
 
 ```bash
 uv run python benchmarks/cross_domain_model_diag.py \

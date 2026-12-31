@@ -7,20 +7,21 @@ description: One minimal shared PostgreSQL 17 core serving two physically decoup
 
 PostgreSQLCompany reconciles two competing needs — a **lightweight, embeddable RLVR / evaluation sandbox** and a **full-featured long-horizon multi-agent simulation platform** — through a **single shared deterministic core** serving **two physically decoupled consumer tracks**.
 
-![Figure 2: PostgreSQLCompany Architecture — Shared Deterministic Core and Decoupled Tracks](../assets/images/architecture-light.svg#only-light)
-![Figure 2: PostgreSQLCompany Architecture — Shared Deterministic Core and Decoupled Tracks](../assets/images/architecture-dark.svg#only-dark)
+![RLVR and simulation use the same PostgreSQL 17 core. Track B supplies frozen snapshots to Track A.](../assets/images/architecture-light.svg#only-light)
+![RLVR and simulation use the same PostgreSQL 17 core. Track B supplies frozen snapshots to Track A.](../assets/images/architecture-dark.svg#only-dark)
 <p class="pgc-caption">Figure 4. Shared deterministic PostgreSQL 17 core with decoupled Track A (<code>pgcompany[env]</code>) and Track B (<code>pgcompany[llm]</code> + <code>pgcompany[platform]</code>). Frozen companies produced by Track B can be consumed read-only by Track A with zero code coupling.</p>
 
 ---
 
 ## 1. One Core × Two Decoupled Tracks
 
-Every PR tests `pgcompany[core]`, `pgcompany[env]`, and `pgcompany[llm]` inside **isolated wheel virtual environments** to guarantee zero dependency leakage:
+This page describes `main`. The [release comparison](../reference/cli-and-config.md#roadmap) separates source-only features from PyPI 0.1.1. CI checks the `core`, `env` and `llm` extras in isolated wheel environments.
 
 - **Shared Core (`pgcompany[core]`)** — Zero HTTP, LLM, or web dependencies. Contains the bitemporal ACL store, 5-in-1 ACID commit kernel, 3 built-in Domain Packs (`knowledge_collab`, `software_eng`, `supply_chain`), 6-axis Latin Hypercube structure sampler, ParadeDB BM25 + `pgvector` hybrid retrieval, positioned `read_record_page()`, hash-bound `EvidenceBundle`, `WITH RECURSIVE` absence proofs, zero-copy `fork_company()`, packaged external `.md` prompts, `LocalEnvSession`, and triple `SQLTaskVerifier` + automated mutation calibration.
 - **Optional Multi-Provider Transport (`pgcompany[llm]`)** — Pure `httpx`-only transport (`0` vendor SDKs) supporting 5 native wire dialects (`openai_responses`, `openai_chat`, `anthropic_messages`, `openai_embeddings`, `rerank`), budget/pinning/429-cooldown middleware, and `pgcompany-llm-probe`. Composes freely with `[core]` or `[env]`.
 - **Track A (`pgcompany[env]`)** — Complete lightweight RLVR & evaluation gym with **zero Track B or HTTP/web dependencies** (adds only lazy-loaded `pyarrow` for Parquet export). Ships the 6-axis procedural synthesizer (`20` companies + `120` calibrated tasks in `8.86 s` at `$0`), paired single-factor counterfactual factory, read-only `extract_rl_tasks_from_company()`, 5-category cross-domain diagnostics, **pre-allocated 8-slot pooled `UNLOGGED` Overlay** (96 leaf partitions, 64-concurrency verified), **pure-stdlib `OpenEnvServer` (HTTP/WS) & `MCPToolGateway` (`2025-06-18`)** with dual-layer `SplitTagFirewall`, opt-in `search_records` / `read_record_page` (`POST /read_page`, `env_read_page`, honest `read_scope`), **`ToolShellRandomizer`**, and the **Parquet / RFT / single-prompt counterfactual DPO exporter**.
-- **Track B (`pgcompany[platform]`)** — Long-horizon virtual-time simulation & evaluation platform. Ships `LLMDecisionAdapter`, 3-tier `actor_memories` + 5-point compaction fidelity, contention-free zstd `log_segments` + Spool breaker, `DiscreteEventScheduler` (0 ms gap skip) + 3-phase `DecisionBarrier`, 5-step atomic `bootstrap_company()`, zero-copy quarterly `continue_company()`, restricted 3-stage `Director`, Dual-Lens Read-Only `Inspector` (`explain_visibility_gap()`), and **Dual-Lens 4-path grounded task authoring** (byte-level slot rewrites, marginal + pairwise joint TV control, non-blocking 4-dim `QualityFacets`, paired blind shortcut probes, and `FOR UPDATE SKIP LOCKED` worker sharding).
+- **Track B (simulation and evaluation)** — `DiscreteEventScheduler` advances virtual time. `DecisionBarrier` releases the database connection while actors decide what to do. `bootstrap_company()` starts a company; `continue_company()` extends a frozen quarter without rewriting the parent. The Director can diagnose bottlenecks and authorize limited interventions. The read-only Inspector explains differences in visibility.
+- **On `main`** — [Create and inspect companies](../guides/simulation-and-ops.md) with `pgcompany-create` and the five-dimensional health report. The [authoring pipeline](../guides/task-authoring-and-facets.md) builds tasks from goals, distributions, constrained rewrites or evidence graphs. Scorecards report both success rates and verification coverage.
 
 ---
 
@@ -57,18 +58,55 @@ PostgreSQL handles everything that demands **ACID consistency, bitemporal indexi
 
 ## 4. Eleven Enforced Static Boundaries (`R1`–`R11`)
 
-Every commit runs `scripts/check_architecture.py` (fail-closed AST + transitive import graph check) to prevent architectural drift:
+The fast CI job runs `scripts/check_architecture.py` over the syntax tree and import graph:
 
 | Rule | Enforced Invariant |
 |---|---|
 | **`R1-CONTRACTS-PURE`** | `contracts/` has zero dependencies on any other `pgcompany.*` package |
-| **`R2-AGENTS-NO-STORE` & `NO-TRANSPORT`** | `agents/` can never import `store/` write interfaces or raw HTTP/LLM/web SDKs (`httpx`, `openai`, `anthropic`, `fastapi`) |
-| **`R3-EVAL-READONLY`** | `evaluation/` can never import `kernel/` or non-readonly `store/` modules |
-| **`R4-OPERATIONS-VIA-KERNEL`** | `operations/` cannot bypass `kernel/` to mutate business tables directly |
+| **`R2-AGENTS-NO-STORE` & `R2-AGENTS-NO-TRANSPORT`** | `agents/` imports neither `store/` nor raw HTTP, LLM or web SDKs |
+| **`R3-EVAL-READONLY`** | `evaluation/` cannot import `kernel/` or business write paths. `task_cases_repo` is allowed for evaluation metadata only. |
+| **`R4-OPS-VIA-KERNEL`** | `operations/` cannot bypass `kernel/` to mutate business tables directly |
 | **`R5-DOMAINS-ISOLATED`** | `domains/` may depend only on `contracts/`, `kernel/`, and its own pack |
-| **`R6-PACKAGE-DECOUPLING`** | Core and Track A (`env_adapters/`) can never import Track B simulation/Director modules or web frameworks |
+| **`R6-PACKAGE-DECOUPLING`** | Core and Track A cannot import Track B runtime modules, HTTP/LLM SDKs or web frameworks |
 | **`R7-NO-GITIGNORED-IO`** | Tracked runtime code never reads local-only gitignored folders |
 | **`R8-LINE-LIMIT` / `R8-LINE-WARN`** | Single-file ceiling: `> 800` lines warns (`R8-LINE-WARN`), `> 1,200` lines fails CI (`R8-LINE-LIMIT`) |
 | **`R9-LLM-PURE-TRANSPORT`** | `llm/` depends only on `contracts/` and `httpx` |
 | **`R10-PROMPTS-PURE`** | Packaged `.md` prompt loader (`prompts/`) has zero internal layer imports |
 | **`R11-DIRECTOR-NO-EVAL-SECRETS`** | Full-graph BFS firewall preventing Director / Inspector from transitively importing `evaluation/` or querying `task_cases` |
+
+## 5. Repository map {#repository-map}
+
+The [source tree](https://github.com/sunbohit/PostgreSQLCompany) includes the demo, local services and build tools. The wheel installs `pgcompany`, its templates and migrations, not the checkout.
+
+```text
+PostgreSQLCompany/
+├── alembic/              0001–0011: core schema, indexes, triggers and overlay
+├── assets/               Wordmark, permission experiment, diagrams, social card
+├── benchmarks/           Diagnostics, concurrent rollouts, transfer experiments
+├── configs/              Local and LLM example YAML
+├── docker-compose.yml    PostgreSQL 17 and PgBouncer
+├── docs/                 English and Chinese pages and local image copies
+├── examples/             quickstart_2min.py
+├── infra/postgres/       Extension and role setup (init.sql)
+├── mkdocs.yml            Material, API extraction and localization
+├── pyproject.toml        Dependencies, extras, CLI entry points and wheel layout
+├── src/pgcompany/
+│   ├── py.typed          PEP 561 typing marker
+│   ├── contracts/        Typed inputs, configuration and structure sampling
+│   ├── prompts/          Agent and evaluation templates with a strict loader
+│   ├── store/            Migrations, read models, overlays, snapshots, CAS, logs,
+│   │                     task metadata, bulk copy and archive/corpus import
+│   ├── kernel/           Commit, fencing, permissions, reservations, tool compiler
+│   ├── domains/          knowledge_collab, software_eng, supply_chain
+│   ├── retrieval/        Hybrid search, embedding worker, page reads, evidence
+│   ├── evaluation/       SQL checks, mutations, authoring, quality facets,
+│   │                     sharding, scorecards, reliability, judges and health
+│   ├── llm/              Drivers, credentials, budgets, cooldowns and probe
+│   ├── agents/           LocalEnvSession, decision adapter, memory and context
+│   ├── simulation/       Facade, clocks, work supply, scheduler and continuation
+│   ├── env_adapters/     Synthesis, rollouts, OpenEnv/MCP, randomization, exports
+│   └── operations/       Director, Inspector and visibility diagnostics
+├── scripts/              ci_local.py, check_architecture.py, bench_retrieval.py
+├── tests/                Unit, PostgreSQL integration and Meridian acceptance
+└── .github/workflows/    ci-fast.yml, ci-pg.yml, docs.yml and release.yml
+```

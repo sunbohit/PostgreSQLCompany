@@ -46,10 +46,38 @@ Organizations don't run on artificial round-robin chat turns — they run on **d
 
 ## 3. Atomic Bootstrap & Zero-Copy Quarterly Continuation
 
-- **5-Step Atomic `bootstrap_company()`**: Validates a strongly typed `CompanyBootstrapSpec` (which can be sampled via the 6-axis LHS `sample_enterprise_structures()` or compiled from natural language), verifies workload arithmetic before launch, and atomically writes `tick-0` state.
+- **5-Step Atomic `bootstrap_company()`**: Validates a typed `CompanyBootstrapSpec`, checks workload arithmetic before launch, and atomically writes `tick-0` state.
 - **Zero-Copy `continue_company()`**: Extends any completed/frozen company into a new quarter (Q1 → Q2 → Q3) by forking from an immutable snapshot (`0 B` CAS copy), applying a `ContinuationDelta` (new hires, departures with atomic `@internal` revocation + `strict_revoke` memory purge, reassignments, new projects), carrying over unresolved `obligations`, and keeping parent quarter history **100% immutable and replayable**.
 
 ---
+
+### Create and run a company (`main` only) {#create-company}
+
+Install from the [source checkout](../getting-started/quickstart.md) and initialize PostgreSQL first. PyPI 0.1.1 includes the lower-level bootstrap and continuation APIs, but not the facade or `pgcompany-create`.
+
+The [CLI](../reference/cli-and-config.md#pgcompany-create) has three modes: `light` synthesizes a small company, `bootstrap` creates initial state, and `simulate` also advances the clock. Supply explicit parameters or a validated YAML/JSON spec for the latter two modes. No natural-language setup or web console is required.
+
+```bash
+uv run pgcompany-create --mode simulate --days 2 --freeze-snapshot --json
+```
+
+The equivalent Python workflow uses a connection for creation and a **connection factory** for scheduling. With the default Compose settings:
+
+```python
+from psycopg_pool import ConnectionPool
+from pgcompany.contracts import DatabaseConfig
+from pgcompany.simulation.facade import create_company, run_company_simulation
+
+with ConnectionPool(DatabaseConfig().pooled_dsn) as pool:
+    with pool.connection() as conn:
+        boot = create_company(conn, actors=4, days=2, seed="readme-demo")
+    run = run_company_simulation(
+        pool.connection, company_id=boot.company_id, freeze_snapshot=True
+    )
+    print(run.company_id, run.split_tag, run.frozen_snapshot)
+```
+
+Both paths persist a company. The default decider is deterministic and makes no model calls. A snapshot records a point in history; only `mark_finished=True` ends the simulation. The default `eval_holdout` split is excluded from training. Use a **separate** `train` company for training experiments.
 
 ## 4. Restricted Director & Dual-Lens Read-Only Inspector
 
@@ -73,14 +101,39 @@ Inspect any running or frozen PostgreSQL company through two cleanly separated l
 ```python
 from pgcompany.operations import explain_visibility_gap, inspect_principal_slice
 
-# Pure read-only SQL explanation of why Maya cannot see doc:budget_cap at (seq=10, 14:30)
+# Use the Meridian fixture's company and 14:30 UTC evaluation time.
 gap = explain_visibility_gap(
     conn,
     company_id=company_id,
     principal_id="actor:maya",
-    entity_id="doc:budget_cap",
+    entity_id="doc:meridian_budget_cap",
     snapshot_seq=10,
     as_of=t_eval,
 )
 print(gap.reason, gap.explanation)
 ```
+
+## 5. Is the company useful for evaluation? (`main` only) {#health}
+
+After the Python example above, inspect the company **separately from the agent's score**:
+
+```python
+import psycopg
+from pgcompany.evaluation.health_report import generate_company_health_report
+
+with psycopg.connect(DatabaseConfig().pooled_dsn) as conn:
+    report = generate_company_health_report(conn, company_id=run.company_id)
+print(report.format_markdown())
+```
+
+`FiveDimHealthReport` keeps 20 metrics separate, with no composite score. Each metric identifies its population, time window, numerator, denominator, exclusions and instrument version.
+
+| Dimension | Example check |
+|---|---|
+| Structure | Do reporting lines form a cycle? Are permissions and versions consistent? |
+| Process causality | Is work blocked, or is the next approver off shift? |
+| Behavioral realism | Are actors repeating actions without making progress? |
+| Material usability | Are records substantive and do they change over time? |
+| Task supply | How many independent evidence clusters support the verified tasks? |
+
+Five additional RLVR indicators measure long documents, multiple versions or future records, revocations and departures, pending non-routine writes, and distractor density. All SQL reads share one read-only snapshot. Optional behavior classification runs **after** the transaction closes. Compare trends only across matching instrument versions; missing classifications are not negative labels.

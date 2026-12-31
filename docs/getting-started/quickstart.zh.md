@@ -5,32 +5,32 @@ description: 使用 Docker Compose 一键拉起 PostgreSQL 17，在 0.35 秒内�
 
 # 两分钟上手（无需任何 API Key）
 
-在本地 PostgreSQL 17 中完整跑起一家模拟公司，验证权限隔离的混合检索、执行一次受约束的 Agent 写入，并用只读 SQL 完成终态与附带损伤验卷——全程仅需 **约 0.35 秒、`$0` 费用**。
+在模拟公司中验证读取权限，再执行一次受约束的写入。演示使用脚本动作和真实 PostgreSQL 数据库，不调用模型。下方样例耗时不含安装和数据库启动。
 
 ## 环境要求
 
 - **Python 3.12+**（内置 PEP 561 `py.typed`，原生支持下游 `mypy --strict`）
-- **PostgreSQL 17**（含 ParadeDB `pg_search`、`pgvector`、`btree_gist`、`intarray`，或使用 **Docker** + Docker Compose v2 一键本地启动）
+- **PostgreSQL 17**（含 ParadeDB `pg_search`、`vector` 即 `pgvector`、`btree_gist`、`intarray`），或用 **Docker Compose v2** 启动仓库提供的本地服务
 - **`pip`** 或 **[`uv`](https://docs.astral.sh/uv/)**
 
 ## 1. 安装并初始化 PostgreSQL 17
 
 === "pip — PyPI v0.1.1（无需 git clone）"
 
-    直接从 [PyPI](https://pypi.org/project/pgcompany/) 安装，并通过随包内置的 `pgcompany-db-upgrade` 一键建表——**零源码克隆即可运行**：
+    已有开发数据库时可直接安装 [PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/)。wheel 提供 Python 库和迁移脚本，**不包含数据库、Compose 文件、演示或基准脚本**。如需运行第 2 节演示，请选择源码安装。
+
+    先配置扩展以及 `pgcompany_app` 角色及其权限，参见[本地初始化 SQL](https://github.com/sunbohit/PostgreSQLCompany/blob/main/infra/postgres/init.sql)。用 `PGCOMPANY_ALEMBIC_DSN` 指定目标数据库的管理员直连地址，不要使用 PgBouncer 应用连接。
 
     ```bash
     # 极简确定性核心（零 LLM / Web / Parquet 依赖）
-    pip install pgcompany
+    pip install pgcompany==0.1.1
+    pgcompany-db-upgrade
 
     # 可选：加装路径 A RLVR 离线 Parquet 数据工厂（RFT / DPO / RLVR Manifest）
-    pip install "pgcompany[env]"
+    pip install "pgcompany[env]==0.1.1"
 
     # 可选：加装零厂商 SDK 多模型传输层（仅依赖 httpx）
-    pip install "pgcompany[llm]"
-
-    # 直接用 wheel 内置的 Alembic 脚本初始化或升级 PostgreSQL 17 Schema
-    pgcompany-db-upgrade --dsn "postgresql://pgcompany_admin:pgcompany_admin_dev@127.0.0.1:5432/pgcompany"
+    pip install "pgcompany[llm]==0.1.1"
     ```
 
 === "源码 + Docker PG 17（uv）"
@@ -65,6 +65,8 @@ description: 使用 Docker Compose 一键拉起 PostgreSQL 17，在 0.35 秒内�
 
 ## 2. 运行端到端演示与跨行业诊断
 
+从源码安装后，在仓库根目录运行。已激活 `pip` 环境时省略 `uv run`。本演示比较 Helena 和 Maya 对储备金文档的可见性，然后审批一笔 48,000 美元的升级申请。它与 [Maya/Priya 撤权实验](concepts.md)是两个不同案例。
+
 ```bash
 # 1. 真机 PG 17 端到端演示：建 4 人公司、跑权限混合检索、执行 Agent 受约束读写、
 #    三联 SQL 验卷并执行变异校准（~0.35s，$0）
@@ -74,7 +76,7 @@ uv run python examples/quickstart_2min.py
 uv run python benchmarks/cross_domain_model_diag.py
 ```
 
-`examples/quickstart_2min.py` 真实输出：
+`examples/quickstart_2min.py` 的一次实际输出（数据库版本和耗时可能不同）：
 
 ```text
 === PostgreSQLCompany 2-Minute Core Quickstart ===
@@ -132,10 +134,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-1. `reset()` 仅执行一次 `< 5 ms` 的短只读事务构造 `ObservationEnvelope`，随后立即归还数据库连接给 PgBouncer。
+1. `reset()` 用短只读事务构造 `ObservationEnvelope`，随即把连接归还给连接池。
 2. 将此处替换为你的 LLM Harness、ReAct 循环或 RL 策略输出 `ActionProposal`。
 
 ### 同库混合检索、定位分页读取与 `EvidenceBundle`
+
+下例复用上方 `main()` 中的 `company` 和 `conn`，请缩进放在 `with pool.connection() as conn:` 内、合成公司之后。智能体执行期间的可选工具见 [`main` 会话检索](../guides/rlvr-and-overlay.md#session-retrieval)。
 
 ```python
 from pgcompany.contracts.retrieval import CharSpan, RetrievalQuery
@@ -187,15 +191,17 @@ assert bundle.verify_integrity() is True
 
 | Extra | 安装命令 | 新增依赖 | 适用场景 |
 |---|---|---|---|
-| `core` | `pip install pgcompany` | 仅基础 PG + Pydantic（`0` HTTP/Web/Parquet） | 确定性内核、3 套行业包、混合检索、三联 SQL 验卷、`pgcompany-db-upgrade`、纯标准库 OpenEnv/MCP 服务 |
+| `core` | `pip install pgcompany` | 基础依赖，不含 HTTP SDK 和 Parquet | 确定性内核、3 套行业包、混合检索、三联 SQL 验证、`pgcompany-db-upgrade`、纯标准库 OpenEnv/MCP 服务 |
 | `env` | `pip install "pgcompany[env]"` | 仅 `pyarrow`（`0` HTTP/Web 框架） | 完整路径 A RLVR 栈：程序化合成、池化 `UNLOGGED` Overlay、`ToolShellRandomizer`、Parquet RFT/DPO 数据工厂 |
 | `llm` | `pip install "pgcompany[llm]"` | 仅 `httpx`（零厂商 SDK） | 多厂商大模型直连驱动（`openai_responses`、`openai_chat`、`anthropic_messages`、嵌入与重排） |
-| `platform` | `pip install "pgcompany[platform]"` | `httpx`、`fastapi`、`uvicorn` | 长周期多主体仿真、四路径任务生成与 `QualityFacets`、受限 Director、双透镜透视器 |
+| `platform` | `pip install "pgcompany[platform]"` | `httpx`、`fastapi`、`uvicorn` | 多主体仿真、Director 和 Inspector，不含网页控制台 |
 | `docs` | `uv sync --extra docs --extra llm` | MkDocs Material 插件与 `jieba` | 本地预览文档站（`uv run mkdocs serve`） |
 
 ---
 
 ## 5. 可选：真机大模型协议体检与实测
+
+在源码目录中安装 `llm` 可选依赖。在示例配置的本地副本中设置实际服务地址、部署名和环境变量名。示例 `primary_reasoning` 指向 Azure，不是 OpenAI 公共端点。使用 Entra ID 时还需安装 `azure-auth`。这些命令可能产生模型费用。
 
 `pgcompany[llm]` 强制拒绝明文 API Key（仅接受环境变量引用）。不带 `--confirm-live` 运行探活 CLI 会以退出码 `2` 安全退出，防止误扣费用：
 
@@ -208,7 +214,7 @@ uv run pgcompany-llm-probe primary_reasoning \
   --confirm-live
 ```
 
-在硬预算上限下实测你的模型在三行业 36 道反事实任务上的表现：
+用自己的模型运行三行业 36 题。预算上限按**每家公司**计算，不是整轮实验的总额：
 
 ```bash
 uv run python benchmarks/cross_domain_model_diag.py \

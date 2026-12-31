@@ -5,6 +5,8 @@ description: Dual-lens anti-spoiler task authoring, four generation paths, byte-
 
 # Grounded Task Authoring & Quality Facets
 
+This guide targets the **`main` source checkout**. PyPI 0.1.1 supports [procedural task synthesis](rlvr-and-overlay.md), but not the authoring pipeline or scorecards below.
+
 Benchmark suites fail in two opposite ways: either **god-view LLM prompts leak answers and drift semantically**, or **heavy-handed quality filters silently delete valid tasks until the dataset collapses**. PostgreSQLCompany's evaluation authoring pipeline solves both by separating **hard validity gates** from **non-blocking, filterable 4-dimensional quality facets**.
 
 ![Grounded Task Authoring & QualityFacets Architecture](../assets/images/task-authoring-facets-light.svg#only-light)
@@ -160,3 +162,13 @@ PostgreSQLCompany closes both gaps in `pgcompany.evaluation.quality_facets`:
 - **Crash-safe resume & sibling release**: If a worker loses its lease mid-batch (`TaskCaseClaimLostError`), `release_specific_claims()` immediately returns unstarted sibling rows to the pool without touching the lost row.
 - **Input fingerprint protection**: Every row binds `input_sha256` (including packaged `.md` prompt `template_sha256`). Changing specs or prompt templates raises `InputFingerprintMismatchError` unless an explicit `reset` is requested — preventing silent mixed-version suites.
 - **Twin backfill & elimination funnel**: `backfill_counterfactual_twins_and_paired_shortcuts()` links paired counterfactual groups idempotently and runs paired blind shortcut re-evaluation, while `build_elimination_funnel()` outputs an honest end-to-end `SuiteEliminationFunnelReport`.
+
+## 5. Read a scorecard without hiding missing trials {#scorecards}
+
+`ScorecardRecord` separates five questions. Was the task valid (`task_validity`)? Did the agent run (`execution_status`)? Was there enough evidence to verify it (`verification_status`)? Did it pass (`outcome_verdict`)? May it be released (`release_status`)?
+
+`build_stratified_scorecard()` reports both **passes among valid, verified trials** and **effective passes among all requested trials**, with exclusions. For example, if six of eight valid, verified trials pass out of ten requested, the figures are 75% and 60%. Infrastructure failures, unrun tasks and missing answers are not model failures. A missing answer stays `unverified_answer`, never a copy of the reference answer.
+
+For a scenario with `c` passes among `n` eligible trials, `pass@k` estimates the probability of **at least one** success, `1 − C(n−c,k)/C(n,k)`. `pass^k` estimates **all k** succeeding, `C(c,k)/C(n,k)`. With fewer than `k` eligible trials the report returns `None`. Facet slices publish their filters and excluded fraction.
+
+An invalid task marked as passed blocks release. Editing approved content invalidates its approval fingerprint. For **offline semantic review only**, judges see no model names, evaluate both A/B orders and are calibrated against a golden set. Disagreement goes to review; a failed required proposition cannot be overridden by an impression score. This judge never sets online RLVR rewards.
