@@ -503,6 +503,22 @@ def _check_director_no_eval_secrets(
     return findings
 
 
+def _iter_import_nodes(root: ast.AST) -> list[ast.Import | ast.ImportFrom]:
+    """Collect top-level & nested ``Import``/``ImportFrom`` nodes by walking statement blocks."""
+    found: list[ast.Import | ast.ImportFrom] = []
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.append(node)
+            continue
+        for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+            children = getattr(node, attr, None)
+            if isinstance(children, list):
+                stack.extend(children)
+    return found
+
+
 def check_repository(
     repo_root: Path,
     *,
@@ -528,7 +544,7 @@ def check_repository(
         for py_file in py_files:
             rel_file = py_file.relative_to(repo_root).as_posix()
             text = py_file.read_text(encoding="utf-8")
-            line_count = len(text.splitlines())
+            line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
 
             if line_count > max_lines:
                 findings.append(
@@ -551,25 +567,30 @@ def check_repository(
                     )
                 )
 
+            in_src = py_file.is_relative_to(src_root)
+            check_r7 = py_file.name != "check_architecture.py" and any(
+                d in text.lower() for d in _GITIGNORED_LOCAL_DIRS
+            )
+            if not in_src and not check_r7:
+                continue
+
             tree = ast.parse(text, filename=rel_file)
-            if py_file.is_relative_to(src_root):
+            if in_src:
                 mod_name = _module_name_for_src_file(src_root, py_file)
                 is_init = py_file.name == "__init__.py"
                 module_files[mod_name] = rel_file
-                module_trees[mod_name] = tree
+                if _is_director_or_inspector_module(mod_name):
+                    module_trees[mod_name] = tree
                 raw_imps: list[tuple[int, str]] = []
-                for imp_node in ast.walk(tree):
-                    if isinstance(imp_node, (ast.Import, ast.ImportFrom)):
-                        ln = getattr(imp_node, "lineno", 1)
-                        for tgt in _resolve_import_targets(imp_node, mod_name, is_init):
-                            raw_imps.append((ln, tgt))
+                for imp_node in _iter_import_nodes(tree):
+                    ln = getattr(imp_node, "lineno", 1)
+                    for tgt in _resolve_import_targets(imp_node, mod_name, is_init):
+                        raw_imps.append((ln, tgt))
                 module_imports[mod_name] = raw_imps
                 findings.extend(_check_imports_for_module(rel_file, mod_name, raw_imps))
 
-            if py_file.name != "check_architecture.py":
-                text_l = text.lower()
-                if any(d in text_l for d in _GITIGNORED_LOCAL_DIRS):
-                    findings.extend(_check_gitignored_runtime_io(rel_file, tree))
+            if check_r7:
+                findings.extend(_check_gitignored_runtime_io(rel_file, tree))
 
     findings.extend(_check_director_no_eval_secrets(module_files, module_imports, module_trees))
     return findings
