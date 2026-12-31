@@ -1,141 +1,143 @@
 ---
-title: CLI, Config & Roadmap
-description: Versioned YAML configuration, CLI entrypoints, local CI verification commands, public implementation roadmap, and BibTeX citation.
+title: CLI and versions
+description: Check release availability, use the four command-line tools, choose a database connection and set limits before a paid run.
 ---
 
-# CLI, Configuration & Roadmap
+# CLI and versions
 
-## 1. Versioned Configuration (`configs/`)
+**Installing an extra adds dependencies, not newer features.** If a command below needs `main`, use a [source checkout](../getting-started/quickstart.md#setup). Run commands in the activated environment or prefix them with `uv run` in the checkout.
 
-PostgreSQLCompany enforces fail-closed Pydantic v2 configuration (`extra="forbid"`, `frozen=True`): typos, unknown keys, plaintext API keys, and retired keys raise explicit diagnostics instead of silently falling back to defaults.
+## Which version do I need? {#roadmap}
 
-- **`configs/local.example.yaml`**: PostgreSQL direct & PgBouncer pooled DSNs, `5s`/`15s` timeouts, CAS root, log spool directory, and default revocation policy (`strict_revoke`).
-- **`configs/llm.example.yaml`**: Multi-provider transport definitions (`openai_responses`, `openai_chat`, `anthropic_messages`, `openai_embeddings`, `rerank`), environment-variable-only auth, profile capabilities, per-company budget caps, and fallback routing.
+| Task | Available in |
+|---|---|
+| Migrate the schema, generate companies and [verify an episode](../getting-started/quickstart.md#python) | [PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/) and `main` |
+| Run branches, connect [OpenEnv or MCP](../guides/rlvr-and-overlay.md#clients), export training data | 0.1.1 and `main` |
+| Run the demo, acceptance cases or benchmark scripts | Matching Git checkout, not the wheel |
+| Use `pgcompany-create`, the simulation facade or [company health reports](../guides/simulation-and-ops.md#health) | `main` |
+| [Search and page inside a session](../guides/rlvr-and-overlay.md#session-retrieval), including branch changes | `main` |
+| [Author tasks](../guides/task-authoring-and-facets.md), measure reliability or calibrate offline judges | `main` |
+| [Import documents or restore a company](../guides/import-and-restore.md) | `main` |
 
----
+Both versions provide Python interfaces, not a web console. See the [changelog](https://github.com/sunbohit/PostgreSQLCompany/blob/main/CHANGELOG.md) for releases. The API reference follows `main`.
 
-## 2. Registered CLI Entrypoints
+??? note "Optional dependencies"
+    - **Base:** `pip install pgcompany==0.1.1`. The `core` extra adds nothing.
+    - **Parquet:** `pip install "pgcompany[env]==0.1.1"` adds `pyarrow`. The base package can still run the standard-library OpenEnv and MCP servers.
+    - **Providers:** `pip install "pgcompany[llm]==0.1.1"` adds `httpx`. Add `azure-auth` for Entra ID.
+    - **Platform:** `platform` adds `httpx`, FastAPI and Uvicorn. It does not include the `env` extra.
+    - **From source:** use `uv sync --extra dev` for development or `uv sync --extra docs --extra llm` to build this site.
 
-### `pgcompany-db-upgrade`
+## Initialize the database {#pgcompany-db-upgrade}
 
-PyPI 0.1.1 bundles the migrations. This CLI manages the **schema**; it does not install PostgreSQL, create roles or start a server. See [database prerequisites](../getting-started/quickstart.md). With the repository's local Compose defaults:
-
-```bash
-pgcompany-db-upgrade heads --verbose  # Offline: inspect the packaged migrations
-pgcompany-db-upgrade                 # Apply up to the packaged head
-pgcompany-db-upgrade current         # Inspect the database revision
-```
-
-For another development database, set `PGCOMPANY_ALEMBIC_DSN` to its direct admin DSN, or supply **one** of `--dsn` and `--config`. The latter reads `database.direct_dsn` from a local YAML file. `downgrade -1` reverts one migration and may drop data.
-
-### `pgcompany-config-migrate`
-
-Losslessly migrates older YAML config schema versions (e.g., `v1 -> v2`) while preserving all values and refusing to drop unrecognized keys:
-
-```bash
-# Preview exact key renames without touching disk
-uv run pgcompany-config-migrate configs/my-legacy.yaml --dry-run
-
-# Apply migration in place
-uv run pgcompany-config-migrate configs/my-legacy.yaml
-```
-
-### `pgcompany-llm-probe`
-
-Executes a 4-step protocol health check against a configured profile (connectivity, tool call, multi-turn `tool_result`, and prompt-cache telemetry). Exits with code `2` unless `--confirm-live` is passed explicitly:
+`pgcompany-db-upgrade` uses the migrations bundled with the installed package. Provision PostgreSQL 17, the extensions and application role [first](../getting-started/quickstart.md#setup).
 
 ```bash
-uv run pgcompany-llm-probe primary_reasoning \
-  --config configs/llm.example.yaml \
-  --confirm-live
+pgcompany-db-upgrade heads --verbose
+pgcompany-db-upgrade
+pgcompany-db-upgrade current
 ```
 
-### `pgcompany-create` {#pgcompany-create}
+`heads` is offline. The second command applies migrations through `head`. `current` reads the database revision. `downgrade` requires an explicit revision and **may drop data**.
 
-**Source only, not in PyPI 0.1.1.** Use an activated environment installed from `main`, or prefix each command with `uv run` in the checkout. The [Python equivalents](../guides/simulation-and-ops.md#create-company) are `create_company()` and `run_company_simulation()`. The default split is `eval_holdout`, excluded from training.
+| Connection | Use |
+|---|---|
+| Direct admin, local port `5432` | Migration CLI: `PGCOMPANY_ALEMBIC_DSN`, or **one** of `--dsn` and `--config` (`database.direct_dsn`) |
+| Application, local port `6432` | Sessions and `pgcompany-create`: `--config` reads `database.pooled_dsn`. The Python walkthroughs read `PGCOMPANY_POOLED_DSN` explicitly. |
+
+`PGCOMPANY_ALEMBIC_DSN` does not redirect your application. For the demo script, use `PGCOMPANY_POOLED_DSN` and `PGCOMPANY_DIRECT_DSN` for the same development database.
+
+## Create a company {#pgcompany-create}
+
+**`main` only.** Each command creates a company. Pick one mode; they are alternatives, not three steps to run in order. All default to `eval_holdout`.
+
+=== "Light"
+
+    Synthesize ready-made examples without running a clock. `--count` is specific to this mode.
+
+    ```bash
+    uv run pgcompany-create --mode light --domain-pack knowledge_collab --count 2 --json
+    ```
+
+=== "Bootstrap"
+
+    Create the initial state. Check `tick0_snapshot_id` and `tick0_commit_seq` before scheduling any work.
+
+    ```bash
+    uv run pgcompany-create --mode bootstrap --domain-pack software_eng --actors 8 --days 5 --json
+    ```
+
+=== "Simulate"
+
+    Create and run a company, then record a snapshot and mark the company read-only.
+
+    ```bash
+    uv run pgcompany-create --mode simulate --domain-pack supply_chain --days 2 --freeze-snapshot --snapshot-kind daily --mark-finished --json
+    ```
+
+`bootstrap` and `simulate` also accept a validated `--spec` YAML/JSON file. `--snapshot-kind` and `--snapshot-label` require `--freeze-snapshot`. The kind is persisted (`manual` by default); the label is returned in the summary. [Run the Python equivalent](../guides/simulation-and-ops.md#create-company).
+
+## Migrate configuration {#pgcompany-config-migrate}
+
+Start with [local.example.yaml](https://github.com/sunbohit/PostgreSQLCompany/blob/main/configs/local.example.yaml). Unknown and retired keys are rejected. To migrate an older file, preview the changes and write a separate output:
 
 ```bash
-# 1. $0 light company synthesis (JSON output for scripting)
-pgcompany-create --mode light --domain-pack knowledge_collab --json
-
-# 2. Atomic tick-0 bootstrap (from scalar bounds or strict extra="forbid" YAML spec)
-pgcompany-create --mode bootstrap --domain-pack software_eng --actors 8 --days 5 --json
-pgcompany-create --mode bootstrap --spec path/to/company_spec.yaml --json
-
-# 3. $0 deterministic virtual-time simulation + frozen logical snapshot + terminal read-only lock
-pgcompany-create --mode simulate --domain-pack supply_chain --days 2 \
-  --freeze-snapshot --snapshot-kind daily --mark-finished --json
-
-# 4. Live LLM simulation (install the llm extra from source; requires --confirm-live and caps;
-#    inherits database.pooled_dsn from --llm-config when --dsn/--config are omitted)
-pgcompany-create --mode simulate \
-  --days 2 \
-  --llm-config configs/llm.example.yaml \
-  --env-file .env \
-  --confirm-live \
-  --max-usd 5.0 \
-  --max-tokens 500000 \
-  --log-dir .local-data/sim_logs \
-  --freeze-snapshot --mark-finished --json
+pgcompany-config-migrate my-legacy.yaml --dry-run
+pgcompany-config-migrate my-legacy.yaml --output migrated.yaml
 ```
 
-> **Snapshot & Lifecycle Semantics**: `company_snapshots` persists `snapshot_kind` (`tick_0`, `daily`, `pre_fork`, or `manual`); custom `--snapshot-label` values are echoed in CLI/Python JSON output metadata while persisting `snapshot_kind` (defaulting to `manual`). Companies stay in `lifecycle_state='running'` unless `--mark-finished` (`mark_finished=True`) is passed explicitly.
+Without `--dry-run` or `--output`, the command updates the input file in place.
 
----
+## Connect a live model {#live}
 
-## 3. Local Development & CI Verification
+!!! warning "These commands can incur charges"
+    The local demo does not need a provider. Live probes and model calls do. Budgets below are **per company**, not a cap on the entire benchmark.
 
-Contributors can run the exact same gates enforced by GitHub Actions locally:
+Use a local copy of [llm.example.yaml](https://github.com/sunbohit/PostgreSQLCompany/blob/main/configs/llm.example.yaml), outside version control. The following examples call it `my-llm.yaml`. Set the endpoint, deployment, profile and environment-variable references. Do not put API keys in YAML. The sample `primary_reasoning` profile targets Azure; `actor_default` is the simulation role.
+
+### Test a profile {#pgcompany-llm-probe}
+
+`pgcompany-llm-probe` checks connectivity, a tool call, a follow-up with its result and cache telemetry. Without `--confirm-live` it refuses the live probe.
 
 ```bash
-# Fast gate: ruff (incl. S rules), mypy --strict (0 type: ignore), 11 static rules (R1–R11), offline unit tests
-uv run python scripts/ci_local.py fast
-
-# Live PG 17 gate: Alembic head -> base -> head (0 residual), integration & golden acceptance suites
-uv run python scripts/ci_local.py pg
-
-# 10,000-document in-database hybrid retrieval benchmark
-uv run python scripts/bench_retrieval.py --docs 10000
-
-# 64-concurrency pooled UNLOGGED Overlay rollout benchmark
-uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
-
-# Preview this documentation site locally
-uv sync --extra docs --extra llm
-uv run mkdocs serve
+uv run --extra llm pgcompany-llm-probe primary_reasoning --config my-llm.yaml --confirm-live
 ```
 
----
+### Run with a budget
 
-## 4. Release comparison and roadmap {#roadmap}
+For a simulation, supply `--llm-config`, explicit confirmation and positive limits for **both** spend and tokens. Without `--dsn` or `--config`, the simulation uses the pooled connection in `--llm-config`.
 
-[PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/) includes the first three commands above. A `main` row describes a later source change, not an upgrade obtained by adding an extra to that wheel.
-
-| Track / Component | Status | Highlights |
-|---|---|---|
-| **Shared Core: Bitemporal ACL, Commit & CAS** | **Implemented** | 28 core tables + 12 pooled `UNLOGGED` overlay tables (96 leaf partitions), 5 trigger groups, 5-in-1 ACID commit, `current_epoch` fencing, `tstzrange` GiST exclusion, `O(1)` `observe()`, SHA-256 CAS, packaged `pgcompany-db-upgrade` CLI (`v0.1.1` on PyPI) |
-| **Shared Core: Domain Packs, Retrieval & SQL Verifier** | **0.1.1** | `knowledge_collab` (14 tools), `software_eng` (9 tools), `supply_chain` (7 tools), visible-set BM25 + `pgvector` HNSW, base `read_record_page()`, `EvidenceBundle`, `fork_company()`, triple `SQLTaskVerifier` + mutation proof |
-| **Track A: Synthesis, Diagnostics & Pooled Overlay** | **Implemented** | `quickstart_2min.py`, 6-axis LHS procedural synth (`20` companies in `8.86 s`), `extract_rl_tasks_from_company()`, 5-category 36-task diagnostics, 8-slot `UNLOGGED` Overlay (`110.4 steps/s` @ 64 concurrency) |
-| **Track B: LLM Layer, Virtual Time, Director & Inspector** | **Implemented** | `pgcompany[llm]` (`httpx`-only 5 dialects), `LLMDecisionAdapter`, 3-tier memory, off-PG zstd `log_segments`, `DiscreteEventScheduler`, 3-phase `DecisionBarrier`, `bootstrap_company()`, `continue_company()`, restricted `Director`, Dual-Lens `Inspector` |
-| **Track A: OpenEnv / MCP & trajectories** | **0.1.1** | HTTP/WS and MCP `2025-06-18`, `SplitTagFirewall`, `ToolShellRandomizer`, Parquet, RFT, DPO and training manifests for `verl`, `TRL` and `OpenRLHF` |
-| **Session tools** | **`main`** | [Opt-in search and paging](../guides/rlvr-and-overlay.md#session-retrieval) on base and overlay records, OpenEnv `POST /read_page` and WS `read_page`, MCP `env_read_page` |
-| **Task generation and evaluation** | **`main`** | [Four authoring paths](../guides/task-authoring-and-facets.md), separate asker and solver views, `QualityFacets`, resumable workers, [five-field scorecards and calibrated offline judges](../guides/task-authoring-and-facets.md#scorecards) |
-| **Creation and health** | **`main`** | `pgcompany-create`, `create_company()`, `run_company_simulation()` and [five-dimensional health reports](../guides/simulation-and-ops.md#health) |
-| **Import** | **`main`** | Binary bulk copy, archive restoration and resumable corpus import |
-| **Distributed scale** | **Planned** | Dual-lane queues, prefix-cache gateway and failover drills |
-
----
-
-## 5. Citation & License
-
-```bibtex
-@software{postgresqlcompany2026,
-  title   = {PostgreSQLCompany: A Bitemporal, Access-Controlled PostgreSQL 17 Kernel for Organization Simulation and Verifiable Agent Evaluation},
-  author  = {PostgreSQLCompany Contributors},
-  year    = {2026},
-  url     = {https://github.com/sunbohit/PostgreSQLCompany},
-  license = {Apache-2.0}
-}
+```bash
+uv run --extra llm pgcompany-create --mode simulate --days 2 --llm-config my-llm.yaml --confirm-live --max-usd 5 --max-tokens 500000 --json
 ```
 
-Licensed under the **Apache License 2.0**.
+For a model comparison, use the [diagnostic harness](../benchmarks.md#diagnostics) instead:
+
+```bash
+uv run --extra llm python benchmarks/cross_domain_model_diag.py --mode live-llm --config my-llm.yaml --profile primary_reasoning --confirm-live --max-usd 1
+```
+
+## Local development {#local-ci}
+
+From the checkout root:
+
+```bash
+uv run --extra dev python scripts/ci_local.py fast
+uv run --extra docs --extra llm mkdocs build --strict
+uv run --extra docs --extra llm mkdocs serve
+```
+
+The PostgreSQL gate (`uv run --extra dev python scripts/ci_local.py pg`) runs migrations **down to base** and back up. Run it only on an isolated test database. See [benchmarks](../benchmarks.md) for the smaller reproduction commands.
+
+??? info "Citation and license"
+    Use the actual release or commit you evaluated. [Apache License 2.0](https://github.com/sunbohit/PostgreSQLCompany/blob/main/LICENSE).
+
+    ```bibtex
+    @software{postgresqlcompany2026,
+      title = {PostgreSQLCompany: A Bitemporal, Access-Controlled PostgreSQL 17 Kernel for Organization Simulation and Verifiable Agent Evaluation},
+      author = {PostgreSQLCompany Contributors},
+      year = {2026},
+      url = {https://github.com/sunbohit/PostgreSQLCompany},
+      license = {Apache-2.0}
+    }
+    ```

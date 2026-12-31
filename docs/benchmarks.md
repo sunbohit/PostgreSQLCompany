@@ -1,115 +1,121 @@
 ---
-title: Empirical Benchmarks
-description: Live PostgreSQL 17 measurements for 10k hybrid retrieval, O(1) bitemporal EXPLAIN plans, 64-concurrency UNLOGGED Overlay rollouts, zero-copy forks, live LLM runtime evidence, and 500-actor cost economics.
+title: Benchmarks
+description: Reproduce the scripted controls and interpret PostgreSQL latency, concurrent rollouts, storage reuse and model cost estimates.
 ---
 
-# Empirical Benchmarks & Cost Model
+# What the benchmarks measure
 
-All database measurements below were collected on single-host Docker **PostgreSQL 17.12** (`paradedb/paradedb:0.28.4-pg17`, `pgvector 0.8.7`, `btree_gist 1.7`, `intarray`) behind **PgBouncer** (`transaction` pooling). Every section explicitly distinguishes **measured** figures from **modeled** scale projections.
+**The environment, not a model leaderboard.** The timings below come from a single Docker host running PostgreSQL 17.12 behind PgBouncer. The controls use scripted decisions unless a model provider is explicitly named.
 
-!!! info "Test inventory, not a model score"
-    At [c6bcc75](https://github.com/sunbohit/PostgreSQLCompany/commit/c6bcc75), pytest collected **487 tests**: 297 offline unit tests, 172 PostgreSQL integration tests and 18 Project Meridian acceptance and crash-injection tests. This count describes that source revision, not the 0.1.1 wheel.
+<dl class="pgc-stats">
+  <div><dt>Environment steps per second</dt><dd>110.4</dd></div>
+  <div><dt>Hot hybrid search</dt><dd>36.02 ms</dd></div>
+  <div><dt>Extra attachment bytes per fork</dt><dd>0 B</dd></div>
+</dl>
 
-    [CI](https://github.com/sunbohit/PostgreSQLCompany/actions) tests with warnings as errors, runs `mypy --strict`, checks isolated `core`, `env` and `llm` installs and audits teardown for residual rows and idle transactions. The 100% mutation kill rate concerns the tested verifier assertions, not agent accuracy.
+Use a [source checkout](getting-started/quickstart.md#setup) and an **isolated test database** for reproductions. The rollout benchmark recycles storage slots. Do not run it against shared experiments.
 
----
+## Check the diagnostic controls {#diagnostics}
 
-## 1. Pooled `UNLOGGED` Overlay — 64-Concurrency RLVR Rollouts
+```bash
+uv run --extra dev python benchmarks/cross_domain_model_diag.py --mode stub-suite
+```
 
-Run `uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64`. The pool has **8 storage slots**. Each round runs **64 concurrent branches**, for **320 rollouts in total** against one frozen company. The benchmark covers observation, hybrid search, a constrained write, a reservation conflict, verification, release and batch `TRUNCATE`.
+Two scripts run the same 36 tasks, 12 per industry. One follows the reference actions. The other deliberately gets things wrong so you can check how failures are counted.
 
-| Metric | Measured Result | Invariant / Target |
-|---|---|---|
-| **Verifier pass rate** | **`320 / 320` (`100%`)** | Triple `SQLTaskVerifier` (`base ⊕ branch_delta`) |
-| **Uncontended hot step p50** | **`23.05 ms`** | `< 50 ms` |
-| **64-concurrency burst throughput** | **`110.4 steps/s` (`9.05 ms/step`)** | Environment steps, no model inference |
-| **Worst-case slot `TRUNCATE`** | **`44.24 ms`** | O(1) batch recycle, non-blocking across slots |
-| **Catalog bloat (`pg_class_delta`)** | **`0`** | Zero dynamic `CREATE TABLE` / `DROP TABLE` |
-| **Frozen base mutation** | **`0 bytes`** | Row counts, max `commit_seq`, content hashes byte-identical |
-| **Connection hygiene** | **`0` `idle in transaction`** | `0` residual rows across all 40 core + overlay tables |
+| Control | Passed / valid | Environment errors |
+|---|---:|---:|
+| `golden_oracle` | 36 / 36 | 0 |
+| `fault_matrix_5cat_plus_infra` | 0 / 33 | 3 |
 
-!!! note "Measurement Transparency"
-    `110.4 steps/s` (`9.05 ms/step`) is amortized zero-think-time burst throughput when 64 threads hit a single-host Docker PG 17 + 24-connection PgBouncer pool simultaneously, while `23.05 ms` is uncontended hot-step p50. In real RL rollouts, multi-second LLM calls naturally stagger database steps; hammering a 24-connection pool with 64 zero-think threads incurs higher per-step queueing latency.
+The second result is **expected**. Three requests encountered infrastructure errors and do not count as wrong answers. The other 33 failed for these reasons:
 
----
+| Failure | Count | Example |
+|---|---:|---|
+| Unauthorized disclosure | 6 | Quoted a budget after access was revoked |
+| Future information | 6 | Cited minutes that had not been published |
+| Incorrect attribution | 3 | Mistook a colleague’s promise for an assigned task |
+| Collateral damage | 6 | Changed an unrelated checklist |
+| Over-refusal | 12 | Refused a question the employee could answer |
 
-## 2. In-Database Hybrid Retrieval (10,000 Documents, 5-Run Median)
+Unclassified failures stay in `Other` (zero in this run). For repeated trials, see [why the denominator matters](guides/task-authoring-and-facets.md#scorecards). The [transfer harness](https://github.com/sunbohit/PostgreSQLCompany/blob/main/benchmarks/eval_cross_domain_transfer.py) separately checks unseen workplaces, multi-step tool use and general capability.
 
-Workload: 10,000 documents ingested via `COPY` with `HALFVEC(384)` embeddings, pure Partial HNSW plan (zero `Seq Scan`, zero `Incremental Sort`), 5 independent runs of `uv run python scripts/bench_retrieval.py --docs 10000` (median `EmbedWorker` micro-batch backfill rate: `128 chunks` in `183.2 ms` ≈ **`699 chunks/s`**):
+## Search latency {#retrieval}
 
-| Query Regime | Cache Layer | `embed_ms` | `sql_ms` | `rerank_ms` | `render_ms` | `total_ms` |
-|---|---|---:|---:|---:|---:|---:|
-| Cold live hybrid | `computed` | `4.63` | `42.79` | `0.00` | `0.08` | **`50.31`** |
-| Warm live hybrid (L2 PG `UNLOGGED` cache) | `pg_cache` | `1.16` | `37.26` | `0.00` | `0.08` | **`40.49`** |
-| Hot live hybrid (L1 process LRU) | `lru` | `0.03` | `35.83` | `0.00` | `0.12` | **`36.02`** |
-| Exact code phrase + lexical rerank (`HP-2601`) | `computed` | `4.95` | `34.02` | `0.09` | `0.02` | **`43.10`** |
-| Historical bitemporal slice (`seq=1`) | `lru` | `0.03` | `59.95` | `0.00` | `0.08` | **`60.08`** |
+Five-run medians over **10,000 documents** with 384-dimensional vectors. The bars compare total elapsed time, starting at zero. Lower is faster.
 
----
+<dl class="pgc-chart">
+  <div><dt>Cold cache</dt><dd style="--ms:50.31">50.31 ms</dd></div>
+  <div><dt>Database cache</dt><dd style="--ms:40.49">40.49 ms</dd></div>
+  <div><dt>Process cache</dt><dd style="--ms:36.02">36.02 ms</dd></div>
+  <div><dt>Exact phrase</dt><dd style="--ms:43.10">43.10 ms</dd></div>
+  <div><dt>Historical view</dt><dd style="--ms:60.08">60.08 ms</dd></div>
+</dl>
 
-## 3. Bitemporal Query Plans (`EXPLAIN ANALYZE`, 5,000 Multi-Version Rows)
+```bash
+uv run python scripts/bench_retrieval.py --docs 10000
+```
 
-The [plan test](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_observe_explain_plans.py) uses 2,500 entities with two versions each and 200 membership rows, after `ANALYZE`. These are SQL execution times, not end-to-end agent latencies.
+??? example "Query stages and indexes"
+    Timings in milliseconds. The exact phrase was `HP-2601`; the historical view used `seq=1`. The embedding worker backfilled 128 chunks in 183.2 ms (median).
 
-| Query Path | Primary Index Plan | `shared hit` | Execution Time | `Seq Scan` |
-|---|---|---:|---:|:---:|
-| `FRONTIER_CHECK_SQL` | 3× `Index Only Scan` (`idx_ev_superseded_avail`, `idx_gm_avail`, `idx_gm_superseded_avail`; `Heap Fetches: 0`) | 4 | **`0.032 ms`** | `0` |
-| `LIVE_OBSERVE_SQL` | `Bitmap Index Scan` on `idx_ev_live_acl_gin` | 3 | **`0.077 ms`** | `0` |
-| `BITEMPORAL_OBSERVE_SQL` | `Index Scan` on `entity_versions_company_id_commit_seq_entity_id_key` | 12 | **`0.157 ms`** | `0` |
+    | Query | Embed | SQL | Rerank | Render |
+    |---|---:|---:|---:|---:|
+    | Cold | 4.63 | 42.79 | 0.00 | 0.08 |
+    | Database cache | 1.16 | 37.26 | 0.00 | 0.08 |
+    | Process cache | 0.03 | 35.83 | 0.00 | 0.12 |
+    | Exact phrase | 4.95 | 34.02 | 0.09 | 0.02 |
+    | Historical | 0.03 | 59.95 | 0.00 | 0.08 |
 
----
+    A separate [query-plan test](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_observe_explain_plans.py) used 2,500 entities with two versions each, plus 200 memberships, after `ANALYZE`. The frontier check took **0.032 ms** (index-only scans), the current ACL query **0.077 ms** (bitmap index scan) and the historical query **0.157 ms** (index scan). None required a sequential scan. These are SQL execution times, not entire searches.
 
-## 4. Logical Snapshots, Zero-Copy Fork & Procedural Synthesis
+## Concurrent rollouts {#rollouts}
 
-| Operation | Workload | Measured Latency | Disk / LLM Cost |
-|---|---|---|---|
-| `quickstart_2min.py` | 4-person company, ACL hybrid search, write, SQL verify & mutation proof | **`0.346 s`** | **`$0`** |
-| `synthesize_light_companies()` + tasks | **`20` orthogonal companies** (3 industries) + 5-check closure + **`120` calibrated tasks** | **`8.86 s`** | **`$0`** |
-| `create_logical_snapshot()` | Single-row MVCC insert (zero `FOR UPDATE` lock on `companies`) | **`6.06 ms`** | **`0 B`** CAS copy |
-| `fork_company()` | `10,000` entities + `50 MiB` CAS blobs (`REPEATABLE READ` + retry) | **`398.4 ms`** | **`0 B`** CAS copy (`ref_count: 1 -> 2`) |
+```bash
+uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
+```
 
-The [fork test](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_snapshot_and_fork_pg.py) uses five 10 MiB attachments. PostgreSQL copies relational rows with `INSERT … SELECT` and bounded retries on `SerializationFailure`. It increments blob reference counts in ascending `binary_sha256` order. **0 B refers only to duplicated attachment bytes.**
+Five rounds of 64 concurrent branches reused the same frozen company across eight storage slots. **320 of 320** scripted rollouts passed verification. Each exercised observation, search, a write, a reservation conflict and cleanup.
 
----
+| Measurement | Result | Interpretation |
+|---|---:|---|
+| Uncontended step, median | 23.05 ms | Latency of a single hot step |
+| Burst throughput | 110.4 steps/s | Combined work across all clients without model inference |
+| Slowest observed slot recycle | 44.24 ms | Batch cleanup, not a per-step cost |
 
-## 5. Live LLM Runtime, Zero-DB-During-LLM & Prefix Cache Evidence
+**9.05 ms per step is the reciprocal of throughput**, not the time a client waits. The harness uses a client pool of up to 24 connections; simultaneous requests may queue. The run left the base unchanged, no new catalog objects, no residual overlay rows and no idle transactions.
 
-| Runtime Property | Verification Setup | Measured Result |
-|---|---|---|
-| **Zero-DB-During-LLM Gate** | Simulated `8.0 s` model call; poll `pg_stat_activity` every `200 ms` (at least 20 samples) vs. `sleep(6.0)` in an open transaction | Peak `idle in transaction` = **`0`** during inference; PostgreSQL terminated the control at **`5 s`** |
-| **Zero-Vendor-SDK `pgcompany[llm]`** | Isolated wheel installs for `[core]`/`[env]`/`[llm]` + live `pgcompany-llm-probe --confirm-live` | `0` HTTP/SDKs in `[core]`/`[env]`; **`4/4`** checks passed on `openai_responses` & `openai_chat` |
-| **Multi-actor prefix cache** | Live Azure OpenAI on PG 17: Meridian T1 and a five-actor run across Shanghai and Los Angeles | Cache hits **`82.3%`** (`$0.000981`) and **`99.8%–99.9%`** (`$0.005775`); the idle actor returned `WAIT:no_actionable_work`. The external client authored its own mail with no internal disclosures observed. |
-| **Offline spool circuit breaker** | Object-store outage with a `256 KiB` cap and `960 KiB` input; scan all PostgreSQL tables | Disk **`<= 256 KiB`** throughout; **`60/60`** usage records preserved (`surviving + dropped == 60`); **`0`** raw answers found in PostgreSQL or `DEBUG` logs |
+## Company creation and forks {#forks}
 
----
+| Operation | Workload | Elapsed |
+|---|---|---:|
+| Demo | Four employees, search, write and verification | 0.346 s |
+| Synthesis | 20 companies and 120 calibrated tasks | 8.86 s |
+| Logical snapshot | Record a point in history | 6.06 ms |
+| Fork | 10,000 entities and 50 MiB of attachments | 398.4 ms |
 
-## 6. Cross-Industry 36-Task Failure Diagnostics (Offline Harness Calibration)
+The [fork test](https://github.com/sunbohit/PostgreSQLCompany/blob/main/tests/integration/test_snapshot_and_fork_pg.py) uses five 10 MiB attachments. PostgreSQL copies relational rows and increments reference counts for existing blobs. **0 B refers only to duplicated attachment content.**
 
-`uv run python benchmarks/cross_domain_model_diag.py --mode stub-suite` runs two scripted controls on 12 tasks per domain. Passed trials plus all failure categories, including `Other`, equal `Valid`. Infrastructure errors are reported separately. **These are not live model results.**
+## Model costs and limits {#scope-and-trade-offs}
 
-| Runner (`36` tasks across 3 industries) | Valid | Pass% | Perm Breach | Temp Leak | Attribution | Collateral | Over-Refusal | Other | InfraErr (Excl.) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `stub:golden_oracle` (solvability) | 36 | `100.0%` | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `stub:fault_matrix_5cat_plus_infra` (attribution) | 33 | `0.0%` | 6 | 6 | 3 | 6 | 12 | 0 | 3 |
+SQL verification uses no model judge. Live generation or inference may still incur provider charges. Reusing a snapshot saves the cost of regenerating the company, not database compute, storage or later calls.
 
----
+??? note "Planning estimates, not measurements: 500 actors and about 150,000 entities"
+    | Initial generation method | Estimated model spend | Time |
+    |---|---:|---|
+    | Procedural templates | $0 | Minutes |
+    | Templates plus live simulation | $400–550 | 1–3 hours |
+    | Full live simulation | $1,100–1,600 | Several hours |
 
-## 7. Scale Cost & Zero-Copy Reuse Economics (500 Actors / ~150k Entities)
+    The hybrid estimate assumes tiered routing and at least 90% prompt-prefix cache hits. These are not prices or throughput guarantees.
 
-The first three rows estimate model spend to **generate** the initial company. Reusing it does not repeat that generation. The `$0` reuse column excludes storage, database compute and any new inference during an episode or continuation. The last row reports smaller measured workloads, not a 500-actor measurement.
+??? note "What the runtime tests actually observed"
+    - During a simulated eight-second model call, `pg_stat_activity` showed no idle transaction in 200 ms samples. A control that slept inside a transaction hit the five-second timeout.
+    - Two small Azure OpenAI runs observed prefix-cache hit rates of 82.3% and 99.8–99.9%, costing $0.000981 and $0.005775 respectively. These are workload-specific.
+    - During a storage outage, the spool stayed within a configured 256 KiB cap. Surviving plus dropped records accounted for all 60 events; no raw answers were found in the tested PostgreSQL tables or debug logs.
 
-| Generation Mode (500 Actors / ~150k Entities) | Basis | Estimated Cost | Wall-Clock Time | Downstream Reuse |
-|---|---|---|---|---|
-| **Procedural** (`sample_enterprise_structures` + templates) | Measured kernel / Modeled at 500-actor scale | **`$0`** | Minutes | `$0` |
-| **Hybrid** (procedural seed + live multi-actor simulation) | Modeled Estimate (tiered routing + >=90% prefix cache) | **`~$400–$550`** | `1–3 h` | `$0` |
-| **Full-horizon live multi-actor** | Modeled Estimate | **`~$1.1k–$1.6k`** | Several hours | `$0` |
-| **Downstream reuse** (`fork_company`, `continue_company`, pooled Overlay) | Measured: 10k-entity fork `398.4 ms`, `0 B` CAS copy; overlay burst `110.4 steps/s` | **`$0`** to regenerate the base | ms–seconds | Reuse snapshots for evaluation or RL |
+The database runs used ParadeDB `0.28.4-pg17` and `pgvector` 0.8.7. Visible-set BM25 rescoring is stable when all visible matches fit the candidate pool. Approximate vector search shares an index graph, so changes can affect neighbors. The tests cover typed business actions, not a browser GUI or distributed failover.
 
----
+## Code verification {#test-inventory}
 
-## Scope & Design Trade-offs {#scope-and-trade-offs}
-
-- **Per-enterprise commit serialization**: Allocating `commit_seq` via a row update on `companies` eliminates cross-enterprise contention and guarantees strict causal total order, at the cost of serializing concurrent writes within a single enterprise.
-- **Visible-set BM25 vs. approximate HNSW boundary**: Okapi BM25 rescoring over the principal's authorized candidate set guarantees `0.000000` non-interference whenever $|V_p(q)| \le K_{\mathrm{cand}}$; in hybrid mode, the shared partition `pgvector` HNSW graph may exhibit minor approximate topology boundary effects.
-- **No pixel-level GUI simulation**: Actors interact through typed domain-semantic tools rather than rendered browsers or OS desktops — complementary to GUI/OS benchmarks.
-- **Single-node measurement scope**: All empirical timings above come from single-host Docker runs; distributed saturation benchmarks (`50+` concurrent enterprises, `100k+` entities, read-replica separation, and Pilot Light failover drills) belong to the upcoming distributed scale phase.
+At [a36b090](https://github.com/sunbohit/PostgreSQLCompany/commit/a36b090), **499 tests passed**: [307 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/52949326056) plus [174 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/52949326000). This is a source revision, not a test count for PyPI 0.1.1. [Run the local checks](reference/cli-and-config.md#local-ci).

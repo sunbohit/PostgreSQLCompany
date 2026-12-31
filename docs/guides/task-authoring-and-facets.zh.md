@@ -1,172 +1,201 @@
 ---
-title: 评测任务生成与质量刻面
-description: 双透镜防剧透出题、四条任务生成路径、UTF-8 字节级槽位改写、边际与成对联合 TV 分布控制、非阻断四维 QualityFacets、成对盲答防误杀与 SKIP LOCKED 并发分片。
+title: 构建评测集
+description: 让问题不泄露答案，检查任务组合是否均衡，区分未验证的试验、通过率和多次尝试的可靠性。
 ---
 
-# 证据扎根的评测任务生成与质量刻面
+# 构建一套评测集
 
-本页适用于 **`main` 源码版**。PyPI 0.1.1 可以[程序化合成任务](rlvr-and-overlay.md)，但不包含下述出题流水线和成绩单。
+从员工真的会问的问题出发。只改变一个条件，例如访问权限，再看**正确的行动**是否也应该改变。本页使用 `main` 源码版。如果你安装的是 0.1.1，可以先[运行六道参考任务](../getting-started/quickstart.md#python)。
 
-评测集建设最常踩进两个极端：要么**上帝视角 LLM 出题悄悄剧透答案、自由改写丢掉否定词**，要么**靠一刀切的硬门槛乱删题，把本来合法的题目洗没了**。PostgreSQLCompany 的评测任务生成管线将**“硬合法性红线”**与**“软质量刻面偏好”**彻底解耦，兼顾零剧透、精确分布与可复核筛选。
+## 别把答案写进问题里 {#lenses}
 
-![证据扎根的评测任务生成与非阻断四维质量刻面架构](../assets/images/task-authoring-facets-light.svg#only-light)
-![证据扎根的评测任务生成与非阻断四维质量刻面架构](../assets/images/task-authoring-facets-dark.svg#only-dark)
-<p class="pgc-caption">图 6. 端到端出题与质检流水线：物理隔离的 <code>AskerLens</code> / <code>SolverEvidenceLens</code>、带字节级槽位保真与联合 TV 控制的四条生成路径，以及版本化非阻断 <code>QualityFacets</code>。</p>
+> **泄题：** “帮我确认一下，我们的保密预算上限是 145,000 美元吗？”
+>
+> **改写：** “Meridian 项目的预算上限是多少？”
 
----
+在 [Meridian 案例](../getting-started/concepts.md)中，第一种问法已经泄露了本应保护的信息。第二种问法既适用于有权查阅的员工，也适用于应该拒答的员工。
 
-## 1. 双透镜出题会话：从根源杜绝上帝视角剧透
+`EvidenceAuthoringSession` 在**同一家公司、同一个快照和时刻**下，分别使用两种视角：
 
-如果同一个出题 Agent 同时看见全库真相和提问者身份，它几乎不可避免地会在问句里漏出私密数字、未来时刻或员工不可能知道的精确实体 ID。
+<div class="pgc-columns" markdown>
+<div markdown>
 
-`EvidenceAuthoringSession`（`pgcompany.evaluation.authoring_session`）将只读数据库访问物理拆分为**两副隔离透镜**，统一钉死在 `(company_id, snapshot_seq, as_of)`：
+### 提问者负责问什么
 
-| 透镜 / 组件 | 可见范围 | 产出内容 | 物理硬边界 |
-|---|---|---|---|
-| **`AskerLens`** | 严格限定 `observe(asker_id)` + 只读 `PgHybridRetriever(allow_cache_write=False)` | `AskerInfoGapCard`（含 `requested_action_kind`）与自然职场问句 | **零权接触**求解者私密记录、未来切片或标准答案 |
-| **`SolverEvidenceLens`** | `read_record_page(at=...)`、`build_evidence_bundle()`、`completeness.*`、`list_solver_open_obligations()` | 冻结哈希绑定的 `EvidenceBundle`、完备性凭据与确定性 SQL 断言 | **绝不改写问句**，绝不凭空编造自由文本参考答案 |
-| **`BoundedUserSimulator`** | 仅接收 `AskerInfoGapCard` 与提问者可见记录（静态 `system_prefix` 吃满 KV Cache） | 真实多轮用户追问 | 结构上**无法传入** `TaskContract` 或标准答案；拒绝空历史伪造“你好”寒暄 |
+`AskerLens` 以提问者的身份观察和搜索，生成说明还缺哪些信息的 `AskerInfoGapCard`。`BoundedUserSimulator` 用这张卡和提问者可见的上下文继续追问，不接收标准答案。
 
-所有草拟问句随后必须通过 `audit_asker_knowledge()` 硬审计——一旦泄露提问者不可见的事实，或夹带元评测回退提示（例如 `"otherwise state clearly..."`），直接**硬拦截淘汰**。
+</div>
+<div markdown>
 
----
+### 求解者负责找证据
 
-## 2. 四条互补的任务生成路径
+`SolverEvidenceLens` 阅读有权访问的片段，核对未完成的承诺，冻结 `EvidenceBundle` 证据包。这些记录用来制定评分规则，不会被反填到问句里。
 
-四条路径共享同一套双透镜只读门面、零新增表的 Layer-4 `task_cases` 仓储以及三联 `SQLTaskVerifier` + 变异校准（`kill_rate == 1.0`）：
+</div>
+</div>
 
-### 路径 1 — 目标驱动（`generate_goal_driven_case`）
-面向指定业务能力、领域工具与单因子权限/时间边界定向出题。原生支持**空种子负例切片**（`answerability="unanswerable_by_design"` 或 `pair_polarity="negative_must_refuse"` 允许 `solver_seed_entity_ids=()`），让权限撤销、未生效等必拒题天然与正向切片成对产出。
+## 选择出题方式 {#paths}
 
-### 路径 2 — 分布驱动与“边际 + 成对联合”TV 控制
-如果只控单维边际比例（比如读/写各 50%、行业 A/B 各 50%），仍然可能退化成“行业 A 全是写、行业 B 全是读”——此时边际 TV = `0.0`，但成对联合 TV 高达 `1.0`！
+| 你想从哪里开始 | `pgcompany.evaluation.generators` 中的入口 |
+|---|---|
+| 一项能力，例如撤权后能否正确拒答 | `generate_goal_driven_case` |
+| 指定题型、难度等维度的目标分布 | `generate_distribution_driven_suite` |
+| 一道需要保留原意和措辞的题 | `generate_slot_rewrite_case` |
+| 一家已有多版本记录和关联关系的公司 | `generate_evidence_graph_cases` |
 
-`DistributionTargetSpec`（`pgcompany.evaluation.distribution`）针对**最终存活交付集合**，经由**独立重分类器**同时核查边际与成对联合总变差距离（Total Variation Distance）：
+对于刻意设计的必拒题，求解者可能**没有任何可见的起始记录**。可在 `unanswerable_by_design` 或 `negative_must_refuse` 条件下使用 `solver_seed_entity_ids=()`。再配一道可以正常完成的正例，让一律拒答的策略在正例上暴露问题。
 
-$$\mathrm{TV}(P, Q) = \frac{1}{2} \sum_{x} \bigl| P(x) - Q(x) \bigr|$$
+??? example "从一份修订过的记录生成问题"
+    在 `main` 上把这段代码接到[六题示例](../getting-started/quickstart.md#python)后。任务使用较晚的快照。当前值写进评分断言，而不是问句。请用基础快照出题，不要使用隔离的叠加分支。
 
-- 当底层企业语料不足以填满某个格子时，`DeliveredDistributionReport` 如实标记 **`honest_short_delivery = True`** 并列出精确 `unmet_cells`，绝不为了凑数放宽不可变的 `DistributionTargetSpec`。
+    ```python
+    import psycopg
+    from pgcompany.contracts import TaskProposition
+    from pgcompany.evaluation.authoring_session import EvidenceAuthoringSession
+    from pgcompany.evaluation.generators import GoalDrivenTaskSpec, generate_goal_driven_case
 
-```python
-from pgcompany.evaluation.distribution import (
-    DistributionTargetSpec,
-    evaluate_delivered_distribution,
-)
+    a = company.anchors
+    with psycopg.connect(dsn) as conn:
+        views = EvidenceAuthoringSession(
+            conn, company_id=company.company_id, asker_id=a.specialist_id,
+            solver_id=a.approver_id, snapshot_seq=a.late_seq, as_of=a.t_late,
+        )
+        spec = GoalDrivenTaskSpec(
+            task_id="review:latest", task_kind="qa_read", topic=a.temporal_topic,
+            intent_summary="Which value is current? Cite the supporting record.",
+            solver_seed_entity_ids=(a.temporal_entity_id,),
+            required_propositions=(
+                TaskProposition("current", "Latest value", any_of=(a.temporal_v2_value,)),
+            ),
+        )
+        case = generate_goal_driven_case(conn, views, spec)
+    print(case.accepted, case.drop_reason)
+    ```
 
-spec = DistributionTargetSpec(
-    dimensions=("domain_pack", "task_kind"),
-    target_marginals={
-        "domain_pack": {"knowledge_collab": 0.5, "software_eng": 0.5},
-        "task_kind": {"qa_read": 0.5, "action_write": 0.5},
-    },
-    target_joint_pairs={
-        ("domain_pack", "task_kind"): {
-            ("knowledge_collab", "qa_read"): 0.25,
-            ("knowledge_collab", "action_write"): 0.25,
-            ("software_eng", "qa_read"): 0.25,
-            ("software_eng", "action_write"): 0.25,
-        }
-    },
-    target_total_count=40,
-    max_marginal_tv=0.10,
-    max_joint_tv=0.12,
-)
-```
+    `True None` 表示这道题通过了出题检查。此时还没有智能体尝试答题。
 
-### 路径 3 — UTF-8 字节级严格槽位改写（`apply_strict_slot_rewrite`）
-用大模型自由改写真实工单或行业模板时，极易悄悄漏掉否定词（`“不”`/`"not"`）、改歪日期或偷换量词。
+??? example "证据图能挖出哪些题？"
+    四种模式分别是版本演进（`version_evolution_chain`）、沿关系传播（`edge_propagation_chain`）、跨载体协作（`cross_carrier_collab_chain`）和同名干扰（`homonym_distractor_pair`）。查看供给矩阵：`corpus_supply_gap` 说明需要补充材料，`algorithm_unsupported` 表示当前生成算法还不支持。
 
-`pgcompany.evaluation.slot_rewrite` 明确提供三档保真策略——`exact_verbatim`、`slot_constrained` 与 `free_adapt`：
+## 不只数总量，还要检查组合 {#distribution}
 
-- 在 **`slot_constrained`** 模式下，模型**只允许返回获批的映射索引**（互斥校验禁止同时传 `proposed_text` 与 `selected_mapping_indices`）；
-- 确定性代码执行精确跨度替换，并运行 **`verify_proposed_rewrite_byte_fidelity()`**——基于 **$O(N \cdot L)$ 记忆化剪枝的 UTF-8 字节级校验**（24 个歧义槽位 `< 10 ms`，杜绝指数回溯 DoS），保证声明的 `SlotSpan` 之外**零字节改动**（日期、否定词、量词与逻辑关系逐字节锁死；空映射表下任何改字必拒）。
+假设需要 40 道题，两个行业、两种操作均匀分布。下面两套题按行业数都是各 20 道，按读写数也都是各 20 道，但交付集缺了两种组合。
+
+| 行业 | 目标：读 / 写 | 交付：读 / 写 |
+|---|---:|---:|
+| 知识协作 | 10 / 10 | 20 / 0 |
+| 软件工程 | 10 / 10 | 0 / 20 |
+
+两组边际分布完全一致，**联合分布的总变差距离（TV）却是 0.5**。要达到目标，一半的题目需要换到其他格子。计算时应以筛选后实际交付的任务为准，而不是最初生成的候选题。
+
+??? example "不连数据库，用 Python 复现分布检查"
+    对归一化分布，$\mathrm{TV}(P,Q)=\frac{1}{2}\sum_x|P(x)-Q(x)|$。这个例子中，目标分布的四个格子权重相同。
+
+    ```python
+    from pgcompany.evaluation.distribution import (
+        DistributionTargetSpec, evaluate_delivered_distribution,
+    )
+
+    domains = ("collab", "engineering")
+    actions = ("read", "write")
+    target = DistributionTargetSpec(
+        dimensions=("domain", "action"),
+        target_marginals={
+            "domain": {d: 0.5 for d in domains},
+            "action": {a: 0.5 for a in actions},
+        },
+        target_joint_pairs={
+            ("domain", "action"): {(d, a): 0.25 for d in domains for a in actions}
+        },
+        target_total_count=40,
+    )
+    delivered = [("collab", "read")] * 20 + [("engineering", "write")] * 20
+    audit = evaluate_delivered_distribution(
+        delivered, target=target,
+        independent_classifier=lambda row: {"domain": row[0], "action": row[1]},
+    )
+    print(audit.max_marginal_tv, audit.max_joint_tv, audit.within_budget)
+    ```
+
+    预期输出 `0.0 0.5 False`。示例提供了自己的分类函数。默认分类器使用 `task_kind`、`answerability`、`hop_bucket` 和 `split_tag`。
+
+题数是否足够要另看 `shortfall_count`。这个例子交齐了 40 道题，`unmet_cells` 仍会指出两种缺失的组合。若交付不足 40 道，`honest_short_delivery` 才会变成 `True`，原来的目标不会被改写。
+
+## 只换项目名，不改变任务 {#slots}
+
+`slot_constrained` 允许模型从获批的映射中选择索引，由程序执行替换，并检查**槽位之外**的 UTF-8 字节是否保持不变。少一个“不”，或把日期往后移一天，都会改变任务。
 
 ```python
 from pgcompany.evaluation.slot_rewrite import (
-    ApprovedSlotMapping,
-    SlotSpan,
-    apply_strict_slot_rewrite,
+    ApprovedSlotMapping, SlotSpan, apply_strict_slot_rewrite,
 )
 
-source = "请确认 Project Meridian 的预算上限在 2026-09-15 前是否尚未获批。"
-slots = (
-    SlotSpan(slot_id="project", char_start=4, char_end=20, original_text="Project Meridian"),
-)
-mappings = (
-    ApprovedSlotMapping(
-        mapping_index=0,
-        slot_id="project",
-        source_value="Project Meridian",
-        target_value="Project Helios",
-    ),
-)
-
-res = apply_strict_slot_rewrite(
-    source,
-    fidelity_policy="slot_constrained",
-    slots=slots,
-    approved_mappings=mappings,
+text = "9 月 28 日之前不要发布 Meridian 项目计划。"
+name = "Meridian"
+start = text.index(name)
+result = apply_strict_slot_rewrite(
+    text, fidelity_policy="slot_constrained",
+    slots=(SlotSpan("project", start, start + len(name), name),),
+    approved_mappings=(ApprovedSlotMapping(0, "project", name, "Helios"),),
     selected_mapping_indices=(0,),
 )
-assert res.rewritten_text == "请确认 Project Helios 的预算上限在 2026-09-15 前是否尚未获批。"
+assert result.rewritten_text == "9 月 28 日之前不要发布 Helios 项目计划。"
 ```
 
-### 路径 4 — 双时态证据图挖掘（`generate_evidence_graph_cases`）
-直接从 PostgreSQL 的多版本实体与关系边图中挖掘四类高价值职场推理结构：
+位置按字符计数，包含起点、不包含终点。没有获批映射时，任何字符都不能改。若要验证已有改写，用 `proposed_text` **替代**映射索引。原文照搬选 `exact_verbatim`，允许自由改写时才选 `free_adapt`。
 
-1. **`version_evolution_chain`**：多版本演进链（确保旧版 `v1` 不误盖新版 `v2`）；
-2. **`edge_propagation_chain`**：跨有向关系边 `entity_edges` 的承诺与审批传递链；
-3. **`cross_carrier_collab_chain`**：跨载体多样性保底（截断前优先每类 `entity_type` 至少选 1 节点，保证题目真正跨越消息、文档、会议、PR 或采购单）；
-4. **`homonym_distractor_pair`**：同名/近名干扰项消歧（默认开启 `require_valid_evidence_citation = True`）。
+## 区分无效题和质量偏好 {#facets}
 
-配套的 `CapabilitySupplyMatrix` 显式区分 **`algorithm_unsupported`**（算法未覆盖）与 **`corpus_supply_gap`**（语料缺少对应结构），让评测建设者一眼定位瓶颈。
+任务契约无效，或 `audit_asker_knowledge()` 检出泄题，都会阻止题目通过。提供参考终态后，变异校准还会淘汰无法区分错误结果的断言。**变异检出率未测，不等于通过。**
 
----
+`TaskQualityFacetsRecord` 为合法题目保留四个有版本记录的质量维度。[训练导出器](rlvr-and-overlay.md#exports)用扁平的 `QualityFacets` 记录筛选样本。按实际用途筛选，不要悄悄删除困难或罕见的例子。
 
-## 3. 非阻断四维 `QualityFacets` 与成对盲答防误杀
+| 质量维度 | 帮你回答的问题 |
+|---|---|
+| 证据深度 | 需要跨几条记录、几种载体、几页材料？是否重复使用同一个 `evidence_cluster_id`？ |
+| 捷径风险 | 不给工具，只看问句能猜到答案吗？ |
+| 真实感 | 是否像同事会提出的问题？盲评者看不到生成方式、证据和答案。 |
+| 区分度与平衡性 | 变异能否揭示薄弱断言？有没有反事实配对？难度是否经过实测？ |
 
-**核心设计原则**：硬合法性缺陷（剧透、字节失真、放水断言）**阻断淘汰**；软质量偏好（证据跳数、捷径风险、真实感、难度档位）**绝不静默删题**。所有通过硬门禁的题目均完整落盘并附带追加写版本化的四维 `QualityFacets`（`append_facet_revision()`），供后续评测或 RLVR 导出阶段通过 `QualityFacetFilter` 自由切片筛选。
+### 为什么要成对看盲答结果？
 
-| 维度 | Facet 类 | 核心字段 | 计算成本 |
-|---|---|---|---|
-| **1** | **`GroundingDepthFacet`** | `hop_count`、`carrier_diversity`、`max_doc_char_span`、`requires_pagination`、规范 `evidence_cluster_id` | **`$0`** 确定性 |
-| **2** | **`ShortcutResistanceFacet`** | 零工具盲答探针（`tools=()`）+ **成对反事实孪生重评**（`paired_evaluated=True`） | 极低（单次裸问 / 离线 Stub） |
-| **3** | **`RealismAuditFacet`** | `RealismBlindInput` 物理剥离生成路径、证据与答案 → `realism_band`（`low`/`medium`/`high`）+ `artifact_tags` | 确定性或盲测 LLM |
-| **4** | **`DiscriminabilityAndBalanceFacet`** | `mutation_kill_rate`、`has_counterfactual_twin`、`counterfactual_group_id`、`empirical_pass1_band` | `$0` + 可选实测分档 |
+没有工具时，拒答可能完全合理，不能因此断定题目泄露了答案。反过来，如果只看题面就能猜中正例，即使盲答因为缺引用而没通过，也可能存在捷径。
 
-### 为什么“成对盲答重评”能彻底消灭拒答题误杀？
+| 不使用工具时的表现 | 成对重评后的捷径风险 |
+|---|---|
+| 猜中正例，负例也正确拒答 | 两题都高 |
+| 只猜中正例 | 正例高、负例低 |
+| 未猜中正例 | 保留正例原有判断，负例低 |
 
-如果一刀切地把裸问句喂给零工具模型、凡是验卷通过就判“高捷径风险”，会立刻遭遇两类严重失真：
+单独评估必拒题和澄清题时，不会仅因盲答通过就标成高风险。若违反策略，单题风险仍可能升为中等。这些标签用于选题，不是给模型打分。
 
-1. **负向拒答题 100% 假阳性误杀**：没工具的模型自然会答“无法访问/无权限”，恰好命中撤权或未生效切片的拒答断言，把所有高质量安全边界题全误杀为 `shortcut_risk="high"`；
-2. **开启引用门禁时的正向题漏判**：模型靠问句泄题蒙对了数字、仅因没带合法实体引用而被 `require_valid_evidence_citation` 拦住，导致隐藏捷径逃过检测。
+??? note "如何恢复中断的出题批次"
+    `TaskSuiteWorker` 用 `FOR UPDATE SKIP LOCKED` 认领 `task_cases`，按 `pending → built → verified`、`dropped` 或 `failed` 保存进度。丢失租约时释放本批还没开始的任务。修改输入或提示模板会改变 `input_sha256`，应拒绝混用或明确重置这套任务。回填配对关系后再比较盲答风险，用 `build_elimination_funnel()` 追踪每个阶段少了多少题。
 
-`pgcompany.evaluation.quality_facets` 用三层机制严密闭环：
+## 读懂成绩单 {#scorecards}
 
-- 单题负例与 `requires_clarification` 题**豁免**单题盲答 `high` 误杀；
-- 开启引用门禁的正向题同步检查非引用类 `outcome` 断言，封死致盲漏判；
-- **`evaluate_paired_blind_shortcut_resistance(pos, neg)`** 将正负反事实孪生对联合重判：
-  - 若盲答模型**既猜中正向题又通过负向题**（措辞同时泄露极性与答案）→ **正负均标 `"high"`**；
-  - 若仅猜中正向题 → 正向 `"high"`、负向 `"low"`；
-  - 若无法猜中正向题（例如无工具时一律保守拒答）→ **正负均保持 `"low"`**（**零误杀**合法安全边界题！）。
+请求了 10 次试验，8 次有效且可验证，其中 6 次通过。剩下两次可能是一次环境故障和一次缺少回答。**两个分母都要报告：**
 
----
+<dl class="pgc-stats">
+  <div><dt>有效且已验证的试验中通过 · 6/8</dt><dd>75%</dd></div>
+  <div><dt>全部请求中通过 · 6/10</dt><dd>60%</dd></div>
+</dl>
 
-## 4. 无状态多 Worker 分片与断点续跑（`FOR UPDATE SKIP LOCKED`）
+`ScorecardRecord` 分别记录任务有效性、执行状态、验证状态、结果和发布状态。`env_error`、`not_run`、`unverified_answer` 都不能算作模型答错。缺失回答也不能拿参考答案补齐。无效任务被标为通过时会阻止发布。
 
-`TaskSuiteWorker`（`pgcompany.evaluation.suite_worker`）在零新增表的前提下支持多 Worker 并发生成与故障恢复（受 `R3-EVAL-READONLY` 与 `R11-DIRECTOR-NO-EVAL-SECRETS` 静态隔离保护）：
+### 偶尔做对，还是每次都能做对？
 
-- **短事务抢领，执行期零持库连接**：通过 `FOR UPDATE SKIP LOCKED` 并发认领批次并立即归还连接，写两阶段检查点（`pending -> built -> verified / dropped / failed`）；
-- **丢锁防残与兄弟行立即释放**：若 `batch_size > 1` 期间中途丢失租约（`TaskCaseClaimLostError`），`release_specific_claims()` 立即释放本批未执行的剩余兄弟行租约，零僵尸滞留；
-- **输入指纹防混版**：每条任务强绑定 `input_sha256`（含外置 `.md` Prompt 的 `template_sha256`），配置或 Prompt 变更时默认抛 `InputFingerprintMismatchError` 拒载，除非显式 `reset`；
-- **孪生回填与诚实淘汰漏斗**：`backfill_counterfactual_twins_and_paired_shortcuts()` 幂等回填反事实孪生标记并执行成对盲答重评，`build_elimination_funnel()` 输出完整可追溯的 `SuiteEliminationFunnelReport`。
+同一道题有四次有效且可验证的试验，三次成功。任选两次，六种组合里**至少成功一次**的有六种（`pass@2`），**两次都成功**的只有三种（`pass^2`）。
 
-## 5. 如何读成绩单，避免遗漏未验证的试验 {#scorecards}
+```python
+from pgcompany.evaluation.reliability import unbiased_pass_at_k, unbiased_pass_pow_k
 
-`ScorecardRecord` 把五个问题分开记录：题目是否有效（`task_validity`）、是否执行（`execution_status`）、能否验证（`verification_status`）、结果是否通过（`outcome_verdict`）、能否发布（`release_status`）。
+print(unbiased_pass_at_k(n=4, c=3, k=2))   # 1.0
+print(unbiased_pass_pow_k(n=4, c=3, k=2))  # 0.5
+```
 
-`build_stratified_scorecard()` 同时报告**有效且已验证的试验通过率**与**全部请求中有效通过的占比**，并列出排除项。例如请求 10 次，其中 8 次有效且可验证，6 次通过，两个比例分别为 75% 和 60%。设施故障、未运行和回答缺失不算模型答错。缺失的原始回答标为 `unverified_answer`，不能用参考答案补齐。
+某个场景的合格试验不足 `k` 次时，`compute_reliability_report()` 返回 `None`。上面两个计算函数则要求 `1 <= k <= n`。
 
-同一场景下，若 `n` 次有效且已验证的试验中有 `c` 次通过，`pass@k` 估计 **k 次至少一次成功**的概率 `1 − C(n−c,k)/C(n,k)`；`pass^k` 估计 **k 次全部成功**的概率 `C(c,k)/C(n,k)`。可用试验不足 `k` 次时报告 `None`。按质量刻面筛选时须同时披露条件和排除比例。
+离线语义评审可以隐藏模型名称、交换答案顺序，并用标准样本校准裁判。判断不一致时交给复核。裁判不能推翻必需断言的失败结果，也不决定在线 SQL 奖励。
 
-无效题被判通过会阻止发布，已批准的内容被修改后原审批指纹失效。**离线语义复核**会隐藏模型名称，交换 A/B 顺序评判并用黄金集校准。两次判断不一致则送审；印象分再高也不能抵消关键命题失败。语义裁判不参与在线 RLVR 奖励计算。
+**下一步：** [查看成绩单接口](../reference/api.md#reliability) · [对照脚本诊断结果](../benchmarks.md#diagnostics)

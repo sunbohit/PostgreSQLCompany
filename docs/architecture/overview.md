@@ -1,112 +1,95 @@
 ---
-title: System Overview
-description: One minimal shared PostgreSQL 17 core serving two physically decoupled consumer tracks, built on 8 universal primitives, 11 static boundary rules, and tiered storage.
+title: System overview
+description: Follow a proposed change from an employee's view to a PostgreSQL transaction, then reuse a snapshot for evaluation or training.
 ---
 
-# System Architecture Overview
+# One company, two ways to use it
 
-PostgreSQLCompany reconciles two competing needs — a **lightweight, embeddable RLVR / evaluation sandbox** and a **full-featured long-horizon multi-agent simulation platform** — through a **single shared deterministic core** serving **two physically decoupled consumer tracks**.
+**Simulation** builds a history. **Evaluation** asks what a policy would do at a particular point in that history. Both use the same PostgreSQL records, access checks and transaction rules.
 
-![RLVR and simulation use the same PostgreSQL 17 core. Track B supplies frozen snapshots to Track A.](../assets/images/architecture-light.svg#only-light)
-![RLVR and simulation use the same PostgreSQL 17 core. Track B supplies frozen snapshots to Track A.](../assets/images/architecture-dark.svg#only-dark)
-<p class="pgc-caption">Figure 4. Shared deterministic PostgreSQL 17 core with decoupled Track A (<code>pgcompany[env]</code>) and Track B (<code>pgcompany[llm]</code> + <code>pgcompany[platform]</code>). Frozen companies produced by Track B can be consumed read-only by Track A with zero code coupling.</p>
+[![Track B supplies a frozen snapshot to Track A. Both share time and permission checks, transactional writes and SQL verification.](../assets/images/architecture-light.svg#only-light)](../assets/images/architecture-light.svg)
+[![Track B supplies a frozen snapshot to Track A. Both share time and permission checks, transactional writes and SQL verification.](../assets/images/architecture-dark.svg#only-dark)](../assets/images/architecture-dark.svg)
 
----
+<div class="pgc-columns" markdown>
+<div markdown>
 
-## 1. One Core × Two Decoupled Tracks
+### Track A · Compare attempts
 
-This page describes `main`. The [release comparison](../reference/cli-and-config.md#roadmap) separates source-only features from PyPI 0.1.1. CI checks the `core`, `env` and `llm` extras in isolated wheel environments.
+Generate a small company or reuse a frozen one. Let different policies act on isolated branches, then verify the resulting changes. [Run a branch](../guides/rlvr-and-overlay.md#branches).
 
-- **Shared Core (`pgcompany[core]`)** — Zero HTTP, LLM, or web dependencies. Contains the bitemporal ACL store, 5-in-1 ACID commit kernel, 3 built-in Domain Packs (`knowledge_collab`, `software_eng`, `supply_chain`), 6-axis Latin Hypercube structure sampler, ParadeDB BM25 + `pgvector` hybrid retrieval, positioned `read_record_page()`, hash-bound `EvidenceBundle`, `WITH RECURSIVE` absence proofs, zero-copy `fork_company()`, packaged external `.md` prompts, `LocalEnvSession`, and triple `SQLTaskVerifier` + automated mutation calibration.
-- **Optional Multi-Provider Transport (`pgcompany[llm]`)** — Pure `httpx`-only transport (`0` vendor SDKs) supporting 5 native wire dialects (`openai_responses`, `openai_chat`, `anthropic_messages`, `openai_embeddings`, `rerank`), budget/pinning/429-cooldown middleware, and `pgcompany-llm-probe`. Composes freely with `[core]` or `[env]`.
-- **Track A (`pgcompany[env]`)** — Complete lightweight RLVR & evaluation gym with **zero Track B or HTTP/web dependencies** (adds only lazy-loaded `pyarrow` for Parquet export). Ships the 6-axis procedural synthesizer (`20` companies + `120` calibrated tasks in `8.86 s` at `$0`), paired single-factor counterfactual factory, read-only `extract_rl_tasks_from_company()`, 5-category cross-domain diagnostics, **pre-allocated 8-slot pooled `UNLOGGED` Overlay** (96 leaf partitions, 64-concurrency verified), **pure-stdlib `OpenEnvServer` (HTTP/WS) & `MCPToolGateway` (`2025-06-18`)** with dual-layer `SplitTagFirewall`, opt-in `search_records` / `read_record_page` (`POST /read_page`, `env_read_page`, honest `read_scope`), **`ToolShellRandomizer`**, and the **Parquet / RFT / single-prompt counterfactual DPO exporter**.
-- **Track B (simulation and evaluation)** — `DiscreteEventScheduler` advances virtual time. `DecisionBarrier` releases the database connection while actors decide what to do. `bootstrap_company()` starts a company; `continue_company()` extends a frozen quarter without rewriting the parent. The Director can diagnose bottlenecks and authorize limited interventions. The read-only Inspector explains differences in visibility.
-- **On `main`** — [Create and inspect companies](../guides/simulation-and-ops.md) with `pgcompany-create` and the five-dimensional health report. The [authoring pipeline](../guides/task-authoring-and-facets.md) builds tasks from goals, distributions, constrained rewrites or evidence graphs. Scorecards report both success rates and verification coverage.
+</div>
+<div markdown>
 
----
+### Track B · Build a history
 
-## 2. Eight Universal Kernel Primitives
+Advance virtual time, schedule employees and carry open commitments into the next period. Freeze a snapshot when the company reaches a useful state. [Run a simulation](../guides/simulation-and-ops.md).
 
-Core PostgreSQL tables contain **zero industry-specific columns** (no hardcoded `pr_branch`, `po_currency`, or `email_cc`). Any organization is modeled by eight universal primitives:
+</div>
+</div>
 
-| # | Primitive | Owned by Core Kernel | Injected by `DomainPack` |
-|---|---|---|---|
-| **1** | **`Org / Group`** | Bitemporal org units, teams, dynamic containers & membership recursion | Department topology templates, send vs. container rules |
-| **2** | **`Actor`** | Permanent `actor_id`, internal/external/system headcount split, timezone & local work hours | Job descriptions, role capabilities, approval authority |
-| **3** | **`Entity / Version`** | Immutable multi-version rows, optimistic locks, 4 time coordinates, `O(1)` `superseded_*`, SHA-256 CAS pointers, `origin_kind` | Concrete `entity_type` schemas, metadata Pydantic models, mutability rules |
-| **4** | **`Edge`** | Typed directed bitemporal edges, cycle protection, `WITH RECURSIVE` graph traversal | Valid edge types (`review_of`, `attaches`, `quote_for`) & endpoint rules |
-| **5** | **`ACL`** | Compact `INT4[]` tokens (`gin__int_ops`), zero-write-amplification dynamic containers, send-time frozen mail snapshots | Default visibility rules & role-based write gates |
-| **6** | **`Reservation`** | `[start, end)` `tstzrange` GiST exclusion constraints (`WHERE is_active`), audited cancellation | Resource types (meeting rooms, on-call shifts, deploy windows, warehouse docks) |
-| **7** | **`Obligation`** | Pending commitments closed solely via committed `witness_commit_seq` | Which tool actions open, fulfill, or expire obligations |
-| **8** | **`Command / Event`** | Idempotent `command_receipts`, `current_epoch` fencing, causal lineage (`observed_seq`), Transactional Outbox | Typed semantic business tools & deterministic `tool_compile` |
+## Trace one approval {#commit}
 
----
+An employee asks to approve a purchase. The agent proposes a business action, not SQL. The [supply-chain pack](domain-packs.md) checks the buyer’s role and the quote against the authorized budget.
 
-## 3. Tiered Storage Boundaries
+<div class="pgc-flow" markdown>
 
-PostgreSQL handles everything that demands **ACID consistency, bitemporal indexing, and relational joins** — and explicitly refuses workloads that bloat relational engines:
+1. **Observe** A short transaction reads the employee’s view at the chosen snapshot and time.
+2. **Decide** Return the connection to the pool. The policy can now call a model without leaving a transaction open.
+3. **Commit** Recheck the proposal against current versions. Write the changes together or reject the action.
 
-| Data Class | Storage Tier | Hard Rule |
-|---|---|---|
-| Hot business state, ACLs, edges, reservations, obligations | **PostgreSQL 17** (hash-partitioned by `company_id`) | Transactions `< 5 ms`; zero LLM waits inside tx |
-| Hybrid retrieval chunks (`pg_search` BM25 + `pgvector` `HALFVEC(384)`) | **PostgreSQL 17** (synchronous supersession + async `EmbedWorker` via Outbox) | Clamped watermarks; zero stale index reads |
-| Concurrent RL rollout deltas | **PostgreSQL 17 `UNLOGGED` Overlay Pool** (8 pre-allocated slots × 12 tables) | Zero WAL; zero `pg_class` DDL; O(1) `TRUNCATE` recycle |
-| Attachments & binaries `> 64 KiB` | **Content-Addressed Storage (CAS)** (`blobs/ab/cd/<sha256>`) | Immutable; `0 B` copied on `fork_company()` / `continue_company()` |
-| Raw LLM transcripts & usage streams | **Off-PG `zstd` `log_segments`** + `256 KiB` disk Spool circuit-breaker | Zero raw LLM answer bodies in PG tables or `DEBUG` logs |
+</div>
 
----
+The receipt records what actually happened. The [SQL verifier](../getting-started/concepts.md#verification) then checks the target, collateral changes and policy rules. A message saying “approved” is not a committed order.
 
-## 4. Eleven Enforced Static Boundaries (`R1`–`R11`)
+??? example "What happens when two employees act at once?"
+    - A stale worker epoch is rejected. A retry with the same command ID and payload returns the original receipt instead of repeating the action.
+    - `expected_version` detects conflicting edits. PostgreSQL range constraints reject overlapping bookings for the same resource. Adjacent bookings are allowed because the upper bound is exclusive.
+    - A successful commit updates versions, relationships, obligations, events and indexing work together. A per-company sequence orders commits. Concurrent writes within that company pay the cost of serialization.
 
-The fast CI job runs `scripts/check_architecture.py` over the syntax tree and import graph:
+## What belongs in the core? {#core}
 
-| Rule | Enforced Invariant |
+The kernel has eight shared concepts. A [domain pack](domain-packs.md#extend) supplies the business meaning.
+
+| Core concept | Example in a procurement workflow |
 |---|---|
-| **`R1-CONTRACTS-PURE`** | `contracts/` has zero dependencies on any other `pgcompany.*` package |
-| **`R2-AGENTS-NO-STORE` & `R2-AGENTS-NO-TRANSPORT`** | `agents/` imports neither `store/` nor raw HTTP, LLM or web SDKs |
-| **`R3-EVAL-READONLY`** | `evaluation/` cannot import `kernel/` or business write paths. `task_cases_repo` is allowed for evaluation metadata only. |
-| **`R4-OPS-VIA-KERNEL`** | `operations/` cannot bypass `kernel/` to mutate business tables directly |
-| **`R5-DOMAINS-ISOLATED`** | `domains/` may depend only on `contracts/`, `kernel/`, and its own pack |
-| **`R6-PACKAGE-DECOUPLING`** | Core and Track A cannot import Track B runtime modules, HTTP/LLM SDKs or web frameworks |
-| **`R7-NO-GITIGNORED-IO`** | Tracked runtime code never reads local-only gitignored folders |
-| **`R8-LINE-LIMIT` / `R8-LINE-WARN`** | Single-file ceiling: `> 800` lines warns (`R8-LINE-WARN`), `> 1,200` lines fails CI (`R8-LINE-LIMIT`) |
-| **`R9-LLM-PURE-TRANSPORT`** | `llm/` depends only on `contracts/` and `httpx` |
-| **`R10-PROMPTS-PURE`** | Packaged `.md` prompt loader (`prompts/`) has zero internal layer imports |
-| **`R11-DIRECTOR-NO-EVAL-SECRETS`** | Full-graph BFS firewall preventing Director / Inspector from transitively importing `evaluation/` or querying `task_cases` |
+| Organization / group | The purchasing department and its membership history |
+| Actor | The person acting as approver |
+| Entity / version | A quote and its revisions |
+| Edge | The relationship between a quote and a request |
+| Access control list (ACL) | Who can read that quote at the selected time |
+| Reservation | Exclusive use of a loading dock |
+| Obligation | A pending review and the committed action that closes it |
+| Command / event | The proposed approval and its recorded effect |
 
-## 5. Repository map {#repository-map}
+## What gets copied? {#storage}
 
-The [source tree](https://github.com/sunbohit/PostgreSQLCompany) includes the demo, local services and build tools. The wheel installs `pgcompany`, its templates and migrations, not the checkout.
+| Operation | Data written |
+|---|---|
+| Logical snapshot | A point in the company’s history, not a new copy of all records |
+| Fork or continuation | New relational rows, including remapped references. Existing attachment bytes are shared. |
+| Overlay rollout | Per-branch changes in temporary `UNLOGGED` partitions. A branch is not a durable fork. |
 
-```text
-PostgreSQLCompany/
-├── alembic/              0001–0011: core schema, indexes, triggers and overlay
-├── assets/               Wordmark, permission experiment, diagrams, social card
-├── benchmarks/           Diagnostics, concurrent rollouts, transfer experiments
-├── configs/              Local and LLM example YAML
-├── docker-compose.yml    PostgreSQL 17 and PgBouncer
-├── docs/                 English and Chinese pages and local image copies
-├── examples/             quickstart_2min.py
-├── infra/postgres/       Extension and role setup (init.sql)
-├── mkdocs.yml            Material, API extraction and localization
-├── pyproject.toml        Dependencies, extras, CLI entry points and wheel layout
-├── src/pgcompany/
-│   ├── py.typed          PEP 561 typing marker
-│   ├── contracts/        Typed inputs, configuration and structure sampling
-│   ├── prompts/          Agent and evaluation templates with a strict loader
-│   ├── store/            Migrations, read models, overlays, snapshots, CAS, logs,
-│   │                     task metadata, bulk copy and archive/corpus import
-│   ├── kernel/           Commit, fencing, permissions, reservations, tool compiler
-│   ├── domains/          knowledge_collab, software_eng, supply_chain
-│   ├── retrieval/        Hybrid search, embedding worker, page reads, evidence
-│   ├── evaluation/       SQL checks, mutations, authoring, quality facets,
-│   │                     sharding, scorecards, reliability, judges and health
-│   ├── llm/              Drivers, credentials, budgets, cooldowns and probe
-│   ├── agents/           LocalEnvSession, decision adapter, memory and context
-│   ├── simulation/       Facade, clocks, work supply, scheduler and continuation
-│   ├── env_adapters/     Synthesis, rollouts, OpenEnv/MCP, randomization, exports
-│   └── operations/       Director, Inspector and visibility diagnostics
-├── scripts/              ci_local.py, check_architecture.py, bench_retrieval.py
-├── tests/                Unit, PostgreSQL integration and Meridian acceptance
-└── .github/workflows/    ci-fast.yml, ci-pg.yml, docs.yml and release.yml
-```
+PostgreSQL stores business records, permissions and search chunks together. Large binaries go to a content-addressed store (CAS); raw model logs go to compressed segments outside the database. Reusing files saves storage, not future inference fees. See [fork measurements](../benchmarks.md#forks) or [restore a company archive](../guides/import-and-restore.md).
+
+## Repository map {#repository-map}
+
+The [repository](https://github.com/sunbohit/PostgreSQLCompany) contains the local services, scripts and tests. The wheel contains the library, prompt templates and migrations. [Check which features need `main`](../reference/cli-and-config.md#roadmap).
+
+| If you’re looking for… | Start here |
+|---|---|
+| A first run | `examples/quickstart_2min.py`, `docker-compose.yml`, `infra/postgres/` |
+| Setup and migrations | `configs/`, `alembic/`, `pyproject.toml` |
+| Data, transactions and tools | `src/pgcompany/` → `contracts/`, `store/`, `kernel/`, `domains/` |
+| Decisions and search | `agents/`, `retrieval/`, `llm/`, `prompts/` in the same package |
+| Simulation and inspection | `simulation/`, `operations/` |
+| Verification, rollouts and exports | `evaluation/`, `env_adapters/` |
+| Reproduction and checks | `benchmarks/`, `tests/`, `scripts/`, `.github/workflows/` |
+| This site | `docs/`, `mkdocs.yml` |
+
+??? note "Contributor reference: architecture checks"
+    The [architecture checker](https://github.com/sunbohit/PostgreSQLCompany/blob/main/scripts/check_architecture.py) runs in fast CI.
+
+    - **R1–R5:** contracts stay independent; agents cannot import the store or raw model transport. Evaluation can write evaluation metadata, not business state. Operations go through the kernel. Domain packs do not depend on one another.
+    - **R6–R8:** keep the shared core and Track A independent of the heavier runtime. Avoid local-only file dependencies. Files over 800 lines warn; over 1,200 fail.
+    - **R9–R11:** isolate model transport and prompt loading. The Director and Inspector cannot reach hidden evaluation answers.
+    - **R12–R13:** the store’s internal dependencies stay within `store` and `contracts`. The checker rejects `# type: ignore` in source and scripts.

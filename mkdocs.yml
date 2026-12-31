@@ -1,12 +1,17 @@
 site_name: PostgreSQLCompany
 site_url: https://sunbohit.github.io/PostgreSQLCompany/
 site_description: >-
-  Run simulated multi-department companies inside PostgreSQL 17 for verifiable
-  AI agent evaluation, diagnostics, and RLVR post-training.
+  Run a simulated company in PostgreSQL 17. Check an agent's access, actions
+  and side effects, then reuse the same SQL checks as training rewards.
 repo_name: sunbohit/PostgreSQLCompany
 repo_url: https://github.com/sunbohit/PostgreSQLCompany
 edit_uri: edit/main/docs/
 copyright: Copyright &copy; 2026 PostgreSQLCompany Contributors · Apache-2.0 License
+exclude_docs: |
+  overrides/
+validation:
+  links:
+    anchors: warn
 
 theme:
   name: material
@@ -15,9 +20,7 @@ theme:
   favicon: assets/images/logo.svg
   icon:
     repo: fontawesome/brands/github
-  font:
-    text: Inter
-    code: JetBrains Mono
+  font: false
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -45,7 +48,6 @@ theme:
     - search.highlight
     - content.code.copy
     - content.code.annotate
-    - content.tabs.link
 
 plugins:
   - search
@@ -63,23 +65,24 @@ plugins:
           name: 简体中文
           build: true
           site_description: >-
-            在单个 PostgreSQL 17 数据库中运行真实多部门模拟公司，用确定性 SQL 评测、诊断并 RLVR 训练企业级 AI Agent。
+            在 PostgreSQL 17 里运行模拟公司。检查智能体能读什么、改了什么、有没有越界，再用同一套 SQL 检查提供训练奖励。
           nav_translations:
             Home: 首页
-            Getting Started: 快速上手
-            2-Minute Quickstart: 两分钟上手
-            Core Concepts & Invariants: 核心原理与不变量
+            Get started: 快速上手
+            Run the demo: 运行演示
+            How verification works: 理解验证结果
+            Guides: 实践指南
+            Simulate a company: 模拟公司运转
+            Import and restore data: 导入资料与恢复公司
+            Build an evaluation suite: 构建评测集
+            RLVR and exports: RLVR 与数据导出
             Architecture: 系统架构
-            System Overview: 架构总览
-            Domain Packs & Extensibility: 行业领域包与扩展
-            Guides: 使用指南
-            Track A — RLVR & Pooled Overlay: 路径 A：RLVR 与池化 Overlay
-            Track B — Simulation & Control Plane: 路径 B：长周期仿真与控制面
-            Task Authoring & Quality Facets: 评测任务生成与质量刻面
-            Benchmarks: 实证基准
-            Reference: 参考文档
-            Python API Reference: Python API 参考
-            CLI, Config & Roadmap: CLI、配置与路线图
+            System overview: 架构总览
+            Domain packs: 行业包与扩展
+            Benchmarks: 基准实测
+            Reference: 参考手册
+            CLI and versions: 命令行与版本
+            Python API: Python API
   - mkdocstrings:
       default_handler: python
       handlers:
@@ -87,7 +90,8 @@ plugins:
           paths: [src]
           options:
             docstring_style: numpy
-            show_source: true
+            heading_level: 3
+            show_source: false
             show_root_heading: true
             show_root_full_path: false
             show_symbol_type_heading: true
@@ -106,6 +110,7 @@ markdown_extensions:
   - tables
   - toc:
       permalink: true
+      toc_depth: 2
   - pymdownx.arithmatex:
       generic: true
   - pymdownx.details
@@ -113,8 +118,6 @@ markdown_extensions:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight:
-      anchor_linenums: true
-      line_spans: __span
       pygments_lang_class: true
   - pymdownx.inlinehilite
   - pymdownx.snippets
@@ -131,23 +134,20 @@ extra:
 extra_css:
   - assets/stylesheets/extra.css
 
-extra_javascript:
-  - assets/javascripts/mathjax.js
-  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
-
 nav:
   - Home: index.md
-  - Getting Started:
-      - 2-Minute Quickstart: getting-started/quickstart.md
-      - Core Concepts & Invariants: getting-started/concepts.md
-  - Architecture:
-      - System Overview: architecture/overview.md
-      - Domain Packs & Extensibility: architecture/domain-packs.md
+  - Get started:
+      - Run the demo: getting-started/quickstart.md
+      - How verification works: getting-started/concepts.md
   - Guides:
-      - Track A — RLVR & Pooled Overlay: guides/rlvr-and-overlay.md
-      - Track B — Simulation & Control Plane: guides/simulation-and-ops.md
-      - Task Authoring & Quality Facets: guides/task-authoring-and-facets.md
+      - Simulate a company: guides/simulation-and-ops.md
+      - Import and restore data: guides/import-and-restore.md
+      - Build an evaluation suite: guides/task-authoring-and-facets.md
+      - RLVR and exports: guides/rlvr-and-overlay.md
+  - Architecture:
+      - System overview: architecture/overview.md
+      - Domain packs: architecture/domain-packs.md
   - Benchmarks: benchmarks.md
   - Reference:
-      - Python API Reference: reference/api.md
-      - CLI, Config & Roadmap: reference/cli-and-config.md
+      - CLI and versions: reference/cli-and-config.md
+      - Python API: reference/api.md

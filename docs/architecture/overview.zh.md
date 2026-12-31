@@ -1,112 +1,95 @@
 ---
 title: 架构总览
-description: 以单一极简 PostgreSQL 17 确定性内核同时支撑轻量化 RLVR 沙盒与长周期仿真平台，建立 8 个领域无关原语、分层存储与 11 条静态依赖红线。
+description: 跟随一笔审批，从员工视角走到 PostgreSQL 事务，再用同一份快照进行评测或训练。
 ---
 
-# 系统架构总览
+# 同一家公司，两种用法
 
-PostgreSQLCompany 通过**“一个极简共享确定性内核 × 两条物理可解耦消费路径”**，同时满足两类看似冲突的需求——既可以作为**极轻、可嵌入的开源评测与 RLVR 后训练环境**，也可以平滑演进为**团队级长周期多主体模拟与评测平台**。
+**模拟**生成一段工作历史。**评测**则问：在这段历史的某一刻，换一种策略会怎样做？两者共用同一套 PostgreSQL 记录、权限判断和事务规则。
 
-![图 4：PostgreSQLCompany 总体架构——共享确定性内核与双解耦消费路径](../assets/images/architecture-light.svg#only-light)
-![图 4：PostgreSQLCompany 总体架构——共享确定性内核与双解耦消费路径](../assets/images/architecture-dark.svg#only-dark)
-<p class="pgc-caption">图 4. 共享 PostgreSQL 17 确定性内核与解耦的路径 A（<code>pgcompany[env]</code>）、路径 B（<code>pgcompany[llm]</code> + <code>pgcompany[platform]</code>）。路径 B 演化冻结的富背景企业可零修改直接交由路径 A 复用。</p>
+[![路径 B 把冻结快照交给路径 A。两者共用时间和权限检查、事务写入与 SQL 验证。](../assets/images/architecture-light.svg#only-light)](../assets/images/architecture-light.svg)
+[![路径 B 把冻结快照交给路径 A。两者共用时间和权限检查、事务写入与 SQL 验证。](../assets/images/architecture-dark.svg#only-dark)](../assets/images/architecture-dark.svg)
 
----
+<div class="pgc-columns" markdown>
+<div markdown>
 
-## 1. 单内核 × 双解耦路径
+### 路径 A · 比较不同尝试
 
-本页描述 `main` 分支。[版本对照表](../reference/cli-and-config.md#roadmap)列出了它与 PyPI 0.1.1 的区别。CI 在独立的 wheel 环境中分别检查 `core`、`env` 和 `llm` 的依赖。
+直接生成小公司，或复用已冻结的公司。让不同策略在隔离分支上执行任务，再验证各自的改动。[运行一次分支回合](../guides/rlvr-and-overlay.md#branches)
 
-- **共享极简核心（`pgcompany[core]`）**——零 HTTP / LLM / Web 框架依赖。包含双时态 ACL 存储、五合一 ACID 提交内核、3 套内置行业 Domain Pack（`knowledge_collab`、`software_eng`、`supply_chain`）、6 轴分层拉丁超立方结构抽样器、ParadeDB BM25 + `pgvector` 混合检索、字符定位分页读取、内容哈希绑定的 `EvidenceBundle`、`WITH RECURSIVE` 完备性缺失证明、零拷贝 `fork_company()`、外置 `.md` Prompt 资产底座、`LocalEnvSession` 以及三联 `SQLTaskVerifier` + 自动化变异校准。
-- **可选多厂商传输层（`pgcompany[llm]`）**——纯 `httpx` 实现（`0` 厂商 SDK），原生支持 5 种协议方言（`openai_responses`、`openai_chat`、`anthropic_messages`、`openai_embeddings`、`rerank`）、可组合预算/模型钉死/429 冷却中间件与 `pgcompany-llm-probe` 体检工具。
-- **路径 A（`pgcompany[env]`）**——完整的轻内核开源沙盒与 RLVR 后训练栈，**严禁依赖路径 B 重平台模块或任何 HTTP/Web 框架**（仅懒加载 `pyarrow` 用于 Parquet 导出）。已全量交付 6 轴程序化轻公司合成器（`8.86 s` / `$0` 产出 20 家公司 + 120 道校准题）、成对单因子反事实任务工厂、只读抽题器 `extract_rl_tasks_from_company()`、跨行业五类失败诊断、**预建 8 槽池化 `UNLOGGED` Overlay**（96 张叶子分区，64 并发通过）、**纯标准库 `OpenEnvServer`（HTTP/WS）与 `MCPToolGateway`（`2025-06-18`）**及双层 `SplitTagFirewall`、可选 `search_records` / `read_record_page`（`POST /read_page`、`env_read_page` 与诚实 `read_scope`）、**`ToolShellRandomizer`** 以及 **Parquet / RFT / 单 Prompt 反事实 DPO 离线数据工厂**。
-- **路径 B（模拟与评测）**：`DiscreteEventScheduler` 推进虚拟时间，`DecisionBarrier` 在智能体决策时释放数据库连接。`bootstrap_company()` 初始化公司，`continue_company()` 从冻结的季度末状态续跑，保留母公司的历史。Director 诊断阻塞并执行有限的授权干预，Inspector 以只读方式解释可见性差异。
-- **`main` 新增**：通过 `pgcompany-create` 和五维体检报告[创建和检查模拟公司](../guides/simulation-and-ops.md)。[出题与评测流水线](../guides/task-authoring-and-facets.md)支持目标驱动、分布驱动、受限改写和证据图挖掘，成绩单同时报告成功率与验证覆盖情况。
+</div>
+<div markdown>
 
----
+### 路径 B · 生成工作历史
 
-## 2. 八个领域无关的通用内核原语
+推进虚拟时间，安排员工工作，把未完成的承诺带到下一期。等公司出现值得评测的场景，冻结一份快照。[运行一次模拟](../guides/simulation-and-ops.md)
 
-内核主表**不包含任何行业专用列**（绝不硬编码 `pr_branch`、`po_currency` 或 `email_cc`）。任意行业组织均由 8 个通用原语组合表达：
+</div>
+</div>
 
-| # | 内核原语 | 内核永久负责 | `DomainPack` 插件注入 |
-|---|---|---|---|
-| **1** | **`Org / Group`** | 双时态组织单元、团队、动态容器与递归隶属关系 | 行业部门拓扑模板、容器与邮件组发信规则 |
-| **2** | **`Actor`** | 永久 `actor_id`、内外/系统三类分账计数、时区与本地工时窗口 | 岗位说明、能力画像与审批权力边界 |
-| **3** | **`Entity / Version`** | 不可变多版本存储、乐观锁、四类时间、`O(1)` 取代指针、CAS 指针、`origin_kind` | 具体 `entity_type`、Pydantic 结构化 `metadata`、可变性策略 |
-| **4** | **`Edge`** | 带类型有向双时态边、防环检查与 `WITH RECURSIVE` 图遍历 | 合法边语义（`review_of`、`attaches`、`quote_for`）及端点校验 |
-| **5** | **`ACL`** | 紧凑 `INT4[]` 令牌（`gin__int_ops`）、零写放大容器权限、发信时刻冻结快照 | 默认可见性策略与基于角色的写入门禁 |
-| **6** | **`Reservation`** | `[start, end)` `tstzrange` GiST 排他约束（`WHERE is_active`）与审计取消 | 资源种类（会议室、值班、发布窗口、仓库月台） |
-| **7** | **`Obligation`** | 仅允许通过已提交 `witness_commit_seq` 闭合的承诺账本 | 哪些业务动作开启、履行或超时关闭义务 |
-| **8** | **`Command / Event`** | `command_receipts` 幂等、`current_epoch` Fencing、因果血缘与 Outbox | 语义业务工具集与确定性 `tool_compile` |
+## 追踪一笔审批 {#commit}
 
----
+员工要批准一笔采购。智能体提出业务动作，而不是直接执行 SQL。[供应链行业包](domain-packs.md)会核对审批角色，并检查报价是否超过授权预算。
 
-## 3. 分层存储边界：各司其职
+<div class="pgc-flow" markdown>
 
-PostgreSQL 只承担真正需要 **ACID 一致性、双时态索引与关系连接** 的热数据，坚决拒绝会拖垮关系库的负载：
+1. **观察** 用短事务读取指定快照和时刻下，这位员工能看到的信息。
+2. **决策** 将连接归还连接池。即便策略要调用模型，也不必一直开着数据库事务。
+3. **提交** 按当前版本重新检查提议。要么一起写入，要么拒绝执行。
 
-| 数据类型 | 存储介质 | 工程红线 |
-|---|---|---|
-| 热业务状态、ACL、边、预约、义务账本 | **PostgreSQL 17**（按 `company_id` 哈希分区） | 单事务 `< 5 ms`；严禁事务内等 LLM |
-| 混合检索分块（`pg_search` BM25 + `pgvector` `HALFVEC(384)`） | **PostgreSQL 17**（同步取代 + Outbox 异步 `EmbedWorker`） | 钳制水位；绝不返回陈旧索引行 |
-| 高并发 RL Rollout 分支增量 | **PostgreSQL 17 `UNLOGGED` Overlay 池**（8 槽 × 12 表） | 零 WAL；零 `pg_class` DDL；O(1) `TRUNCATE` 回收 |
-| 大于 `64 KiB` 的附件与二进制 | **内容寻址对象存储（CAS）**（`blobs/ab/cd/<sha256>`） | 不可变；`fork_company()` / `continue_company()` `0 B` 复制 |
-| 全量 LLM 调用日志与轨迹流 | **库外 `zstd` 分段 `log_segments`** + `256 KiB` Spool 熔断 | 严禁原始大模型正文入 PG 或进 `DEBUG` 日志 |
+</div>
 
----
+回执记录了操作实际产生的结果。接下来，[SQL 验证器](../getting-started/concepts.md#verification)核对目标、附带改动和策略约束。发一条“已批准”的消息，并不等于真正批准了订单。
 
-## 4. 十一条强制静态架构红线（`R1`–`R11`）
+??? example "两名员工同时操作会怎样？"
+    - 持过期任期编号的执行进程会被拒绝。若相同命令 ID 携带相同内容重试，则返回原回执，不重复执行。
+    - `expected_version` 检查并发编辑冲突。PostgreSQL 的时间区间约束拒绝对同一资源的重复预约。由于区间不含结束时点，前后相邻的两场预约可以共存。
+    - 提交成功时，版本、关系、义务、事件和索引更新任务一起落库。每家公司各自分配提交序号，代价是同一家公司的并发写入需要按序提交。
 
-快速 CI 任务通过 `scripts/check_architecture.py` 检查语法树和传递导入图：
+## 内核负责什么？ {#core}
 
-| 规则编号 | 强制约束 |
+内核提供八个通用概念。[行业包](domain-packs.md#extend)赋予它们具体的业务含义。
+
+| 通用概念 | 在采购场景中对应什么 |
 |---|---|
-| **`R1-CONTRACTS-PURE`** | `contracts/` 对其余 `pgcompany.*` 模块零依赖 |
-| **`R2-AGENTS-NO-STORE` & `R2-AGENTS-NO-TRANSPORT`** | `agents/` 不得导入 `store/` 或底层 HTTP、LLM、Web SDK |
-| **`R3-EVAL-READONLY`** | `evaluation/` 不得导入 `kernel/` 或业务写入模块。仅允许通过 `task_cases_repo` 存储评测元数据。 |
-| **`R4-OPS-VIA-KERNEL`** | `operations/` 禁止绕过 `kernel/` 直接改写业务表 |
-| **`R5-DOMAINS-ISOLATED`** | `domains/` 仅允许依赖 `contracts/`、`kernel/` 及自身行业包 |
-| **`R6-PACKAGE-DECOUPLING`** | 共享核心与路径 A 不得导入路径 B 运行时、HTTP/LLM SDK 或 Web 框架 |
-| **`R7-NO-GITIGNORED-IO`** | 追踪源码禁止硬编码读写本地忽略目录 |
-| **`R8-LINE-LIMIT` / `R8-LINE-WARN`** | 单文件行数门禁：`> 800` 行预警（`R8-LINE-WARN`）、`> 1,200` 行阻断 CI（`R8-LINE-LIMIT`） |
-| **`R9-LLM-PURE-TRANSPORT`** | `llm/` 仅允许依赖 `contracts/` 与 `httpx` |
-| **`R10-PROMPTS-PURE`** | 外置 `.md` Prompt 加载器（`prompts/`）零内部业务层导入 |
-| **`R11-DIRECTOR-NO-EVAL-SECRETS`** | 全图 BFS 传递隔离防火墙，严禁 Director / Inspector 触碰 `evaluation/` 或查询 `task_cases` |
+| 组织与群组 | 采购部门及其成员变动历史 |
+| 行动主体 | 本次操作的审批人 |
+| 实体与版本 | 一份报价和历次修订 |
+| 关系边 | 报价和询价单之间的关系 |
+| 访问控制列表（ACL） | 指定时刻谁有权阅读报价 |
+| 资源预约 | 某个装卸月台的独占时段 |
+| 义务 | 一项待办审批，以及证明它已完成的提交 |
+| 命令与事件 | 审批提议及其实际产生的变更 |
 
-## 5. 仓库结构 {#repository-map}
+## 复用时，哪些数据会复制？ {#storage}
 
-[源码仓库](https://github.com/sunbohit/PostgreSQLCompany)包含演示、本地服务和构建工具。wheel 只安装 `pgcompany` 及其模板和迁移脚本，不包含完整仓库。
+| 操作 | 实际写入的内容 |
+|---|---|
+| 逻辑快照 | 记下公司历史中的一个位置，不复制全部记录。 |
+| 分叉或续跑 | 新建关系表记录，重映射相关引用。已保存的附件字节可以共享。 |
+| 隔离回合 | 临时 `UNLOGGED` 分区里只写分支增量。分支不能替代持久化的公司副本。 |
 
-```text
-PostgreSQLCompany/
-├── alembic/              0001–0011：核心表、索引、触发器与分支表
-├── assets/               字标、权限对照实验、架构图与分享封面
-├── benchmarks/           故障归因、并发执行与迁移实验
-├── configs/              本地配置与模型配置 YAML 示例
-├── docker-compose.yml    PostgreSQL 17 和 PgBouncer
-├── docs/                 中英文文档与图片镜像
-├── examples/             quickstart_2min.py
-├── infra/postgres/       扩展与角色初始化（init.sql）
-├── mkdocs.yml            Material 主题、API 提取与本地化
-├── pyproject.toml        依赖、可选安装项、CLI 入口与 wheel 打包方式
-├── src/pgcompany/
-│   ├── py.typed          PEP 561 类型标记
-│   ├── contracts/        类型契约、配置与组织结构采样
-│   ├── prompts/          智能体和评测模板及其严格加载器
-│   ├── store/            迁移、只读查询、分支、快照、CAS、日志、
-│   │                     评测元数据、批量复制及归档和语料导入
-│   ├── kernel/           提交、写入隔离、权限、预约与工具编译
-│   ├── domains/          knowledge_collab、software_eng、supply_chain
-│   ├── retrieval/        混合检索、向量化、分页与证据
-│   ├── evaluation/       SQL 验证、变异校准、出题、质量刻面、
-│   │                     分片、成绩单、可靠性、裁判与体检
-│   ├── llm/              协议驱动、鉴权、预算、冷却与连通性检查
-│   ├── agents/           LocalEnvSession、决策适配、记忆与上下文
-│   ├── simulation/       建企接口、时钟、工作供给、调度与续跑
-│   ├── env_adapters/     合成、并发执行、OpenEnv/MCP、随机化与导出
-│   └── operations/       Director、Inspector 与可见性诊断
-├── scripts/              ci_local.py、check_architecture.py、bench_retrieval.py
-├── tests/                单测、PostgreSQL 集成与 Meridian 验收
-└── .github/workflows/    ci-fast.yml、ci-pg.yml、docs.yml 与 release.yml
-```
+PostgreSQL 同时保存业务记录、权限和检索分块。大文件进入内容寻址存储（CAS），模型原始日志则在库外分段压缩。复用文件能节省存储，不会免除后续推理费用。参见[分叉实测](../benchmarks.md#forks)或[恢复公司归档](../guides/import-and-restore.md)。
+
+## 仓库结构 {#repository-map}
+
+[源码仓库](https://github.com/sunbohit/PostgreSQLCompany)包含本地服务、脚本和测试。wheel 提供 Python 库、提示模板和迁移脚本。[查看哪些功能需要 `main`](../reference/cli-and-config.md#roadmap)
+
+| 想找什么 | 从哪里开始 |
+|---|---|
+| 首次运行 | `examples/quickstart_2min.py`、`docker-compose.yml`、`infra/postgres/` |
+| 配置与迁移 | `configs/`、`alembic/`、`pyproject.toml` |
+| 数据、事务与业务工具 | `src/pgcompany/` 下的 `contracts/`、`store/`、`kernel/`、`domains/` |
+| 决策与检索 | 同一包内的 `agents/`、`retrieval/`、`llm/`、`prompts/` |
+| 模拟与观察 | `simulation/`、`operations/` |
+| 验证、分支回合与导出 | `evaluation/`、`env_adapters/` |
+| 复现与检查 | `benchmarks/`、`tests/`、`scripts/`、`.github/workflows/` |
+| 本文档站 | `docs/`、`mkdocs.yml` |
+
+??? note "贡献者参考：架构检查"
+    快速 CI 会运行[架构检查脚本](https://github.com/sunbohit/PostgreSQLCompany/blob/main/scripts/check_architecture.py)。
+
+    - **R1–R5：** 契约层保持独立。智能体不能导入存储层或底层模型传输库。评测层可写评测元数据，不得改动业务状态。运维操作经过内核，行业包彼此独立。
+    - **R6–R8：** 共享核心和路径 A 不依赖较重的模拟运行时。不依赖仅在本地存在的文件。单文件超过 800 行告警，超过 1,200 行阻断。
+    - **R9–R11：** 隔离模型传输和提示模板加载。Director 和 Inspector 都不能接触隐藏的评测答案。
+    - **R12–R13：** 存储层的项目内依赖限于 `store` 和 `contracts`。源码和脚本中禁用 `# type: ignore`。
