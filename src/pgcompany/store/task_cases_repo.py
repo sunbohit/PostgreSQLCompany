@@ -431,6 +431,97 @@ def release_specific_claims(
         return int(cur.rowcount)
 
 
+def set_task_case_approval(
+    conn: psycopg.Connection[Any],
+    *,
+    suite_id: UUID,
+    case_index: int,
+    approval_sha256: str,
+) -> TaskCaseRow:
+    """Bind content-addressed ``approval_sha256`` to a ``task_cases`` row.
+
+    Any subsequent change to ``bundle_json``, ``contract_json``, ``company_id``, or
+    ``input_sha256`` is automatically cleared to ``NULL`` by PostgreSQL trigger
+    ``trg_task_cases_invalidate_approval``.
+    """
+    if _SHA256_RE.fullmatch(approval_sha256) is None:
+        raise ValueError(f"approval_sha256 must be 64-char lowercase hex: {approval_sha256!r}")
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE task_cases
+               SET approval_sha256 = %s
+             WHERE suite_id = %s
+               AND case_index = %s
+               AND contract_json IS NOT NULL
+            RETURNING suite_id, case_index, company_id, input_sha256, stage,
+                      claimed_by, claimed_at, bundle_json, contract_json,
+                      result_json, approval_sha256
+            """,
+            (approval_sha256, suite_id, case_index),
+        )
+        updated = cur.fetchone()
+        if updated is None:
+            raise TaskCaseRepositoryError(
+                f"Cannot approve task_cases({suite_id}, {case_index}): missing row or contract_json"
+            )
+        return _parse_row(updated)
+
+
+def append_task_case_result_list_entry(
+    conn: psycopg.Connection[Any],
+    *,
+    suite_id: UUID,
+    case_index: int,
+    list_key: str,
+    entry: Mapping[str, Any],
+    unique_id_field: str | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Atomically append an immutable entry to ``result_json[list_key]`` under ``FOR UPDATE``."""
+    if not list_key.strip():
+        raise ValueError("list_key must be non-empty")
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT result_json
+              FROM task_cases
+             WHERE suite_id = %s AND case_index = %s
+             FOR UPDATE
+            """,
+            (suite_id, case_index),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise TaskCaseRepositoryError(f"task_cases({suite_id}, {case_index}) does not exist")
+        cur_res: dict[str, Any] = dict(row[0]) if isinstance(row[0], Mapping) else {}
+        raw_list = cur_res.get(list_key)
+        items: list[dict[str, Any]] = (
+            [dict(it) for it in raw_list if isinstance(it, Mapping)]
+            if isinstance(raw_list, list)
+            else []
+        )
+        if unique_id_field is not None:
+            new_id = entry.get(unique_id_field)
+            if new_id is not None and any(it.get(unique_id_field) == new_id for it in items):
+                raise ValueError(
+                    f"Duplicate {unique_id_field}={new_id!r} in task_cases"
+                    f"({suite_id}, {case_index}).result_json[{list_key!r}]"
+                )
+        stamped = dict(entry)
+        stamped["revision_index"] = len(items)
+        items.append(stamped)
+        cur_res[list_key] = items
+        cur.execute(
+            """
+            UPDATE task_cases
+               SET result_json = %s
+             WHERE suite_id = %s AND case_index = %s
+            """,
+            (Jsonb(cur_res), suite_id, case_index),
+        )
+    return tuple(items)
+
+
 def update_task_case_result_json(
     conn: psycopg.Connection[Any],
     *,
@@ -494,6 +585,7 @@ __all__ = [
     "TaskCaseRepositoryError",
     "TaskCaseRow",
     "TaskCaseStage",
+    "append_task_case_result_list_entry",
     "claim_next_task_cases",
     "enqueue_task_cases",
     "list_suite_cases",
@@ -501,5 +593,6 @@ __all__ = [
     "release_specific_claims",
     "release_worker_claims",
     "save_task_case_checkpoint",
+    "set_task_case_approval",
     "update_task_case_result_json",
 ]
