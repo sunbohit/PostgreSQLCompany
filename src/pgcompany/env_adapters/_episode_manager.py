@@ -14,16 +14,15 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pgcompany.agents.env_session import ConnFactory, LocalEnvSession
-from pgcompany.contracts.branch import BranchScope
+from pgcompany.agents.env_session import ConnFactory
 from pgcompany.contracts.tools import ToolShellProfile, ToolShellSpec
 from pgcompany.contracts.trajectory import InfraErrorInfo
 from pgcompany.contracts.verification import TaskAnchor, TaskContract, VerificationResult
 from pgcompany.domains import build_default_registry
+from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
 from pgcompany.env_adapters._gym_serializers import (
     TRANSIENT_INFRA_ERRORS as _TRANSIENT_INFRA_ERRORS,
 )
@@ -46,7 +45,11 @@ from pgcompany.env_adapters._gym_serializers import (
     validate_batch_reset_items,
 )
 from pgcompany.env_adapters._slot_pool import (
+    ManagedEpisode as _ManagedEpisode,
+)
+from pgcompany.env_adapters._slot_pool import (
     OverlaySlotPool,
+    build_episode_artifact,
     build_manifest_sync,
     build_pool_conn_factory,
     list_public_tasks_verified_sync,
@@ -54,6 +57,7 @@ from pgcompany.env_adapters._slot_pool import (
     run_episode_search_sync,
     verify_batch_db_splits_sync,
 )
+from pgcompany.env_adapters.shell_randomizer import RandomizedShellBundle
 from pgcompany.env_adapters.split_firewall import (
     BoundedParetoTracker,
     DecomposedRLVRReward,
@@ -72,29 +76,6 @@ from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 _MAX_CLOSED_TOMBSTONES = 10_000
 
 
-@dataclass
-class _ManagedEpisode:
-    episode_id: str
-    task_id: str | None
-    domain_pack: str
-    split_tag: str
-    anchor: TaskAnchor
-    branch: BranchScope
-    session: LocalEnvSession
-    contract: TaskContract | None
-    auto_verify_on_done: bool
-    created_at_utc: datetime
-    created_mono: float
-    last_activity_mono: float
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    step_count: int = 0
-    closed: bool = False
-    had_infra_error: bool = False
-    last_infra_error: InfraErrorInfo | None = None
-    last_verification: dict[str, Any] | None = None
-    recorded_pareto: bool = False
-
-
 class AsyncRLVREpisodeManager:
     """Async episode lifecycle coordinator over pooled ``UNLOGGED`` overlay slots."""
 
@@ -107,6 +88,7 @@ class AsyncRLVREpisodeManager:
         config: EpisodeManagerConfig | None = None,
         registry: DomainPackRegistry | None = None,
         shell_profile: ToolShellProfile | None = None,
+        shell_bundle: RandomizedShellBundle | None = None,
         verifier: SQLTaskVerifier | None = None,
         retriever: PgHybridRetriever | None = None,
     ) -> None:
@@ -117,7 +99,8 @@ class AsyncRLVREpisodeManager:
         )
         self._catalog = catalog if catalog is not None else TaskCatalog()
         self._registry = registry or build_default_registry()
-        self._shell_profile = shell_profile
+        self._shell_bundle = shell_bundle
+        self._shell_profile = shell_bundle.profile if shell_bundle is not None else shell_profile
         self._verifier = verifier or SQLTaskVerifier()
         self._retriever = retriever or PgHybridRetriever(allow_cache_write=False)
         self._owned_pool, self._conn_factory = build_pool_conn_factory(dsn, conn_factory, self._cfg)
@@ -200,6 +183,7 @@ class AsyncRLVREpisodeManager:
                 firewall=self._firewall,
                 registry=self._registry,
                 shell_profile=self._shell_profile,
+                shell_bundle=self._shell_bundle,
                 verifier=self._verifier,
                 cfg=self._cfg,
                 anchor=anchor,
@@ -434,6 +418,7 @@ class AsyncRLVREpisodeManager:
             return payload
 
         decomposed: DecomposedRLVRReward | None = decompose_verification_reward(ver)
+        ep.last_verification_obj = ver
         payload = build_verify_response_payload(
             episode_id=ep.episode_id,
             task_id=contract.task_id,
@@ -770,6 +755,26 @@ class AsyncRLVREpisodeManager:
         if ep is None or ep.closed:
             return ()
         return ep.session.visible_tools
+
+    async def export_episode_artifact(
+        self, episode_id: str, *, facets: QualityFacets | None = None
+    ) -> TrajectoryArtifact:
+        """Build a ``TrajectoryArtifact`` directly from a verified active episode (TC-P2->P3)."""
+        ep = await self._require_active_episode(episode_id)
+        async with ep.lock:
+            if ep.last_verification_obj is None:
+                raise GymProtocolError(
+                    409, "EPISODE_NOT_VERIFIED", f"Call verify() before exporting {episode_id!r}"
+                )
+            return build_episode_artifact(
+                session=ep.session,
+                episode_id=ep.episode_id,
+                task_id=ep.task_id,
+                contract=ep.contract,
+                verification=ep.last_verification_obj,
+                shell_profile=self._shell_profile,
+                facets=facets,
+            )
 
     async def shutdown(self, *, truncate_all_slots: bool = True) -> None:
         """Stop background reaper, close all remaining episodes, truncate slots, and close pool."""

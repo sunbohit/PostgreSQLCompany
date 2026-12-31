@@ -268,9 +268,10 @@ class ToolShellProfile:
         shell: ToolShellSpec,
         raw_arguments: dict[str, Any],
     ) -> tuple[dict[str, Any], tuple[str, ...]]:
-        """Translate shell aliases to canonical keys and strip all spoofable system keys."""
+        """Translate shell aliases to canonical keys, rejecting dual-key alias/canonical hijacks."""
         canonical_args: dict[str, Any] = {}
         ignored_spoofed: list[str] = []
+        seen_source_key: dict[str, str] = {}
         for raw_key, value in raw_arguments.items():
             key_str = str(raw_key)
             norm_raw = _camel_to_snake(key_str)
@@ -288,6 +289,13 @@ class ToolShellProfile:
             ):
                 ignored_spoofed.append(key_str)
                 continue
+            if mapped_key in seen_source_key:
+                prev_key = seen_source_key[mapped_key]
+                raise ValueError(
+                    f"Conflicting duplicate argument for canonical parameter {mapped_key!r}: "
+                    f"both {prev_key!r} and {key_str!r} were supplied"
+                )
+            seen_source_key[mapped_key] = key_str
             canonical_args[mapped_key] = value
         return canonical_args, tuple(sorted(ignored_spoofed))
 

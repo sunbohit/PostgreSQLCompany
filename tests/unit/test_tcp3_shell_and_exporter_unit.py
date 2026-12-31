@@ -456,7 +456,16 @@ def test_strict_schema_validators_catch_orphan_tool_mask_and_role_errors() -> No
     good_rft: dict[str, Any] = {
         "trajectory_id": "t-good",
         "split_tag": "train",
-        "tools": [],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "description": "Demo tool",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
         "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "usr"},

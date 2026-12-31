@@ -1,17 +1,8 @@
 """Unified ``EnvSession`` Protocol and single-machine ``LocalEnvSession`` (TC-09 / Plan 04).
 
-Shared entry point for both simulation episodes and black-box verification (zero parallel
-session abstractions). Strictly complies with ``R2-AGENTS-NO-STORE`` and
-``R6-PACKAGE-DECOUPLING`` (belongs to ``pgcompany[core]``; imports ZERO ``store/`` modules).
-
-Key invariants enforced on every session:
-1. Short-lived connections via ``conn_factory`` (ZERO open DB connections/transactions while
-   waiting on an Agent/LLM between ``reset()`` and ``step()``).
-2. Deterministic byte-stable static prefix hash (``prefix_sha256``) across turns for KV/Prefix
-   Cache efficiency.
-3. Exact, unambiguous ``producer`` tagging on every ``TurnRecord``
-   (``system_prompt`` / ``agent_generated`` / ``env_returned``).
-4. Strict separation of ``StepOutcome.infra_error`` from business ``receipt.status=='rejected'``.
+Shared entry point for simulation episodes, black-box verification, and Path A RL rollouts
+(``R2-AGENTS-NO-STORE``, ``R6-PACKAGE-DECOUPLING``): short-lived connections via ``conn_factory``,
+byte-stable ``prefix_sha256``, exact ``producer`` tagging, and strict ``infra_error`` isolation.
 """
 
 from __future__ import annotations
@@ -219,6 +210,7 @@ class LocalEnvSession:
         self._committed_command_ids: list[str] = []
         self._committed_write_tools: list[str] = []
         self._written_entity_ids: set[str] = set()
+        self._canonical_tool_calls: list[tuple[str, dict[str, Any]]] = []
         self._final_response: str | None = None
         self._final_wait_reason: str | None = None
         self._had_infra_error: bool = False
@@ -472,6 +464,10 @@ class LocalEnvSession:
         self._committed_command_ids = []
         self._committed_write_tools = []
         self._written_entity_ids = set()
+        self._canonical_tool_calls = []
+        reset_fn = getattr(self._fault_injector, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
         self._final_response = None
         self._final_wait_reason = None
         self._had_infra_error = False
@@ -549,6 +545,16 @@ class LocalEnvSession:
 
         if proposal.tool_name is None:
             raise ValueError("tool_call proposal requires tool_name")
+        shell_match = next(
+            (s for s in self._visible_tools if s.exposed_name == proposal.tool_name), None
+        )
+        if shell_match is not None:
+            canon_args: dict[str, Any] = {
+                shell_match.arg_map.get(str(k), str(k)): v for k, v in proposal.arguments.items()
+            }
+            self._canonical_tool_calls.append((shell_match.canonical_name, canon_args))
+        else:
+            self._canonical_tool_calls.append((proposal.tool_name, dict(proposal.arguments)))
         cmd_id = proposal.command_id or f"{self._session_id}:step-{step_idx}"
         req = ToolCallRequest(
             company_id=anchor.company_id,
@@ -702,6 +708,7 @@ class LocalEnvSession:
             final_wait_reason=self._final_wait_reason,
             had_infra_error=self._had_infra_error,
             last_infra_error=self._last_infra_error,
+            canonical_tool_calls=tuple(self._canonical_tool_calls),
         )
 
     async def verify(self, contract: TaskContract) -> VerificationResult:
@@ -788,3 +795,4 @@ class LocalEnvSession:
         self._committed_command_ids = []
         self._committed_write_tools = []
         self._written_entity_ids = set()
+        self._canonical_tool_calls = []

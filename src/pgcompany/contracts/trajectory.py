@@ -270,6 +270,7 @@ class SessionStateSnapshot:
     final_wait_reason: str | None
     had_infra_error: bool
     last_infra_error: InfraErrorInfo | None
+    canonical_tool_calls: tuple[tuple[str, dict[str, Any]], ...] = ()
 
 
 @dataclass(frozen=True)

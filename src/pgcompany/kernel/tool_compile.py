@@ -54,6 +54,7 @@ from pgcompany.contracts.observation import (
 )
 from pgcompany.contracts.tools import (
     ERR_FORBIDDEN_CRUD_TOOL,
+    ERR_INVALID_ARGUMENTS,
     ERR_PATH_CASE_CONFLICT,
     ERR_RESERVATION_CONFLICT,
     ERR_UNAUTHORIZED_TOOL,
@@ -599,66 +600,74 @@ def execute_tool(
                         "Tool is not authorized for this actor",
                     )
                 else:
-                    clean_args, _ignored_spoofed = profile.translate_arguments(
-                        active_shell, request.arguments
-                    )
-                    if canonical_spec.kind in ("write", "long_action"):
-                        request_digest = canonical_sha256(
-                            {
-                                "company_id": request.company_id,
-                                "actor_id": actor.actor_id,
-                                "origin_kind": request.origin_kind,
-                                "observed_seq": request.observed_seq,
-                                "as_of": request.as_of,
-                                "canonical_tool_name": canonical_tool_name,
-                                "clean_args": clean_args,
-                            }
+                    try:
+                        clean_args, _ignored_spoofed = profile.translate_arguments(
+                            active_shell, request.arguments
                         )
-                        existing_row = _overlay_tool_reads.fetch_command_receipt_row_merged(
-                            cur,
-                            company_id=request.company_id,
-                            command_id=request.command_id,
-                            branch=iso_branch,
-                        )
-                        if existing_row is not None:
-                            stored_status = cast(ReceiptStatus, str(existing_row[0]))
-                            stored_seq = (
-                                int(existing_row[1]) if existing_row[1] is not None else None
+                    except ValueError as exc:
+                        compiled = CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, str(exc))
+                    else:
+                        if canonical_spec.kind in ("write", "long_action"):
+                            request_digest = canonical_sha256(
+                                {
+                                    "company_id": request.company_id,
+                                    "actor_id": actor.actor_id,
+                                    "origin_kind": request.origin_kind,
+                                    "observed_seq": request.observed_seq,
+                                    "as_of": request.as_of,
+                                    "canonical_tool_name": canonical_tool_name,
+                                    "clean_args": clean_args,
+                                }
                             )
-                            stored_err = (
-                                str(existing_row[2]) if existing_row[2] is not None else None
-                            )
-                            stored_res = (
-                                dict(existing_row[3]) if isinstance(existing_row[3], dict) else {}
-                            )
-                            stored_req_digest = stored_res.pop("_tool_request_sha256", None)
-                            if stored_req_digest != request_digest:
-                                raise CommandConflictError(
-                                    f"command_id={request.command_id!r} already committed with "
-                                    "a different canonical tool payload"
-                                )
-                            replayed_receipt = ToolExecutionReceipt(
+                            existing_row = _overlay_tool_reads.fetch_command_receipt_row_merged(
+                                cur,
                                 company_id=request.company_id,
                                 command_id=request.command_id,
-                                canonical_tool_name=canonical_tool_name,
-                                exposed_tool_name=exposed_tool_name,
-                                status=stored_status,
-                                commit_seq=stored_seq,
-                                error_code=stored_err,
-                                message="OK",
-                                result=stored_res,
-                                replayed=True,
+                                branch=iso_branch,
                             )
+                            if existing_row is not None:
+                                stored_status = cast(ReceiptStatus, str(existing_row[0]))
+                                stored_seq = (
+                                    int(existing_row[1]) if existing_row[1] is not None else None
+                                )
+                                stored_err = (
+                                    str(existing_row[2]) if existing_row[2] is not None else None
+                                )
+                                stored_res = (
+                                    dict(existing_row[3])
+                                    if isinstance(existing_row[3], dict)
+                                    else {}
+                                )
+                                stored_req_digest = stored_res.pop("_tool_request_sha256", None)
+                                if stored_req_digest != request_digest:
+                                    raise CommandConflictError(
+                                        f"command_id={request.command_id!r} already committed with "
+                                        "a different canonical tool payload"
+                                    )
+                                replayed_receipt = ToolExecutionReceipt(
+                                    company_id=request.company_id,
+                                    command_id=request.command_id,
+                                    canonical_tool_name=canonical_tool_name,
+                                    exposed_tool_name=exposed_tool_name,
+                                    status=stored_status,
+                                    commit_seq=stored_seq,
+                                    error_code=stored_err,
+                                    message="OK",
+                                    result=stored_res,
+                                    replayed=True,
+                                )
 
-                    if replayed_receipt is None:
-                        ctx = KernelCompileContext(
-                            conn=conn,
-                            cur=cur,
-                            request=request,
-                            actor=actor,
-                            branch=branch,
-                        )
-                        compiled = pack.compile_tool(ctx, canonical_spec.canonical_name, clean_args)
+                        if replayed_receipt is None:
+                            ctx = KernelCompileContext(
+                                conn=conn,
+                                cur=cur,
+                                request=request,
+                                actor=actor,
+                                branch=branch,
+                            )
+                            compiled = pack.compile_tool(
+                                ctx, canonical_spec.canonical_name, clean_args
+                            )
 
     if replayed_receipt is not None:
         return replayed_receipt

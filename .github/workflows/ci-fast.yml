@@ -131,6 +131,14 @@ jobs:
               tpl = load_prompt_template(pname)
               assert len(tpl.template_sha256) == 64
 
+          if extra == "core":
+              # Verify pgcompany.env_adapters imports cleanly WITHOUT optional pyarrow!
+              import pgcompany.env_adapters as _ea
+
+              assert hasattr(_ea, "ToolShellRandomizer")
+              assert hasattr(_ea, "export_rft_dataset")
+              assert hasattr(_ea, "OpenEnvServer")
+
           if extra == "llm":
               help_res = subprocess.run(
                   [".venv-isolated/bin/pgcompany-llm-probe", "--help"],

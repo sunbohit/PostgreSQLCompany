@@ -42,9 +42,28 @@ def _tool_cmd(module_or_exe: str) -> list[str]:
 
 def run_fast() -> int:
     steps: list[list[str]] = [
-        [*_tool_cmd("ruff"), "check", "src", "tests", "scripts", "alembic"],
-        [*_tool_cmd("ruff"), "format", "--check", "src", "tests", "scripts", "alembic"],
-        [*_tool_cmd("mypy"), "--strict", "src", "tests", "scripts"],
+        [
+            *_tool_cmd("ruff"),
+            "check",
+            "src",
+            "tests",
+            "scripts",
+            "alembic",
+            "benchmarks",
+            "examples",
+        ],
+        [
+            *_tool_cmd("ruff"),
+            "format",
+            "--check",
+            "src",
+            "tests",
+            "scripts",
+            "alembic",
+            "benchmarks",
+            "examples",
+        ],
+        [*_tool_cmd("mypy"), "--strict", "src", "tests", "scripts", "benchmarks", "examples"],
         [sys.executable, "scripts/check_architecture.py"],
         [
             *_tool_cmd("pytest"),

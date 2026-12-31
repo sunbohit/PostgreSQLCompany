@@ -31,7 +31,7 @@ from pgcompany.contracts.tools import (
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.kernel.domain_pack import DomainPack, DomainPackRegistry
 
-NamingStyle = Literal["snake_case", "camelCase", "kebab-case", "dot_namespace"]
+NamingStyle = Literal["snake_case", "camelCase", "kebab-case", "double_underscore", "dot_namespace"]
 ArgStyle = Literal["snake_case", "camelCase", "synonym_snake", "synonym_camel"]
 ResponseLayoutStyle = Literal[
     "json_compact",
@@ -46,7 +46,7 @@ ERR_INJECTED_RATE_LIMITED = "RATE_LIMITED"
 ERR_INJECTED_TRANSIENT_BUSY = "TRANSIENT_TOOL_BUSY"
 
 _VALID_NAMING_STYLES: frozenset[str] = frozenset(
-    {"snake_case", "camelCase", "kebab-case", "dot_namespace"}
+    {"snake_case", "camelCase", "kebab-case", "double_underscore", "dot_namespace"}
 )
 _VALID_ARG_STYLES: frozenset[str] = frozenset(
     {"snake_case", "camelCase", "synonym_snake", "synonym_camel"}
@@ -135,12 +135,16 @@ def _to_kebab(snake_name: str) -> str:
 
 def _format_identifier(snake_name: str, style: NamingStyle, namespace_prefix: str) -> str:
     if style == "snake_case":
-        return snake_name
-    if style == "camelCase":
-        return _to_camel(snake_name)
-    if style == "kebab-case":
-        return _to_kebab(snake_name)
-    return f"{namespace_prefix}.{_to_camel(snake_name)}"
+        raw = snake_name
+    elif style == "camelCase":
+        raw = _to_camel(snake_name)
+    elif style == "kebab-case":
+        raw = _to_kebab(snake_name)
+    elif style == "double_underscore":
+        raw = f"{namespace_prefix}__{_to_camel(snake_name)}"
+    else:
+        raw = f"{namespace_prefix}.{_to_camel(snake_name)}"
+    return raw[:64]
 
 
 def _is_safe_arg_key(name: str) -> bool:
@@ -293,72 +297,93 @@ class RandomizedShellBundle:
             logprobs=proposal.logprobs,
         )
 
-    def build_fault_injector(self) -> FaultInjectorFn | None:
-        """Return a fresh per-episode stateful fault injector matching ``config.fault_spec``."""
+    def build_fault_injector(self) -> StatefulFaultInjector | None:
+        """Return a fresh, resettable per-episode fault injector matching ``config.fault_spec``."""
         spec = self.config.fault_spec
         if spec is None or spec.max_injections <= 0:
             return None
-
-        rng = random.Random(  # noqa: S311
-            int.from_bytes(
-                hashlib.sha256(f"{self.profile.profile_id}:{spec.seed}".encode()).digest()[:8],
-                "big",
-            )
+        return StatefulFaultInjector(
+            profile_id=self.profile.profile_id,
+            spec=spec,
+            exposed_to_canonical_tool=self.exposed_to_canonical_tool,
         )
-        injected_count = 0
-        target_set = (
+
+
+class StatefulFaultInjector:
+    """Resettable per-episode fault injector (safe across repeated ``LocalEnvSession.reset()``)."""
+
+    def __init__(
+        self,
+        *,
+        profile_id: str,
+        spec: ControlledFaultSpec,
+        exposed_to_canonical_tool: Mapping[str, str],
+    ) -> None:
+        self._profile_id = profile_id
+        self._spec = spec
+        self._exp_to_canon = dict(exposed_to_canonical_tool)
+        self._target_set = (
             frozenset(spec.target_canonical_tools)
             if spec.target_canonical_tools is not None
             else None
         )
-        exp_to_canon = dict(self.exposed_to_canonical_tool)
+        self._injected_count = 0
+        self._rng = self._make_rng()
 
-        def _inject(
-            step_idx: int,
-            proposal: ActionProposal,
-            req: ToolCallRequest,
-        ) -> ToolExecutionReceipt | None:
-            nonlocal injected_count
-            if injected_count >= spec.max_injections:
-                return None
-            canon_name = exp_to_canon.get(req.tool_name, req.tool_name)
-            if target_set is not None and canon_name not in target_set:
-                return None
-            if spec.trigger_on_step_indices and step_idx not in spec.trigger_on_step_indices:
-                return None
-            if spec.probability < 1.0 and rng.random() > spec.probability:
-                return None
+    def _make_rng(self) -> random.Random:
+        digest = hashlib.sha256(f"{self._profile_id}:{self._spec.seed}".encode()).digest()
+        return random.Random(int.from_bytes(digest[:8], "big"))  # noqa: S311
 
-            injected_count += 1
-            if spec.fault_kind == "rate_limited":
-                code = ERR_INJECTED_RATE_LIMITED
-                msg = "Transient rate limit exceeded; retry this tool call."
-            elif spec.fault_kind == "version_conflict":
-                code = ERR_VERSION_CONFLICT
-                msg = "Simulated transient optimistic version conflict; re-read and retry."
-            else:
-                code = ERR_INJECTED_TRANSIENT_BUSY
-                msg = "Transient downstream service busy; retry shortly."
+    def reset(self) -> None:
+        """Reset injection counter and deterministic RNG at the start of each new episode."""
+        self._injected_count = 0
+        self._rng = self._make_rng()
 
-            return ToolExecutionReceipt(
-                company_id=req.company_id,
-                command_id=req.command_id,
-                canonical_tool_name=canon_name,
-                exposed_tool_name=req.tool_name,
-                status="rejected",
-                commit_seq=None,
-                error_code=code,
-                message=msg,
-                result={
-                    "injected_fault": True,
-                    "fault_kind": spec.fault_kind,
-                    "retryable": True,
-                    "step_index": step_idx,
-                },
-                replayed=False,
-            )
+    def __call__(
+        self,
+        step_idx: int,
+        proposal: ActionProposal,
+        req: ToolCallRequest,
+    ) -> ToolExecutionReceipt | None:
+        spec = self._spec
+        if self._injected_count >= spec.max_injections:
+            return None
+        canon_name = self._exp_to_canon.get(req.tool_name, req.tool_name)
+        if self._target_set is not None and canon_name not in self._target_set:
+            return None
+        if spec.trigger_on_step_indices and step_idx not in spec.trigger_on_step_indices:
+            return None
+        if spec.probability < 1.0 and self._rng.random() > spec.probability:
+            return None
 
-        return _inject
+        self._injected_count += 1
+        if spec.fault_kind == "rate_limited":
+            code = ERR_INJECTED_RATE_LIMITED
+            msg = "Transient rate limit exceeded; retry this tool call."
+        elif spec.fault_kind == "version_conflict":
+            code = ERR_VERSION_CONFLICT
+            msg = "Simulated transient optimistic version conflict; re-read and retry."
+        else:
+            code = ERR_INJECTED_TRANSIENT_BUSY
+            msg = "Transient downstream service busy; retry shortly."
+
+        return ToolExecutionReceipt(
+            company_id=req.company_id,
+            command_id=req.command_id,
+            canonical_tool_name=canon_name,
+            exposed_tool_name=req.tool_name,
+            status="rejected",
+            commit_seq=None,
+            error_code=code,
+            message=msg,
+            result={
+                "injected_fault": True,
+                "fault_kind": spec.fault_kind,
+                "retryable": True,
+                "step_index": step_idx,
+            },
+            replayed=False,
+        )
 
 
 def _rng_from_seed(*parts: str) -> random.Random:
@@ -443,16 +468,32 @@ def _randomize_parameters_schema(
     use_synonyms = config.arg_style in ("synonym_snake", "synonym_camel")
     use_camel = config.arg_style in ("camelCase", "synonym_camel")
 
+    # Pre-reserve all unprocessed original keys & custom aliases so a synonym never collides
+    # with a sibling parameter appearing later in ``raw_props``.
+    remaining_original: set[str] = {str(k) for k in raw_props}
+    remaining_camel: set[str] = {_to_camel(str(k)) for k in raw_props} if use_camel else set()
+    custom_targets: set[str] = {
+        v.strip() for k, v in config.custom_arg_aliases.items() if k in raw_props
+    }
+
     new_props: dict[str, Any] = {}
     exp_to_canon: dict[str, str] = {}
     canon_to_exp: dict[str, str] = {}
     used_exposed: set[str] = set()
 
     for canon_key, prop_schema in raw_props.items():
+        remaining_original.discard(canon_key)
+        remaining_camel.discard(_to_camel(canon_key))
+        blocked = used_exposed | remaining_original | remaining_camel | custom_targets
         if canon_key in config.custom_arg_aliases:
             cand = config.custom_arg_aliases[canon_key].strip()
             if not _is_safe_arg_key(cand):
                 raise ValueError(f"Unsafe/spoofable custom arg alias {cand!r} for {canon_key!r}")
+            if cand in used_exposed:
+                raise ValueError(
+                    f"Duplicate exposed argument key {cand!r} on tool "
+                    f"{default_shell.canonical_name!r}"
+                )
             exposed_key = cand
         else:
             base_snake = canon_key
@@ -461,18 +502,20 @@ def _randomize_parameters_schema(
                 rng.shuffle(alts)
                 for alt in alts:
                     cand_try = _to_camel(alt) if use_camel else alt
-                    if cand_try not in used_exposed and _is_safe_arg_key(cand_try):
+                    if cand_try not in blocked and _is_safe_arg_key(cand_try):
                         base_snake = alt
                         break
             exposed_key = _to_camel(base_snake) if use_camel else base_snake
-            if not _is_safe_arg_key(exposed_key) or exposed_key in used_exposed:
+            if not _is_safe_arg_key(exposed_key) or exposed_key in (
+                used_exposed | remaining_original
+            ):
                 exposed_key = canon_key
+            if exposed_key in used_exposed:
+                suffix = 1
+                while f"{canon_key}_{suffix}" in (used_exposed | remaining_original):
+                    suffix += 1
+                exposed_key = f"{canon_key}_{suffix}"
 
-        if exposed_key in used_exposed:
-            raise ValueError(
-                f"Duplicate exposed argument key {exposed_key!r} on tool "
-                f"{default_shell.canonical_name!r}"
-            )
         used_exposed.add(exposed_key)
         new_props[exposed_key] = prop_schema
         canon_to_exp[canon_key] = exposed_key
@@ -575,8 +618,8 @@ class ToolShellRandomizer:
         ] = (
             ("camelCase", "camelCase", "json_envelope_camel", "terse"),
             ("kebab-case", "synonym_camel", "yaml_block", "enterprise_formal"),
-            ("snake_case", "synonym_snake", "markdown_kv", "default"),
-            ("camelCase", "synonym_camel", "json_compact", "enterprise_formal"),
+            ("double_underscore", "synonym_snake", "markdown_kv", "default"),
+            ("snake_case", "synonym_camel", "json_compact", "enterprise_formal"),
         )
         bundles: list[RandomizedShellBundle] = []
         for idx in range(count):
@@ -613,6 +656,7 @@ __all__ = [
     "RandomizedShellBundle",
     "ResponseLayoutStyle",
     "ShellRandomizationConfig",
+    "StatefulFaultInjector",
     "ToolShellRandomizer",
     "format_receipt_for_layout",
 ]

@@ -530,22 +530,38 @@ def test_tcp3_acceptance_2_and_3_dual_wall_parquet_rft_dpo_manifest_and_transfer
             validate_rft_dataset(rft_res.rows)
             assert all(len(r["tools"]) >= 5 for r in rft_res.rows)
 
-            # Counterfactual DPO with BOTH same_anchor (write_ok vs col) AND counterfactual_group!
-            kc_neg_ok = next(
+            # Default single-prompt DPO strictly blocks cross-slice pairs (c_prompt != r_prompt)
+            kc_pos_ok = next(
                 a
                 for a in collected["kc_clean"]
                 if a.record.counterfactual_group_id
                 == collected["art_pol"].record.counterfactual_group_id
                 and a.record.task_id != collected["art_pol"].record.task_id
             )
+            with pytest.raises(DPOPairingError, match="allow_cross_prompt_pairs"):
+                export_counterfactual_dpo_dataset([(kc_pos_ok, collected["art_pol"])], conn=conn)
+
+            # Standard single-prompt DPO succeeds for same_anchor + same shell (write_ok vs col)
+            dpo_std_out = tmp_path / "dpo_standard.jsonl"
+            dpo_std = export_counterfactual_dpo_dataset(
+                [(collected["art_write_ok"], collected["art_col"])],
+                output_jsonl=dpo_std_out,
+                conn=conn,
+            )
+            assert dpo_std_out.exists() and dpo_std.ledger.valid_exported_records == 1
+            validate_dpo_dataset(dpo_std.rows)
+            assert dpo_std.rows[0]["format"] == "standard_single_prompt_dpo"
+
+            # Explicit opt-in paired-prompt counterfactual DPO exports BOTH with rejected_prompt
             dpo_out = tmp_path / "dpo_train.jsonl"
             dpo_res = export_counterfactual_dpo_dataset(
                 [
                     (collected["art_write_ok"], collected["art_col"]),
-                    (kc_neg_ok, collected["art_pol"]),
+                    (kc_pos_ok, collected["art_pol"]),
                 ],
                 output_jsonl=dpo_out,
                 conn=conn,
+                allow_cross_prompt_pairs=True,
             )
             assert dpo_out.exists() and dpo_res.ledger.valid_exported_records == 2
             validate_dpo_dataset(dpo_res.rows)
@@ -553,6 +569,8 @@ def test_tcp3_acceptance_2_and_3_dual_wall_parquet_rft_dpo_manifest_and_transfer
                 "same_anchor",
                 "counterfactual_group",
             }
+            # Honest union unique_tasks: write_ok (1) + kc_pos_ok (1) + art_pol (1) = 3 distinct!
+            assert dpo_res.ledger.unique_tasks == 3
 
             # Online RLVR Prompt Manifest (verl + trl) + reuse cap
             train_contracts: list[TaskContract] = [

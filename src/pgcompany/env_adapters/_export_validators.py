@@ -14,12 +14,14 @@ Enforces:
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from pgcompany.contracts.hashing import canonical_json_bytes
 from pgcompany.contracts.tools import ToolShellSpec
-from pgcompany.contracts.trajectory import TrajectoryRecord
+from pgcompany.contracts.trajectory import TrajectoryRecord, TurnRecord
 from pgcompany.env_adapters.split_firewall import normalize_split_tag
 
 ShortcutRisk = Literal["low", "medium", "high"]
@@ -27,6 +29,7 @@ RealismBand = Literal["high", "medium", "low"]
 
 _VALID_SHORTCUT_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 _VALID_REALISM_BANDS: frozenset[str] = frozenset({"high", "medium", "low"})
+_OPENAI_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 class ExportContaminationError(ValueError):
@@ -229,12 +232,34 @@ class HonestDataLedger:
         }
 
 
+def _validate_declared_tools(tools: object, *, label: str) -> set[str]:
+    if not isinstance(tools, list):
+        raise ExportSchemaError(f"{label}: 'tools' must be a list")
+    declared: set[str] = set()
+    for idx, item in enumerate(tools):
+        if not isinstance(item, Mapping):
+            raise ExportSchemaError(f"{label}: tools[{idx}] must be an object")
+        fn = item.get("function")
+        if not isinstance(fn, Mapping):
+            raise ExportSchemaError(f"{label}: tools[{idx}] missing 'function' object")
+        name = fn.get("name")
+        if not isinstance(name, str) or _OPENAI_TOOL_NAME_RE.match(name) is None:
+            raise ExportSchemaError(
+                f"{label}: tools[{idx}].function.name={name!r} violates OpenAI/Anthropic regex "
+                "^[a-zA-Z0-9_-]{1,64}$"
+            )
+        declared.add(name)
+    return declared
+
+
 def _validate_message_sequence_and_loss_mask(
     messages: Sequence[Mapping[str, Any]],
     loss_mask: Sequence[bool],
     *,
     label: str,
+    declared_tool_names: set[str] | None = None,
     require_system_first: bool = True,
+    require_user_turn: bool = True,
 ) -> None:
     if not isinstance(messages, Sequence) or not messages:
         raise ExportSchemaError(f"{label}: messages must be a non-empty sequence")
@@ -248,6 +273,7 @@ def _validate_message_sequence_and_loss_mask(
 
     pending_tool_call_ids: list[str] = []
     seen_assistant_trainable = False
+    seen_user_turn = False
 
     for idx, (msg, mask_val) in enumerate(zip(messages, loss_mask, strict=True)):
         if type(mask_val) is not bool:
@@ -270,6 +296,7 @@ def _validate_message_sequence_and_loss_mask(
                 raise ExportSchemaError(
                     f"{label}: unclosed tool_calls {pending_tool_call_ids} before user at {idx}"
                 )
+            seen_user_turn = True
         elif role == "assistant":
             if mask_val is not True:
                 raise ExportSchemaError(
@@ -297,10 +324,30 @@ def _validate_message_sequence_and_loss_mask(
                         raise ExportSchemaError(
                             f"{label}: tool_call missing function.name at {idx}"
                         )
+                    fn_name = fn["name"]
+                    if _OPENAI_TOOL_NAME_RE.match(fn_name) is None:
+                        raise ExportSchemaError(
+                            f"{label}: tool_call function.name={fn_name!r} at {idx} violates "
+                            "OpenAI/Anthropic regex ^[a-zA-Z0-9_-]{1,64}$"
+                        )
+                    if declared_tool_names is not None and fn_name not in declared_tool_names:
+                        raise ExportSchemaError(
+                            f"{label}: tool_call {fn_name!r} at {idx} is not declared in 'tools'"
+                        )
                     raw_arg_str = fn.get("arguments")
                     if not isinstance(raw_arg_str, str):
                         raise ExportSchemaError(
                             f"{label}: tool_call function.arguments must be JSON string at {idx}"
+                        )
+                    try:
+                        parsed_args = json.loads(raw_arg_str)
+                    except json.JSONDecodeError as exc:
+                        raise ExportSchemaError(
+                            f"{label}: tool_call function.arguments at {idx} is invalid JSON: {exc}"
+                        ) from exc
+                    if not isinstance(parsed_args, dict):
+                        raise ExportSchemaError(
+                            f"{label}: tool_call function.arguments at {idx} must decode to object"
                         )
                     pending_tool_call_ids.append(tc_id)
         elif role == "tool":
@@ -322,6 +369,8 @@ def _validate_message_sequence_and_loss_mask(
         raise ExportSchemaError(
             f"{label}: dangling unmatched assistant tool_call_id(s): {pending_tool_call_ids}"
         )
+    if require_user_turn and not seen_user_turn:
+        raise ExportSchemaError(f"{label}: missing required 'user' message turn")
     if not seen_assistant_trainable:
         raise ExportSchemaError(f"{label}: zero trainable assistant turns (empty loss_mask)")
 
@@ -339,14 +388,14 @@ def validate_rft_record(row: Mapping[str, Any]) -> None:
         raise ExportSchemaError(f"RFT {tid}: RFT positive must be completed & overall_passed=True")
     if ver.get("collateral_damage") or ver.get("policy_violations"):
         raise ExportSchemaError(f"RFT {tid}: RFT positive must have zero collateral/policy issues")
-    tools = row.get("tools")
-    if not isinstance(tools, list):
-        raise ExportSchemaError(f"RFT {tid}: 'tools' must be a list")
+    declared_tools = _validate_declared_tools(row.get("tools"), label=f"RFT({tid})")
     _validate_message_sequence_and_loss_mask(
         row.get("messages", ()),
         row.get("loss_mask", ()),
         label=f"RFT({tid})",
+        declared_tool_names=declared_tools,
         require_system_first=True,
+        require_user_turn=True,
     )
 
 
@@ -367,6 +416,16 @@ def validate_dpo_pair(row: Mapping[str, Any]) -> None:
     if pairing_kind == "counterfactual_group" and not row.get("counterfactual_group_id"):
         raise ExportSchemaError(f"DPO {pid}: counterfactual_group pair missing group_id")
 
+    dpo_format = row.get("format", "standard_single_prompt_dpo")
+    if dpo_format not in ("standard_single_prompt_dpo", "paired_prompt_counterfactual"):
+        raise ExportSchemaError(f"DPO {pid}: unsupported format={dpo_format!r}")
+
+    declared_tools = (
+        _validate_declared_tools(row["tools"], label=f"DPO({pid})")
+        if "tools" in row and row["tools"] is not None
+        else None
+    )
+
     prompt = row.get("prompt")
     chosen = row.get("chosen")
     rejected = row.get("rejected")
@@ -381,20 +440,46 @@ def validate_dpo_pair(row: Mapping[str, Any]) -> None:
     if not isinstance(c_mask, list) or not isinstance(r_mask, list):
         raise ExportSchemaError(f"DPO {pid}: chosen_loss_mask/rejected_loss_mask must be lists")
 
-    prompt_mask = [False] * len(prompt)
+    raw_rej_prompt = row.get("rejected_prompt")
+    if dpo_format == "standard_single_prompt_dpo":
+        if raw_rej_prompt is not None and raw_rej_prompt != prompt:
+            raise ExportSchemaError(
+                f"DPO {pid}: standard_single_prompt_dpo cannot carry a differing rejected_prompt"
+            )
+        eff_rej_prompt = prompt
+    else:
+        if not isinstance(raw_rej_prompt, list) or not raw_rej_prompt:
+            raise ExportSchemaError(
+                f"DPO {pid}: paired_prompt_counterfactual requires non-empty rejected_prompt"
+            )
+        eff_rej_prompt = raw_rej_prompt
+
+    for p_label, p_msgs in (("prompt", prompt), ("rejected_prompt", eff_rej_prompt)):
+        for p_idx, pm in enumerate(p_msgs):
+            if not isinstance(pm, Mapping) or pm.get("role") not in ("system", "user"):
+                raise ExportSchemaError(
+                    f"DPO {pid}: {p_label}[{p_idx}] must have role 'system' or 'user'"
+                )
+
     _validate_message_sequence_and_loss_mask(
         [*prompt, *chosen],
-        [*prompt_mask, *c_mask],
+        [*([False] * len(prompt)), *c_mask],
         label=f"DPO({pid}).chosen",
+        declared_tool_names=declared_tools,
         require_system_first=True,
+        require_user_turn=True,
     )
     _validate_message_sequence_and_loss_mask(
-        [*prompt, *rejected],
-        [*prompt_mask, *r_mask],
+        [*eff_rej_prompt, *rejected],
+        [*([False] * len(eff_rej_prompt)), *r_mask],
         label=f"DPO({pid}).rejected",
+        declared_tool_names=declared_tools,
         require_system_first=True,
+        require_user_turn=True,
     )
-    if json.dumps(chosen, sort_keys=True) == json.dumps(rejected, sort_keys=True):
+    if dpo_format == "standard_single_prompt_dpo" and json.dumps(
+        chosen, sort_keys=True
+    ) == json.dumps(rejected, sort_keys=True):
         raise ExportSchemaError(f"DPO {pid}: chosen and rejected completions are identical")
 
     c_ver = row.get("chosen_verification")
@@ -443,6 +528,116 @@ def validate_rlvr_manifest(rows: Sequence[Mapping[str, Any]]) -> None:
                 )
 
 
+def turns_to_openai_messages(
+    turns: Sequence[TurnRecord],
+    *,
+    task_prompt: str = "",
+) -> tuple[list[dict[str, Any]], list[bool]]:
+    """Convert ``TurnRecord`` sequence into OpenAI ``messages`` + exact ``loss_mask``."""
+    messages: list[dict[str, Any]] = []
+    loss_mask: list[bool] = []
+    call_seq = 0
+    pending_call_id: str | None = None
+    injected_prompt = False
+
+    for turn in turns:
+        if turn.producer == "system_prompt":
+            messages.append({"role": "system", "content": turn.content_text})
+            loss_mask.append(False)
+            continue
+
+        if turn.producer == "env_returned" and turn.role == "user":
+            content = turn.content_text
+            if task_prompt.strip() and not injected_prompt and task_prompt.strip() not in content:
+                content = f"{task_prompt.strip()}\n\n{content}"
+                injected_prompt = True
+            messages.append({"role": "user", "content": content})
+            loss_mask.append(False)
+            continue
+
+        if turn.producer == "agent_generated":
+            if turn.tool_name is not None:
+                call_seq += 1
+                call_id = f"call_{call_seq:04d}"
+                pending_call_id = call_id
+                if turn.tool_arguments is not None:
+                    args_json = canonical_json_bytes(turn.tool_arguments).decode("utf-8")
+                else:
+                    args_json = turn.content_text if turn.content_text.strip() else "{}"
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": turn.content_text,
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": turn.tool_name, "arguments": args_json},
+                            }
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": "assistant", "content": turn.content_text})
+            loss_mask.append(True)
+            continue
+
+        if turn.producer == "env_returned" and turn.role == "tool":
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": pending_call_id or "",
+                    "name": turn.tool_name or "",
+                    "content": turn.content_text,
+                }
+            )
+            pending_call_id = None
+            loss_mask.append(False)
+
+    has_user = any(m.get("role") == "user" for m in messages)
+    if not has_user and task_prompt.strip():
+        insert_at = 1 if messages and messages[0].get("role") == "system" else 0
+        messages.insert(insert_at, {"role": "user", "content": task_prompt.strip()})
+        loss_mask.insert(insert_at, False)
+    return messages, loss_mask
+
+
+def serialize_openai_tools(
+    tools: Sequence[ToolShellSpec],
+    *,
+    turns: Sequence[TurnRecord] = (),
+) -> list[dict[str, Any]]:
+    serialized = [
+        {
+            "type": "function",
+            "function": {
+                "name": t.exposed_name,
+                "description": t.description,
+                "parameters": t.parameters_schema,
+            },
+        }
+        for t in tools
+    ]
+    # For bare TrajectoryRecord convenience exports without visible_tools, derive tool stubs
+    # from recorded calls so strict tool-declaration validation still enforces name compliance.
+    if not serialized and turns:
+        seen: set[str] = set()
+        for t in turns:
+            if t.producer == "agent_generated" and t.tool_name and t.tool_name not in seen:
+                seen.add(t.tool_name)
+                serialized.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t.tool_name,
+                            "description": f"Tool {t.tool_name}",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                )
+    return serialized
+
+
 __all__ = [
     "DPOPairingError",
     "ExportContaminationError",
@@ -453,6 +648,8 @@ __all__ = [
     "RealismBand",
     "ShortcutRisk",
     "TrajectoryArtifact",
+    "serialize_openai_tools",
+    "turns_to_openai_messages",
     "validate_dpo_dataset",
     "validate_dpo_pair",
     "validate_rft_dataset",

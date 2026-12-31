@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -16,11 +18,14 @@ from pgcompany.contracts.branch import OVERLAY_SLOT_COUNT, BranchScope
 from pgcompany.contracts.observation import ObservationEnvelope
 from pgcompany.contracts.retrieval import RetrievalQuery
 from pgcompany.contracts.tools import ToolShellProfile
-from pgcompany.contracts.verification import TaskAnchor, TaskContract
+from pgcompany.contracts.trajectory import InfraErrorInfo
+from pgcompany.contracts.verification import TaskAnchor, TaskContract, VerificationResult
+from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
 from pgcompany.env_adapters._gym_serializers import (
     EpisodeManagerConfig,
     build_search_response_payload,
 )
+from pgcompany.env_adapters.shell_randomizer import RandomizedShellBundle
 from pgcompany.env_adapters.split_firewall import (
     ManifestFramework,
     SplitTagFirewall,
@@ -61,6 +66,61 @@ def build_pool_conn_factory(
     return None, conn_factory
 
 
+@dataclass
+class ManagedEpisode:
+    """In-memory state of an open async RLVR episode over one overlay branch."""
+
+    episode_id: str
+    task_id: str | None
+    domain_pack: str
+    split_tag: str
+    anchor: TaskAnchor
+    branch: BranchScope
+    session: LocalEnvSession
+    contract: TaskContract | None
+    auto_verify_on_done: bool
+    created_at_utc: datetime
+    created_mono: float
+    last_activity_mono: float
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    step_count: int = 0
+    closed: bool = False
+    had_infra_error: bool = False
+    last_infra_error: InfraErrorInfo | None = None
+    last_verification: dict[str, Any] | None = None
+    last_verification_obj: VerificationResult | None = None
+    recorded_pareto: bool = False
+
+
+def build_episode_artifact(
+    *,
+    session: LocalEnvSession,
+    episode_id: str,
+    task_id: str | None,
+    contract: TaskContract | None,
+    verification: VerificationResult,
+    shell_profile: ToolShellProfile | None,
+    facets: QualityFacets | None,
+) -> TrajectoryArtifact:
+    """Assemble a ``TrajectoryArtifact`` from a verified ``LocalEnvSession`` (TC-P2 -> TC-P3)."""
+    tid = task_id or (contract.task_id if contract is not None else episode_id)
+    gid = contract.counterfactual_group_id if contract is not None else None
+    rec = session.build_trajectory(
+        task_id=tid,
+        verification=verification,
+        counterfactual_group_id=gid,
+        trajectory_id=f"traj-{episode_id}",
+    )
+    return TrajectoryArtifact(
+        record=rec,
+        task_prompt=contract.prompt if contract is not None else "",
+        visible_tools=session.visible_tools,
+        facets=facets,
+        causal_subgraph_id=gid or tid,
+        shell_profile_id=shell_profile.profile_id if shell_profile is not None else "default",
+    )
+
+
 def verify_batch_db_splits_sync(
     conn_factory: ConnFactory,
     firewall: SplitTagFirewall,
@@ -80,6 +140,7 @@ def open_episode_branch_sync(
     firewall: SplitTagFirewall,
     registry: DomainPackRegistry,
     shell_profile: ToolShellProfile | None,
+    shell_bundle: RandomizedShellBundle | None = None,
     verifier: SQLTaskVerifier,
     cfg: EpisodeManagerConfig,
     anchor: TaskAnchor,
@@ -103,16 +164,19 @@ def open_episode_branch_sync(
             branch_id=episode_id,
             slot_id=slot_id,
         )
+    eff_profile = shell_bundle.profile if shell_bundle is not None else shell_profile
     session = LocalEnvSession(
         conn_factory,
         registry=registry,
-        shell_profile=shell_profile,
+        shell_profile=eff_profile,
         memory_revocation_mode=cfg.memory_revocation_mode,
         system_instructions=cfg.system_instructions,
         verifier=verifier,
         max_steps=max_steps,
         record_shown_receipts=cfg.record_shown_receipts,
         refresh_observation_on_write=cfg.refresh_observation_on_write,
+        response_formatter=shell_bundle.response_formatter if shell_bundle is not None else None,
+        fault_injector=shell_bundle.build_fault_injector() if shell_bundle is not None else None,
         session_id=episode_id,
     )
     try:
@@ -353,7 +417,9 @@ class OverlaySlotPool:
 
 
 __all__ = [
+    "ManagedEpisode",
     "OverlaySlotPool",
+    "build_episode_artifact",
     "build_manifest_sync",
     "build_pool_conn_factory",
     "list_public_tasks_verified_sync",

@@ -86,6 +86,7 @@ from pgcompany.env_adapters.shell_randomizer import (
     RandomizedShellBundle,
     ResponseLayoutStyle,
     ShellRandomizationConfig,
+    StatefulFaultInjector,
     ToolShellRandomizer,
     format_receipt_for_layout,
 )
@@ -112,6 +113,7 @@ from pgcompany.env_adapters.trajectory_exporter import (
     export_rlvr_manifest_jsonl,
     export_trajectories_parquet,
     read_trajectories_parquet,
+    reconstruct_artifact_from_parquet_row,
 )
 from pgcompany.store.overlay_adapter import (
     OVERLAY_SLOT_COUNT,
@@ -178,6 +180,7 @@ __all__ = [
     "ShortcutRisk",
     "SplitProtectionError",
     "SplitTagFirewall",
+    "StatefulFaultInjector",
     "StructuralClosureReport",
     "SynthesizedCompany",
     "SynthesizedScenarioAnchors",
@@ -204,6 +207,7 @@ __all__ = [
     "format_receipt_for_layout",
     "normalize_split_tag",
     "read_trajectories_parquet",
+    "reconstruct_artifact_from_parquet_row",
     "screen_task_with_mutation_calibration",
     "summarize_diagnostic_outcomes",
     "synthesize_light_companies",
