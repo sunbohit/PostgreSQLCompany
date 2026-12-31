@@ -7,6 +7,7 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/pgcompany/"><img src="https://img.shields.io/pypi/v/pgcompany?color=2563EB&label=pypi" alt="PyPI" /></a>
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-fast.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-fast.yml?branch=main&label=ci-fast" alt="CI Fast" /></a>
   <a href="https://github.com/sunbohit/PostgreSQLCompany/actions/workflows/ci-pg.yml"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/ci-pg.yml?branch=main&label=ci-pg17" alt="CI PostgreSQL 17" /></a>
   <a href="https://sunbohit.github.io/PostgreSQLCompany/zh/"><img src="https://img.shields.io/github/actions/workflow/status/sunbohit/PostgreSQLCompany/docs.yml?branch=main&label=docs" alt="在线文档站" /></a>
