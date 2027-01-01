@@ -112,7 +112,7 @@ def default_pgcompany_version() -> str:
     try:
         return importlib_metadata.version("pgcompany")
     except importlib_metadata.PackageNotFoundError:
-        return "0.3.0"
+        return "0.3.1"
 
 
 def validate_company_slug(slug: str) -> str:

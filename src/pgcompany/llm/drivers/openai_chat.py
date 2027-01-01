@@ -34,7 +34,7 @@ _DEFAULT_PATHS: dict[str, str] = {
     "azure_v1": "/openai/v1/chat/completions",
     "azure_deployment": "/openai/deployments/{deployment}/chat/completions",
 }
-_NON_STRICT_SCALAR_UNION_TYPES: frozenset[str] = frozenset(
+_NON_STRICT_NON_STRING_UNION_TYPES: frozenset[str] = frozenset(
     {"integer", "number", "boolean", "array", "object"}
 )
 
@@ -63,19 +63,19 @@ def _project_non_strict_tool_schema(schema: Mapping[str, Any]) -> dict[str, Any]
             prop_type = raw_prop.get("type")
             if isinstance(prop_type, list) and "null" in prop_type:
                 non_null = [t for t in prop_type if t != "null"]
-                if len(non_null) == 1 and non_null[0] in _NON_STRICT_SCALAR_UNION_TYPES:
+                if len(non_null) == 1 and non_null[0] in _NON_STRICT_NON_STRING_UNION_TYPES:
                     raw_prop["type"] = non_null[0]
                     if isinstance(raw_prop.get("enum"), list):
                         raw_prop["enum"] = [v for v in raw_prop["enum"] if v is not None]
             elif isinstance(raw_prop.get("anyOf"), list) and len(raw_prop["anyOf"]) == 2:
                 branches = [b for b in raw_prop["anyOf"] if isinstance(b, dict)]
                 null_branches = [b for b in branches if b.get("type") == "null"]
-                scalar_branches = [
-                    b for b in branches if b.get("type") in _NON_STRICT_SCALAR_UNION_TYPES
+                non_string_branches = [
+                    b for b in branches if b.get("type") in _NON_STRICT_NON_STRING_UNION_TYPES
                 ]
-                if len(null_branches) == 1 and len(scalar_branches) == 1:
+                if len(null_branches) == 1 and len(non_string_branches) == 1:
                     outer_desc = raw_prop.get("description")
-                    projected = copy.deepcopy(scalar_branches[0])
+                    projected = copy.deepcopy(non_string_branches[0])
                     if outer_desc is not None and "description" not in projected:
                         projected["description"] = outer_desc
                     raw_prop.clear()

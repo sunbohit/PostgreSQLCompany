@@ -11,21 +11,21 @@ description: Check release availability, use the four command-line tools, choose
 
 | Task | Available in |
 |---|---|
-| Migrate the schema, generate companies and [verify an episode](../getting-started/quickstart.md#python) | [PyPI 0.3.0](https://pypi.org/project/pgcompany/0.3.0/) and `main` |
-| Run branches (`frozen_company` / `reactive_sim`), connect [OpenEnv or MCP](../guides/rlvr-and-overlay.md#clients), export RFT / Step-DPO data | 0.3.0 and `main` |
-| Synthesize `rlvr_high_entropy` companies, shape anti-hacking rewards or run `Work-Burst` shocks & white-box story viewer | 0.3.0 and `main` |
-| Use `pgcompany-create`, the simulation facade, 429 AIMD resilience or [company health reports](../guides/simulation-and-ops.md#health) | 0.3.0 and `main` |
-| [Search, explore and page inside a session](../guides/rlvr-and-overlay.md#session-retrieval), including branch changes | 0.3.0 and `main` |
-| [Author tasks](../guides/task-authoring-and-facets.md), measure reliability or calibrate offline judges | 0.3.0 and `main` |
-| [Import documents, export or restore a company archive](../guides/import-and-restore.md) | 0.3.0 and `main` |
-| Run the demo, acceptance cases or benchmark scripts (`--breakdown`) | Matching Git checkout (`v0.3.0` / `main`), not the wheel |
+| Migrate the schema, generate companies and [verify an episode](../getting-started/quickstart.md#python) | [PyPI 0.3.1](https://pypi.org/project/pgcompany/0.3.1/) and `main` |
+| Run branches (`frozen_company` / `reactive_sim`), connect [OpenEnv or MCP](../guides/rlvr-and-overlay.md#clients), export RFT / Step-DPO data | 0.3.1 and `main` |
+| Synthesize `rlvr_high_entropy` companies, shape anti-hacking rewards or run `Work-Burst` shocks & white-box story viewer | 0.3.1 and `main` |
+| Use `pgcompany-create`, the simulation facade, 429 AIMD resilience or [company health reports](../guides/simulation-and-ops.md#health) | 0.3.1 and `main` |
+| [Search, explore and page inside a session](../guides/rlvr-and-overlay.md#session-retrieval), including branch changes | 0.3.1 and `main` |
+| [Author tasks](../guides/task-authoring-and-facets.md), measure reliability or calibrate offline judges | 0.3.1 and `main` |
+| [Import documents, export or restore a company archive](../guides/import-and-restore.md) | 0.3.1 and `main` |
+| Run the demo, acceptance cases or benchmark scripts (`--breakdown`) | Matching Git checkout (`v0.3.1` / `main`), not the wheel |
 
 Both versions provide Python interfaces, not a web console. See the [changelog](https://github.com/sunbohit/PostgreSQLCompany/blob/main/CHANGELOG.md) for releases. The API reference follows `main`.
 
 ??? note "Optional dependencies"
-    - **Base:** `pip install pgcompany==0.3.0`. The `core` extra adds nothing.
-    - **Parquet:** `pip install "pgcompany[env]==0.3.0"` adds `pyarrow`. The base package can still run the standard-library OpenEnv and MCP servers.
-    - **Providers:** `pip install "pgcompany[llm]==0.3.0"` adds `httpx`. Add `azure-auth` for Entra ID.
+    - **Base:** `pip install pgcompany==0.3.1`. The `core` extra adds nothing.
+    - **Parquet:** `pip install "pgcompany[env]==0.3.1"` adds `pyarrow`. The base package can still run the standard-library OpenEnv and MCP servers.
+    - **Providers:** `pip install "pgcompany[llm]==0.3.1"` adds `httpx`. Add `azure-auth` for Entra ID.
     - **Platform:** `platform` adds `httpx`, FastAPI and Uvicorn. It does not include the `env` extra.
     - **From source:** use `uv sync --extra dev` for development or `uv sync --extra docs --extra llm` to build this site.
 
@@ -50,7 +50,7 @@ pgcompany-db-upgrade current
 
 ## Create a company {#pgcompany-create}
 
-**`0.3.0` and `main`.** Each command creates a company (or resumes one with `--resume --company-id`). Pick one mode; they are alternatives, not three steps to run in order. All default to `eval_holdout`.
+**`0.3.1` and `main`.** Each command creates a company (or resumes one with `--resume --company-id`). Pick one mode; they are alternatives, not three steps to run in order. All default to `eval_holdout`.
 
 === "Light"
 

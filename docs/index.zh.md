@@ -93,7 +93,7 @@ pip install pgcompany
 <div class="pgc-columns" markdown>
 <div markdown>
 
-### [PyPI · 0.3.0](https://pypi.org/project/pgcompany/0.3.0/)
+### [PyPI · 0.3.1](https://pypi.org/project/pgcompany/0.3.1/)
 
 包含完整 Python 库、`pgcompany-create` 命令行、随包迁移脚本、OpenEnv/MCP 分支回合（含可选多轮 `reactive_sim`）、高熵 RLVR 合成与反投机整形、Prefix-Replay Step-DPO、Work-Burst 冲击与白盒故事审阅器、会话探索与分页、评测集生成、可靠性成绩单、五维公司体检及归档导入导出。安装包不含 PostgreSQL 或演示脚本。
 
@@ -102,7 +102,7 @@ pip install pgcompany
 
 ### [源码版 · main](reference/cli-and-config.md#roadmap)
 
-克隆仓库以运行 Docker Compose 数据库栈、快速演示、黄金验收用例、基准压测脚本以及 `0.3.0` 之后的最新改动。
+克隆仓库以运行 Docker Compose 数据库栈、快速演示、黄金验收用例、基准压测脚本以及 `0.3.1` 之后的最新改动。
 
 </div>
 </div>

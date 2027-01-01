@@ -9,7 +9,7 @@ description: 不调用模型，先模拟两天工作，保存快照，解释员�
 
 ## 创建公司 {#create-company}
 
-使用 [PyPI `0.3.0` 或源码安装步骤](../getting-started/quickstart.md#setup)准备本地开发库。`pgcompany-create` 与五维公司体检报告均包含在 `pgcompany>=0.2.0` 中，`0.3.0` 进一步新增了 Work-Burst 业务冲击、自动记忆沉淀与白盒 HTML 故事审阅器。
+使用 [PyPI `0.3.1` 或源码安装步骤](../getting-started/quickstart.md#setup)准备本地开发库。`pgcompany-create` 与五维公司体检报告均包含在 `pgcompany>=0.2.0` 中，`0.3.0` 进一步新增了 Work-Burst 业务冲击、自动记忆沉淀与白盒 HTML 故事审阅器。
 
 ```bash
 uv run pgcompany-create --mode simulate --actors 4 --days 2 --seed review --freeze-snapshot --json

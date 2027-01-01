@@ -146,4 +146,4 @@ The database runs used ParadeDB `0.28.4-pg17` and `pgvector` 0.8.7. Visible-set 
 
 ## Code verification {#test-inventory}
 
-At [adf50b4](https://github.com/sunbohit/PostgreSQLCompany/commit/adf50b4) (`v0.3.0` baseline), **584 tests passed**: [365 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108815) plus [201 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108761). [Run the local checks](reference/cli-and-config.md#local-ci).
+At [6b8928a](https://github.com/sunbohit/PostgreSQLCompany/commit/6b8928a) (`v0.3.1` baseline), **593 tests passed**: [370 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53154126285) plus [205 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53154126405). [Run the local checks](reference/cli-and-config.md#local-ci).

@@ -11,7 +11,7 @@ description: 在隔离分支中回放参考动作，读懂 SQL 奖励，逐页�
 
 ## 回放一次参考动作 {#branches}
 
-准备好[开发数据库](../getting-started/quickstart.md#setup)，使用 `0.3.0` 或 `main`。本例会**另建训练公司**。不要把上手示例中的 `eval_holdout` 公司改成训练数据。训练端点与导出流程会在应用和数据库两处核对分组。
+准备好[开发数据库](../getting-started/quickstart.md#setup)，使用 `0.3.1` 或 `main`。本例会**另建训练公司**。不要把上手示例中的 `eval_holdout` 公司改成训练数据。训练端点与导出流程会在应用和数据库两处核对分组。
 
 <div class="pgc-flow" markdown>
 
@@ -108,12 +108,12 @@ with ConnectionPool(dsn) as pool:
 
 这些机制不能从数学上保证任意自由文本都安全。要把[预算题](../getting-started/concepts.md#bitemporal)的正负两例放在一起测：拒答对 Maya 是正确决定，对 Priya 却是失败。为识别先拒答、再拿草稿冒充终版的替代幻觉，可在任务的 `expected_outcome_spec` 中用 `forbidden_substitution_values` 列出已知干扰值。[了解任务校准](task-authoring-and-facets.md#facets)。
 
-??? note "可选反投机奖励整形（0.3.0 与 main 均已内置）"
+??? note "可选反投机奖励整形（0.3.1 与 main 均已内置）"
     [compute_anti_hacking_reward()](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/env_adapters/reward_shaping.py) 可对盲猜 ID、先试写后拒答、拿干扰值冒充答案等行为扣分，不给探索步数加分。出现附带损伤或策略违规时，整形奖励为 `-1.0`，区别于上例的 `0.0`。两条路径遇到 `env_error` 都返回 `None`。
 
 ## 在会话内搜索和分页 {#session-retrieval}
 
-**`0.3.0` 与 `main` 均已内置。** `LocalEnvSession` 默认仍然只暴露行业业务工具；开启 `enable_retrieval_tools=True` 后可启用支持分支视图的 `search_records`、`read_record_page`、`list_records`、`list_obligations` 与 `lookup_directory`。
+**`0.3.1` 与 `main` 均已内置。** `LocalEnvSession` 默认仍然只暴露行业业务工具；开启 `enable_retrieval_tools=True` 后可启用支持分支视图的 `search_records`、`read_record_page`、`list_records`、`list_obligations` 与 `lookup_directory`。
 
 把下面代码接到本页第一段脚本后。它在同一基础快照上另开会话，只做读取，不让额外调用改变参考轨迹。在**构造会话**时传入 `enable_retrieval_tools=True`。如果要读取分支的改动，趁分支还未释放，在 **`reset()`** 时传入该分支。
 
@@ -160,7 +160,7 @@ asyncio.run(preview())
 
 ## 接入客户端 {#clients}
 
-下表全部 OpenEnv 和 MCP 接口均包含在 `0.3.0` 和 `main` 中。启动 OpenEnv 服务后，用 `GET /schema` 查看实际支持的接口（含可选 `step_mode="reactive_sim"` 与 `refresh_observation_on_write=False`）。
+下表全部 OpenEnv 和 MCP 接口均包含在 `0.3.1` 和 `main` 中。启动 OpenEnv 服务后，用 `GET /schema` 查看实际支持的接口（含可选 `step_mode="reactive_sim"` 与 `refresh_observation_on_write=False`）。
 
 | 操作 | OpenEnv HTTP | MCP 工具 |
 |---|---|---|

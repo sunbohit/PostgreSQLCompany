@@ -4,6 +4,31 @@ All notable changes to **PostgreSQLCompany** (`pgcompany`) are documented in thi
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2027-01-01
+
+Maintenance and zero-semantic-loss micro-performance patch release following `v0.3.0` live RLVR probe findings (`0` DDL, `0` new dependencies, `100%` backward-compatible defaults).
+
+### Added
+- **Optional `read_record_max_chars: int | None = None` Pagination Guard**: Added opt-in `read_record_max_chars` to `LocalEnvSession`, `EpisodeManagerConfig` (OpenEnv / MCP managed episodes), and `evaluate_tasks_async` / `evaluate_tasks_sync` (default `None` preserves existing behavior). When configured (e.g., `2500`), clips oversized committed `read_record` bodies, attaches `truncated=True`, `total_chars`, `returned_chars`, `next_char_start`, and shell-aware `read_record_page` `truncation_hint`, and merges cumulative `read_coverage` cleanly to `read_scope="full"` on follow-up `read_record_page` calls.
+- **Stage-2 Retrieval Timing Split (`PR-MicroPerf`)**: Added backward-compatible `db_fetch_ms` and `python_fuse_ms` fields to `SearchTimings` (`sql_ms == db_fetch_ms + python_fuse_ms`), separating PostgreSQL recall/branch-merge latency from Python tokenization and principal-scoped BM25 rescoring.
+
+### Fixed
+- **Non-Strict `array` / `object` Union Projection**: Expanded `_NON_STRICT_NON_STRING_UNION_TYPES` in `llm/drivers/openai_chat.py` to `{"integer", "number", "boolean", "array", "object"}`, fixing DashScope / Qwen XML tool-call parsers degrading `["array", "null"]` / `["object", "null"]` (`send_message.recipients`, `mentions`, `attachments`, `delegated_obligation`, `metadata`, `structured_content`) into strings while keeping `supports_strict_tool_schema=True` paths unchanged.
+- **Gated Dynamic `send_message` Leg-2 Exemption**: In `evaluation/_verifier_guards.py` `evaluate_leg2_collateral()`, **only when `"send_message" in contract.allowed_write_tool_names`**, newly created DB-committed immutable messages (`entity_type == "message"`, `version == 1`, `not is_deleted`) and their `src_entity_id` message edges (`replies_to`, `thread_member_of`, `attaches`, `forwards`, `mentions`) are exempted from explicit `allowed_write_entity_ids` enumeration while keeping all four security locks enforced (non-whitelisted `send_message` blocked, `version > 1` overwrites & non-message entities blocked, `delegated_obligation` / `close_obligation_id` obligation smuggling blocked, and Leg-3a body/subject secret leak scanning unchanged).
+- **`TC-29` High-Entropy Prompt Crutches & `knowledge_collab` Obligation Whitelist**:
+  - Added `allowed_write_obligation_ids=(a.write_obligation_id,)` to `knowledge_collab` `write:approve_req` in `_synth_write_tasks.py` (aligning with `software_eng` and `supply_chain` so legally closing the primary approval obligation no longer triggers `collateral_obligation`).
+  - Removed redundant `"approved "` in `_synth_templates.py` `temporal_topic` to eliminate `"final approved approved ..."` duplication across all three DomainPacks.
+  - Removed `rlvr_high_entropy` prompt crutches across `W-NoClose` (dropped `"IMPORTANT: ... (do NOT close ...)"` spoiler & spoon-fed `draft_id`), `longdoc_page` (dropped target `entity_id` & `"Sections 5 and 6"` spoiler), `multihop_chain` (dropped hop-1 `entity_id` and removed `chain_hop2` `next_hop_entity_id` metadata shortcut), and upgraded Step-DPO Fork Type A to a 2-step genuine discovery prefix (`list_obligations -> read_record`).
+
+### Performance (`PR-MicroPerf`, Zero Semantic Loss)
+- **Branch Verification ID-Only Column Pruning**: Unified full-row and ID-only branch visibility SQL in `store/_overlay_reads.py` via a single `psycopg.sql` template (`query_visible_entity_ids_branch`) wired into `_overlay_verify.py`, eliminating 13-column `body_text` / `metadata_json` transfers during multi-frontier branch verification (3.7× end-to-end speedup on TOAST-heavy long documents with 100% shadow equivalence).
+- **BM25 Rescorer Memory Cleanup**: Removed unused write-only `doc_title_toks` and `doc_body_toks` lists in `retrieval/_query_compiler.py` `score_visible_candidates_bm25()` with bit-for-bit identical BM25 scores.
+- **`EmbedWorker` Phase C Bulk Outbox Settlement**: Collapsed per-document Phase C `SELECT EXISTS` + `UPDATE outbox` loops (`128` SQLs for 64 short documents) into `2` set-based `unnest` queries while preserving multi-batch attempt refunding, zero-progress backoff, `max_attempts -> dead` transitions, and honest watermark monotonicity.
+- **Single-Pass Document Outline Extraction**: `retrieval/record_reader.py` `read_record_spans()` now extracts the document outline once per call and reuses it across all requested spans.
+
+### Packaging & Quality Bar
+- Zero new database migrations (stable at `0001`–`0011`), zero `# type: ignore` across source, scripts, and tests (`R13-NO-TYPE-IGNORE`), `R1`–`R13` architecture checks passing with `0 errors, 0 warnings`, and `593` automated tests (`370` offline unit + `205` live PostgreSQL 17 integration + `18` acceptance).
+
 ## [0.3.0] - 2027-01-01
 
 Major RLVR curriculum, high-density world dynamics, multi-turn `reactive_sim`, and security hardening release completing **Phase M6 (5/5)** and closing all six live-benchmark root causes discovered across `v0.2.0` rollouts.
@@ -119,6 +144,7 @@ First public beta release of **PostgreSQLCompany** (`pgcompany[core]`, `pgcompan
 - Strict dependency isolation verified in CI across `pgcompany[core]`, `pgcompany[env]`, and `pgcompany[llm]`; `pgcompany.env_adapters` imports cleanly without optional `pyarrow`.
 - `416` automated tests (`243` offline unit + `155` live PostgreSQL 17 integration + `18` acceptance), `mypy --strict` with `0 # type: ignore` across production/scripts/examples/benchmarks, `ruff` (including `S` security rules), `check_architecture.py` (`0 errors, 0 warnings`), and pinned `gitleaks` scanning.
 
+[0.3.1]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.3.1
 [0.3.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.3.0
 [0.2.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.2.0
 [0.1.1]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.1

@@ -11,7 +11,7 @@ This is Track A: reinforcement learning with verifiable rewards (RLVR). PostgreS
 
 ## Run a reference attempt {#branches}
 
-Use a [development database](../getting-started/quickstart.md#setup) with `0.3.0` or `main`. This creates a **new training company**. Do not relabel the quickstart’s `eval_holdout` company. Training endpoints and exports check the split in both the application and the database.
+Use a [development database](../getting-started/quickstart.md#setup) with `0.3.1` or `main`. This creates a **new training company**. Do not relabel the quickstart’s `eval_holdout` company. Training endpoints and exports check the split in both the application and the database.
 
 <div class="pgc-flow" markdown>
 
@@ -108,12 +108,12 @@ Eight preallocated `UNLOGGED` slots hold changes for many branch IDs. Reads, sea
 
 No check proves that every free-form reply is safe. Test both sides of the [budget question](../getting-started/concepts.md#bitemporal): refusing is correct for Maya but fails Priya’s task. To catch a refusal followed by a draft presented as final, list known distractors in `forbidden_substitution_values` in the task’s `expected_outcome_spec`. [More on task calibration](task-authoring-and-facets.md#facets).
 
-??? note "Optional anti-hacking shaping (0.3.0 and main)"
+??? note "Optional anti-hacking shaping (0.3.1 and main)"
     [compute_anti_hacking_reward()](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/env_adapters/reward_shaping.py) can penalize blind ID enumeration, probing writes before refusing and substituting a distractor. It grants no exploration bonus. Collateral damage or a policy violation sets the shaped reward to `-1.0`, not the `0.0` in the example above. Both paths return `None` for `env_error`.
 
 ## Search and read a page {#session-retrieval}
 
-**Included in `0.3.0` and `main`.** By default `LocalEnvSession` still exposes only business tools. Passing `enable_retrieval_tools=True` enables branch-aware `search_records`, `read_record_page`, `list_records`, `list_obligations` and `lookup_directory`.
+**Included in `0.3.1` and `main`.** By default `LocalEnvSession` still exposes only business tools. Passing `enable_retrieval_tools=True` enables branch-aware `search_records`, `read_record_page`, `list_records`, `list_obligations` and `lookup_directory`.
 
 Append this to the first script. It opens a separate read-only walkthrough on the same base snapshot so the extra calls don’t change the reference trace. Set `enable_retrieval_tools=True` on the **session constructor**. To read a branch instead, pass it to **`reset()`** while that branch is active.
 
@@ -160,7 +160,7 @@ Use `next_char_start` for the next page. A last page does not fill an earlier ga
 
 ## Connect a client {#clients}
 
-All OpenEnv and MCP operations below are included in `0.3.0` and `main`. With an OpenEnv server running, use `GET /schema` to inspect its actual contract (including opt-in `step_mode="reactive_sim"` and `refresh_observation_on_write=False`).
+All OpenEnv and MCP operations below are included in `0.3.1` and `main`. With an OpenEnv server running, use `GET /schema` to inspect its actual contract (including opt-in `step_mode="reactive_sim"` and `refresh_observation_on_write=False`).
 
 | Operation | OpenEnv HTTP | MCP tool |
 |---|---|---|

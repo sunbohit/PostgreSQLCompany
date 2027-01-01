@@ -93,7 +93,7 @@ The demo needs a database, not a model key. [Choose a setup](getting-started/qui
 <div class="pgc-columns" markdown>
 <div markdown>
 
-### [PyPI · 0.3.0](https://pypi.org/project/pgcompany/0.3.0/)
+### [PyPI · 0.3.1](https://pypi.org/project/pgcompany/0.3.1/)
 
 Start here for the full library, `pgcompany-create` CLI, migrations, OpenEnv/MCP rollouts (`frozen_company` and opt-in multi-turn `reactive_sim`), high-entropy RLVR synthesis, anti-hacking reward shaping, Prefix-Replay Step-DPO, Work-Burst shocks & white-box story viewer, in-session exploration and paging, task authoring, reliability scorecards, company health reports and archive import/export. The wheel does not bundle PostgreSQL or demo scripts.
 
@@ -102,7 +102,7 @@ Start here for the full library, `pgcompany-create` CLI, migrations, OpenEnv/MCP
 
 ### [Source · main](reference/cli-and-config.md#roadmap)
 
-Clone the repository to run the Docker Compose stack, quickstart demo, golden acceptance cases, benchmark harnesses and changes after `0.3.0`.
+Clone the repository to run the Docker Compose stack, quickstart demo, golden acceptance cases, benchmark harnesses and changes after `0.3.1`.
 
 </div>
 </div>

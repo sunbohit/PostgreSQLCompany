@@ -41,7 +41,7 @@ Docker Compose can start ParadeDB locally.
 
 ## Run the demo without API keys
 
-After installation, run from the [v0.3.0 repository root](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.3.0) with Docker Compose v2:
+After installation, run from the [v0.3.1 repository root](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.3.1) with Docker Compose v2:
 
 ```bash
 docker compose up -d --wait
@@ -99,7 +99,7 @@ or send an unsolicited message. These are scripted checks, not model runs.
 
 ## Choose a version
 
-**[PyPI 0.3.0](https://pypi.org/project/pgcompany/0.3.0/)** includes the full library,
+**[PyPI 0.3.1](https://pypi.org/project/pgcompany/0.3.1/)** includes the full library,
 `pgcompany-create` / `pgcompany-db-upgrade` / `pgcompany-llm-probe` / `pgcompany-config-migrate`
 CLIs, packaged PostgreSQL 17 migrations, pooled OpenEnv/MCP rollouts (`frozen_company` and opt-in
 multi-turn `reactive_sim`), high-entropy RLVR synthesis, anti-hacking reward shaping, zero-DDL
@@ -109,7 +109,7 @@ health reports, safe archive import/export and 429 AIMD resilience.
 The wheel bundles migrations and 14 prompt assets, not PostgreSQL, Compose files or demo scripts.
 
 **[Source: `main`](https://github.com/sunbohit/PostgreSQLCompany)** adds the Docker Compose files,
-demo scripts, acceptance suite, benchmark harnesses and upcoming changes beyond `0.3.0`.
+demo scripts, acceptance suite, benchmark harnesses and upcoming changes beyond `0.3.1`.
 
 <details>
 <summary>Use your own PostgreSQL instance or install from source</summary>
@@ -136,7 +136,7 @@ for company creation, snapshot options and live-model budget controls.
 
 ## Evaluate a policy
 
-This example uses the local Compose database and the public API in `0.3.0`.
+This example uses the local Compose database and the public API in `0.3.1`.
 It creates one synthetic company, generates six tasks and replays reference actions.
 Use a disposable database: the example keeps the company for inspection.
 
@@ -209,7 +209,7 @@ reject `eval_holdout`, including the company in the example above.
 Advance virtual time, let employees handle deadlines, and freeze the resulting state.
 Inspect the event history or replay what one employee could see at a particular time.
 
-### Evaluation, exploration, multi-turn `reactive_sim` and diagnostics in 0.3.0
+### Evaluation, exploration, multi-turn `reactive_sim` and diagnostics in 0.3.1
 
 - **Multi-turn interactive rollouts (`reactive_sim`).** Opt into live or scripted colleague
   clarification, ACL-gated anti-social-engineering checks, concurrent branch `v1 -> v2`

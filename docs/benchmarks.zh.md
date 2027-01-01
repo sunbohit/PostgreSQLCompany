@@ -146,4 +146,4 @@ SQL 验证不需要模型裁判。真实模拟或推理仍可能产生费用。�
 
 ## 代码验证 {#test-inventory}
 
-在 [adf50b4](https://github.com/sunbohit/PostgreSQLCompany/commit/adf50b4)（`v0.3.0` 基线）上，**584 项测试通过**：[365 项离线单测](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108815)，以及 [201 项 PostgreSQL 集成测试和 18 项验收测试](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108761)。[在本地运行检查](reference/cli-and-config.md#local-ci)。
+在 [6b8928a](https://github.com/sunbohit/PostgreSQLCompany/commit/6b8928a)（`v0.3.1` 基线）上，**593 项测试通过**：[370 项离线单测](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53154126285)，以及 [205 项 PostgreSQL 集成测试和 18 项验收测试](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53154126405)。[在本地运行检查](reference/cli-and-config.md#local-ci)。
