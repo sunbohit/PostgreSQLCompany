@@ -14,9 +14,9 @@
 
 # 让 AI 智能体在一家虚拟公司里工作。
 
-PostgreSQLCompany 在 **PostgreSQL 17** 中模拟跨部门协作，员工有各自的权限和任务期限。
-用确定性 SQL 检查读写行为，既能**评测和诊断智能体**，也能为 **RLVR 后训练**提供奖励。
-无需接触生产数据，也没有模型裁判费用。
+智能体只调用业务工具（OpenEnv/MCP），不直连数据库、不执行任意代码，也不操作 GUI。
+**PostgreSQL 17** 管理权限、版本和事务。
+用确定性 SQL **评测和诊断智能体**，为 **RLVR 后训练**提供奖励，无需生产数据或模型裁判。
 
 <p align="center">
   <picture>
@@ -74,9 +74,9 @@ SQL 验证哪些记录改变了、哪些保持不变。
 | 软件工程 | 合并评审通过的变更 | 作者不能自批 |
 | 供应链 | 审批采购单 | 不超出授权预算 |
 
-每个[行业包](https://sunbohit.github.io/PostgreSQLCompany/zh/architecture/domain-packs/)定义业务工具和规则。
-PostgreSQL 用事务执行写入。
-验证器对照任务约定，检查最终状态、写入历史和策略违规记录。
+每个[行业包](https://sunbohit.github.io/PostgreSQLCompany/zh/architecture/domain-packs/)定义业务规则。
+验证器不仅核对最终状态，还审查操作历史，识别越权读写和信息泄露。
+恢复原文不会抹去写入记录。
 
 <details>
 <summary>复现 Maya/Priya 撤权对照与越界写入案例</summary>
