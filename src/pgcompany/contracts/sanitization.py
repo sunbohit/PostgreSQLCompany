@@ -24,6 +24,7 @@ CONTROL_TERMINATOR_RE: re.Pattern[str] = re.compile(
     r"|\[(?:USER_END|BLANK|/?INST)\]"
     r"|</?s>"
     r"|<(?:/?(?:start_of_turn|end_of_turn))>",
+    flags=re.IGNORECASE,
 )
 
 _SAFE_LABEL_RE: re.Pattern[str] = re.compile(r"[^A-Za-z0-9_/\-]+")
@@ -51,11 +52,12 @@ class ControlTokenSanitizationReport:
 
 def _replacement_for_match(match: re.Match[str]) -> str:
     raw = match.group(0)
-    if raw == "</s>":
+    raw_low = raw.lower()
+    if raw_low == "</s>":
         label = "end_s"
-    elif raw == "<s>":
+    elif raw_low == "<s>":
         label = "start_s"
-    elif raw == "[/INST]":
+    elif raw_low == "[/inst]":
         label = "end_INST"
     else:
         stripped = _SAFE_LABEL_RE.sub("_", raw).strip("_")
@@ -88,7 +90,7 @@ def sanitize_control_tokens_text(text: str) -> tuple[str, dict[str, int]]:
 
 
 def find_control_tokens_in_payload(obj: Any) -> dict[str, int]:
-    """Recursively scan nested JSON-like data for raw control-terminator tokens."""
+    """Recursively scan nested JSON-like data (keys & values) for raw control tokens."""
     counts: Counter[str] = Counter()
 
     def _walk(node: Any) -> None:
@@ -96,7 +98,10 @@ def find_control_tokens_in_payload(obj: Any) -> dict[str, int]:
             for tok in find_control_tokens(node):
                 counts[tok] += 1
         elif isinstance(node, Mapping):
-            for val in node.values():
+            for key, val in node.items():
+                if isinstance(key, str):
+                    for tok in find_control_tokens(key):
+                        counts[tok] += 1
                 _walk(val)
         elif isinstance(node, (list, tuple)):
             for item in node:
@@ -107,7 +112,7 @@ def find_control_tokens_in_payload(obj: Any) -> dict[str, int]:
 
 
 def sanitize_control_tokens_payload(obj: Any) -> tuple[Any, dict[str, int]]:
-    """Recursively neutralize control terminators across string values in JSON-like payloads."""
+    """Recursively neutralize control terminators across string keys & values."""
     counts: Counter[str] = Counter()
 
     def _walk(node: Any) -> Any:
@@ -116,10 +121,17 @@ def sanitize_control_tokens_payload(obj: Any) -> tuple[Any, dict[str, int]]:
             if sub_counts:
                 counts.update(sub_counts)
             return cleaned
-        if isinstance(node, dict):
-            return {k: _walk(v) for k, v in node.items()}
         if isinstance(node, Mapping):
-            return {k: _walk(v) for k, v in node.items()}
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                if isinstance(k, str):
+                    clean_k, k_counts = sanitize_control_tokens_text(k)
+                    if k_counts:
+                        counts.update(k_counts)
+                else:
+                    clean_k = k
+                out[clean_k] = _walk(v)
+            return out
         if isinstance(node, list):
             return [_walk(item) for item in node]
         if isinstance(node, tuple):

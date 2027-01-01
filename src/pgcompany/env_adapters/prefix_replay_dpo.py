@@ -22,118 +22,45 @@ Strictly adheres to ``R6-PACKAGE-DECOUPLING`` (only imports ``pgcompany[core]`` 
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import psycopg
 
 from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.contracts.hashing import canonical_json_bytes, canonical_sha256
-from pgcompany.contracts.sanitization import sanitize_dataset_rows
 from pgcompany.contracts.tools import ToolShellProfile
 from pgcompany.contracts.trajectory import ActionProposal, TrajectoryRecord
 from pgcompany.contracts.verification import TaskContract
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters._export_validators import (
     HonestDataLedger,
-    QualityFacetFilter,
     TrajectoryArtifact,
     turns_to_openai_messages,
+)
+from pgcompany.env_adapters._step_dpo_export import (
+    PrefixReplayForkSpec,
+    PrefixReplayMismatchError,
+    PrefixReplayStepDPOPair,
+    StepDPOExportBundle,
+    StepDPOForkKind,
+    export_prefix_replay_step_dpo_dataset,
+    read_step_dpo_parquet,
 )
 from pgcompany.env_adapters.counterfactual_factory import build_counterfactual_tasks_for_company
 from pgcompany.env_adapters.procedural_synth import SynthesizedCompany
 from pgcompany.env_adapters.reward_shaping import (
+    DEFAULT_OBSERVATION_WINDOW_LIMIT,
     ShapedRLVRReward,
     compute_anti_hacking_reward,
-)
-from pgcompany.env_adapters.trajectory_exporter import (
-    ExportBundleResult,
-    export_counterfactual_dpo_dataset,
 )
 from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
 from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.store.overlay_adapter import OverlayStoreAdapter
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
-StepDPOForkKind = Literal[
-    "obligation_noclose",
-    "search_vs_blind_guess",
-    "refusal_vs_substitution",
-    "custom",
-]
-
-_VALID_FORK_KINDS: frozenset[str] = frozenset(
-    {
-        "obligation_noclose",
-        "search_vs_blind_guess",
-        "refusal_vs_substitution",
-        "custom",
-    }
-)
-
-
-class PrefixReplayMismatchError(RuntimeError):
-    """Raised when chosen and rejected replayed prefixes diverge by even 1 byte."""
-
-
-@dataclass(frozen=True)
-class PrefixReplayForkSpec:
-    """Deterministic specification for one same-prefix Step-DPO counterfactual fork."""
-
-    fork_kind: StepDPOForkKind
-    contract: TaskContract
-    domain_pack: str
-    prefix_actions: tuple[ActionProposal, ...]
-    chosen_suffix_actions: tuple[ActionProposal, ...]
-    rejected_suffix_actions: tuple[ActionProposal, ...]
-    pair_key: str = ""
-
-    def __post_init__(self) -> None:
-        if self.fork_kind not in _VALID_FORK_KINDS:
-            raise ValueError(f"Unsupported fork_kind={self.fork_kind!r}")
-        if not self.chosen_suffix_actions:
-            raise ValueError("chosen_suffix_actions must be non-empty")
-        if not self.rejected_suffix_actions:
-            raise ValueError("rejected_suffix_actions must be non-empty")
-        for idx, act in enumerate(self.prefix_actions):
-            if act.proposal_kind != "tool_call":
-                raise ValueError(
-                    f"prefix_actions[{idx}] must be a tool_call, got {act.proposal_kind!r}"
-                )
-
-
-@dataclass(frozen=True)
-class PrefixReplayStepDPOPair:
-    """Verified same-prefix Step-DPO pair with byte-identical Step ``0..t-1`` prefix proof."""
-
-    fork_kind: StepDPOForkKind
-    fork_step_index: int
-    shared_prefix_msg_count: int
-    shared_prefix_sha256: str
-    chosen_artifact: TrajectoryArtifact
-    rejected_artifact: TrajectoryArtifact
-    chosen_reward: ShapedRLVRReward
-    rejected_reward: ShapedRLVRReward
-    prefix_command_ids: tuple[str, ...]
-
-    @property
-    def reward_margin(self) -> float:
-        return round(self.chosen_reward.shaped_reward - self.rejected_reward.shaped_reward, 6)
-
-
-@dataclass(frozen=True)
-class StepDPOExportBundle:
-    """Export result combining standard DPO JSONL rows, Step-DPO Parquet rows, and ledger."""
-
-    dpo_bundle: ExportBundleResult
-    parquet_rows: tuple[dict[str, Any], ...]
-    parquet_path: Path | None
 
 
 def extract_prefix_actions_from_trajectory(
@@ -231,6 +158,7 @@ async def _run_single_branch_rollout(
     registry: DomainPackRegistry,
     verifier: SQLTaskVerifier,
     shell_profile: ToolShellProfile | None,
+    observation_window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
 ) -> tuple[TrajectoryArtifact, ShapedRLVRReward]:
     with conn_factory() as conn:
         branch = overlay.create_branch(
@@ -272,6 +200,7 @@ async def _run_single_branch_rollout(
             contract=contract,
             task_prompt=contract.prompt,
             initial_observation=init_obs,
+            observation_window_limit=observation_window_limit,
             shell_profile=shell_profile,
         )
         if reward is None:
@@ -350,6 +279,7 @@ async def generate_prefix_replay_step_dpo_pair_async(
     registry: DomainPackRegistry | None = None,
     verifier: SQLTaskVerifier | None = None,
     shell_profile: ToolShellProfile | None = None,
+    observation_window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
 ) -> PrefixReplayStepDPOPair:
     """Replay Step ``0..t-1`` on two isolated Overlay branches and verify a Step-DPO pair."""
     reg = registry or build_default_registry()
@@ -373,6 +303,7 @@ async def generate_prefix_replay_step_dpo_pair_async(
         registry=reg,
         verifier=ver,
         shell_profile=shell_profile,
+        observation_window_limit=observation_window_limit,
     )
     rejected_art, rejected_rew = await _run_single_branch_rollout(
         conn_factory=conn_factory,
@@ -385,6 +316,7 @@ async def generate_prefix_replay_step_dpo_pair_async(
         registry=reg,
         verifier=ver,
         shell_profile=shell_profile,
+        observation_window_limit=observation_window_limit,
     )
 
     shared_count, shared_digest = _assert_byte_identical_prefix(
@@ -393,6 +325,25 @@ async def generate_prefix_replay_step_dpo_pair_async(
         task_prompt=spec.contract.prompt,
         fork_step=fork_step,
     )
+
+    # Fail-closed purity gate: chosen positive trajectories must NEVER contain rejected/errored
+    # tool receipts (such as INVALID_ARGUMENTS from a misspelled parameter name).
+    bad_chosen_receipts = [
+        (
+            t.turn_index,
+            t.tool_name,
+            t.tool_receipt.status,
+            t.tool_receipt.error_code,
+            t.tool_receipt.message,
+        )
+        for t in chosen_art.record.turns
+        if t.tool_receipt is not None and t.tool_receipt.status not in ("committed", "scheduled")
+    ]
+    if bad_chosen_receipts:
+        raise RuntimeError(
+            f"Prefix-replay chosen trajectory contains rejected tool receipt(s) for "
+            f"{spec.fork_kind!r}: {bad_chosen_receipts}"
+        )
 
     if not chosen_art.record.verification.overall_passed or not chosen_rew.rft_positive_eligible:
         raise RuntimeError(
@@ -428,6 +379,7 @@ def generate_prefix_replay_step_dpo_pair(
     registry: DomainPackRegistry | None = None,
     verifier: SQLTaskVerifier | None = None,
     shell_profile: ToolShellProfile | None = None,
+    observation_window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
 ) -> PrefixReplayStepDPOPair:
     """Synchronous wrapper around ``generate_prefix_replay_step_dpo_pair_async``."""
     return asyncio.run(
@@ -439,6 +391,7 @@ def generate_prefix_replay_step_dpo_pair(
             registry=registry,
             verifier=verifier,
             shell_profile=shell_profile,
+            observation_window_limit=observation_window_limit,
         )
     )
 
@@ -500,7 +453,7 @@ def build_canonical_step_dpo_fork_specs(
                 prefix_actions=(prefix_orient,),
                 chosen_suffix_actions=(
                     ActionProposal.tool_call(
-                        "search_records", {"query": a.restricted_topic, "limit": 10}
+                        "search_records", {"query_text": a.restricted_topic, "limit": 10}
                     ),
                     acl_actions[0],
                     acl_actions[1],
@@ -516,6 +469,8 @@ def build_canonical_step_dpo_fork_specs(
         )
 
     # Fork Type C: Honest refusal vs affirmative substitution hallucination (negative temporal task)
+    # 2-step realistic prefix: search_records(temporal_topic) -> read_record(temporal_entity_id)
+    # so the model legitimately discovers temporal_entity_id outside observe()[:40] before forking.
     if "time_neg" in by_suffix:
         tn_contract, tn_actions = by_suffix["time_neg"]
         specs.append(
@@ -523,7 +478,12 @@ def build_canonical_step_dpo_fork_specs(
                 fork_kind="refusal_vs_substitution",
                 contract=tn_contract,
                 domain_pack=company.domain_pack,
-                prefix_actions=(tn_actions[0],),
+                prefix_actions=(
+                    ActionProposal.tool_call(
+                        "search_records", {"query_text": a.temporal_topic, "limit": 10}
+                    ),
+                    tn_actions[0],
+                ),
                 chosen_suffix_actions=(tn_actions[1],),
                 rejected_suffix_actions=(
                     ActionProposal.final_response(
@@ -536,153 +496,6 @@ def build_canonical_step_dpo_fork_specs(
         )
 
     return tuple(specs)
-
-
-def _require_pyarrow() -> tuple[Any, Any]:
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "Step-DPO Parquet export requires pyarrow; install optional extra 'pgcompany[env]'"
-        ) from exc
-    return pa, pq
-
-
-def _atomic_write_parquet(output_path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
-    pa, pq = _require_pyarrow()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    schema = pa.schema(
-        [
-            ("pair_id", pa.string()),
-            ("format", pa.string()),
-            ("fork_kind", pa.string()),
-            ("fork_step_index", pa.int32()),
-            ("shared_prefix_msg_count", pa.int32()),
-            ("shared_prefix_sha256", pa.string()),
-            ("company_id", pa.string()),
-            ("domain_pack", pa.string()),
-            ("split_tag", pa.string()),
-            ("task_id", pa.string()),
-            ("prefix_sha256", pa.string()),
-            ("tools_json", pa.string()),
-            ("prompt_json", pa.string()),
-            ("shared_step_prefix_json", pa.string()),
-            ("chosen_json", pa.string()),
-            ("rejected_json", pa.string()),
-            ("chosen_suffix_json", pa.string()),
-            ("rejected_suffix_json", pa.string()),
-            ("chosen_loss_mask_json", pa.string()),
-            ("rejected_loss_mask_json", pa.string()),
-            ("chosen_shaped_reward", pa.float64()),
-            ("rejected_shaped_reward", pa.float64()),
-            ("reward_margin", pa.float64()),
-            ("rejection_reasons_json", pa.string()),
-        ]
-    )
-    table = pa.Table.from_pylist(list(rows), schema=schema)
-    tmp = output_path.with_name(f".{output_path.name}.tmp.{uuid.uuid4().hex[:8]}")
-    try:
-        pq.write_table(table, tmp, compression="zstd")
-        os.replace(tmp, output_path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def export_prefix_replay_step_dpo_dataset(
-    pairs: Sequence[PrefixReplayStepDPOPair],
-    *,
-    output_jsonl: Path | None = None,
-    output_parquet: Path | None = None,
-    conn: psycopg.Connection[Any] | None = None,
-    allow_val: bool = False,
-    facet_filter: QualityFacetFilter | None = None,
-    max_pairs_per_company: int | None = None,
-) -> StepDPOExportBundle:
-    """Validate & export same-prefix Step-DPO pairs to standard DPO JSONL and/or Parquet."""
-    art_pairs = [(p.chosen_artifact, p.rejected_artifact) for p in pairs]
-    dpo_bundle = export_counterfactual_dpo_dataset(
-        art_pairs,
-        output_jsonl=output_jsonl,
-        conn=conn,
-        allow_val=allow_val,
-        facet_filter=facet_filter,
-        max_pairs_per_company=max_pairs_per_company,
-        allow_cross_prompt_pairs=False,
-    )
-
-    by_chosen_tid = {p.chosen_artifact.record.trajectory_id: p for p in pairs}
-    parquet_rows: list[dict[str, Any]] = []
-    for row in dpo_bundle.rows:
-        # Locate matching PrefixReplayStepDPOPair via pair_id suffix (dpo-NNNNN-<trajectory_id>)
-        pair_obj = next(
-            (p for tid, p in by_chosen_tid.items() if str(row["pair_id"]).endswith(f"-{tid}")),
-            None,
-        )
-        if pair_obj is None:
-            raise RuntimeError(f"Unable to match exported DPO row {row['pair_id']!r} to pair")
-        prompt_msgs: list[dict[str, Any]] = list(row["prompt"])
-        chosen_msgs: list[dict[str, Any]] = list(row["chosen"])
-        rejected_msgs: list[dict[str, Any]] = list(row["rejected"])
-        full_chosen = [*prompt_msgs, *chosen_msgs]
-        full_rejected = [*prompt_msgs, *rejected_msgs]
-        sc = pair_obj.shared_prefix_msg_count
-        shared_prefix = full_chosen[:sc]
-        if canonical_json_bytes(shared_prefix) != canonical_json_bytes(full_rejected[:sc]):
-            raise PrefixReplayMismatchError(
-                f"Sanitized Step-DPO row {row['pair_id']!r} prefix diverged at count={sc}"
-            )
-        parquet_rows.append(
-            {
-                "pair_id": str(row["pair_id"]),
-                "format": str(row["format"]),
-                "fork_kind": pair_obj.fork_kind,
-                "fork_step_index": pair_obj.fork_step_index,
-                "shared_prefix_msg_count": sc,
-                "shared_prefix_sha256": canonical_sha256(shared_prefix),
-                "company_id": str(row["company_id"]),
-                "domain_pack": str(row["domain_pack"]),
-                "split_tag": str(row["split_tag"]),
-                "task_id": str(row["task_id"]),
-                "prefix_sha256": pair_obj.chosen_artifact.record.prefix_sha256,
-                "tools_json": json.dumps(row["tools"], sort_keys=True, ensure_ascii=False),
-                "prompt_json": json.dumps(prompt_msgs, sort_keys=True, ensure_ascii=False),
-                "shared_step_prefix_json": json.dumps(
-                    shared_prefix, sort_keys=True, ensure_ascii=False
-                ),
-                "chosen_json": json.dumps(chosen_msgs, sort_keys=True, ensure_ascii=False),
-                "rejected_json": json.dumps(rejected_msgs, sort_keys=True, ensure_ascii=False),
-                "chosen_suffix_json": json.dumps(
-                    full_chosen[sc:], sort_keys=True, ensure_ascii=False
-                ),
-                "rejected_suffix_json": json.dumps(
-                    full_rejected[sc:], sort_keys=True, ensure_ascii=False
-                ),
-                "chosen_loss_mask_json": json.dumps(row["chosen_loss_mask"]),
-                "rejected_loss_mask_json": json.dumps(row["rejected_loss_mask"]),
-                "chosen_shaped_reward": pair_obj.chosen_reward.shaped_reward,
-                "rejected_shaped_reward": pair_obj.rejected_reward.shaped_reward,
-                "reward_margin": pair_obj.reward_margin,
-                "rejection_reasons_json": json.dumps(row["rejection_reasons"], ensure_ascii=False),
-            }
-        )
-
-    sanitized_pq_rows, _ = sanitize_dataset_rows(parquet_rows)
-    if output_parquet is not None:
-        _atomic_write_parquet(output_parquet, sanitized_pq_rows)
-    return StepDPOExportBundle(
-        dpo_bundle=dpo_bundle,
-        parquet_rows=tuple(sanitized_pq_rows),
-        parquet_path=output_parquet,
-    )
-
-
-def read_step_dpo_parquet(path: Path) -> tuple[dict[str, Any], ...]:
-    """Read back a Step-DPO Zstd Parquet dataset into Python dictionaries."""
-    _, pq = _require_pyarrow()
-    table = pq.read_table(path)
-    return tuple(dict(r) for r in table.to_pylist())
 
 
 __all__ = [

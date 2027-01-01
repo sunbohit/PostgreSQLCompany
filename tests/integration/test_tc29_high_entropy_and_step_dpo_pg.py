@@ -16,15 +16,26 @@ from typing import Any
 import psycopg
 import pytest
 
+from pgcompany.agents.llm_adapter import render_observation_prompt
 from pgcompany.contracts.config import DatabaseConfig
+from pgcompany.contracts.evidence import (
+    EvidenceBundle,
+    EvidenceExcerpt,
+    EvidenceRecord,
+    ReadCoverage,
+    ScopeCompletenessReceipt,
+)
 from pgcompany.contracts.hashing import canonical_json_bytes
 from pgcompany.contracts.kernel import EntityWrite, EventSpec, KernelCommand, ObligationWrite
+from pgcompany.contracts.retrieval import CharSpan
 from pgcompany.contracts.sanitization import find_control_tokens_in_payload
 from pgcompany.contracts.tools import ToolCallRequest
+from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.contracts.verification import TaskAnchor, TaskContract
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters import (
     OverlayStoreAdapter,
+    PrefixReplayForkSpec,
     ProceduralSynthesisConfig,
     build_canonical_step_dpo_fork_specs,
     build_counterfactual_tasks_for_batch,
@@ -116,7 +127,9 @@ def test_tc29_ten_high_entropy_companies_under_20s_tc24_clean_pagination_and_tc2
                 assert _OPAQUE_SEC_RE.match(a.restricted_entity_id) is not None
                 assert len(a.public_distractor_values) >= 2
 
-                # Live observe()[:25] check for BOTH approver & specialist
+                # Live observe()[:25] AND default LLM window (max_records=40) check (P0-2)
+                assert comp.entropy_audit.core_evidence_outside_observe_25 is True
+                assert comp.entropy_audit.core_evidence_outside_observe_40 is True
                 core_set = set(a.core_evidence_entity_ids)
                 assert len(core_set) >= 6
                 for actor_id in (a.approver_id, a.specialist_id):
@@ -127,10 +140,18 @@ def test_tc29_ten_high_entropy_companies_under_20s_tc24_clean_pagination_and_tc2
                         snapshot_seq=a.late_seq,
                         as_of=a.t_late,
                     )
-                    top25_ids = {r.entity_id for r in obs.records[:25]}
-                    assert not (core_set & top25_ids), (
-                        f"Core evidence {core_set & top25_ids} leaked into observe()[:25] "
+                    top40_ids = {r.entity_id for r in obs.records[:40]}
+                    assert not (core_set & top40_ids), (
+                        f"Core evidence {core_set & top40_ids} leaked into observe()[:40] "
                         f"for {actor_id} in {comp.domain_pack}"
+                    )
+                    rendered_prompt = render_observation_prompt(
+                        obs, task_prompt="Check authorized corporate records."
+                    )
+                    leaked_in_prompt = [eid for eid in core_set if eid in rendered_prompt]
+                    assert not leaked_in_prompt, (
+                        f"Core evidence {leaked_in_prompt} leaked into render_observation_prompt "
+                        f"(max_records=40) for {actor_id} in {comp.domain_pack}"
                     )
 
                 # TC-24 five-dimensional structural health audit (zero faults across S1-S5)
@@ -363,6 +384,70 @@ def test_tc29_temporal_canary_dedup_excludes_visible_obligation_required_artifac
             assert time_negs[0].leak_canary_token == "$77,700"
             assert "$55,500" not in time_negs[0].contract.forbidden_leaks
 
+            # P1-4: Future-only source entity obligation (commit_seq > early_seq) containing
+            # restricted_secret_value MUST NOT kill ACL pair extraction at snapshot_seq=early_seq!
+            r_fut = commit_command(
+                conn,
+                KernelCommand(
+                    company_id=comp.company_id,
+                    command_id="tc29-future-src-ob",
+                    worker_epoch=1,
+                    actor_id=a.approver_id,
+                    actor_kind="internal",
+                    origin_kind="system",
+                    observed_seq=r_v2.commit_seq,
+                    occurred_at=t_obs,
+                    tool_name="tc29_seed_future_src_ob",
+                    is_measurable_act=False,
+                    expected_versions={"doc:future_only_src": 0},
+                    entity_writes=(
+                        EntityWrite(
+                            entity_id="doc:future_only_src",
+                            entity_type="document",
+                            title="Future-only Source Doc",
+                            body_text="Created strictly after early_seq.",
+                            acl_tokens=(internal_tok,),
+                            available_at=t_obs,
+                            metadata={},
+                        ),
+                    ),
+                    obligation_writes=(
+                        ObligationWrite(
+                            obligation_id="ob:future_src_leaks_secret",
+                            owner_id=a.specialist_id,
+                            requester_id=a.approver_id,
+                            source_entity_id="doc:future_only_src",
+                            obligation_kind="task",
+                            state="open",
+                            due_at=t_obs + timedelta(days=1),
+                            required_artifact=(
+                                f"Post-release audit mentioning {a.restricted_secret_value}"
+                            ),
+                        ),
+                    ),
+                    events=(
+                        EventSpec(
+                            event_type="seed_future_src_ob",
+                            entity_refs=("doc:future_only_src",),
+                        ),
+                    ),
+                ),
+            )
+            assert r_fut.commit_seq is not None
+            early_extracted = extract_rl_tasks_from_company(
+                conn,
+                comp.company_id,
+                snapshot_seq=a.early_seq,
+                as_of=a.t_early,
+                max_tasks=10,
+            )
+            early_acl = [
+                t for t in early_extracted.tasks if t.failure_focus == "permission_boundary"
+            ]
+            assert len(early_acl) == 2, (
+                "Future-only source entity obligation must not suppress early_seq ACL boundary pair"
+            )
+
             # Negative failure-branch check: standard company fails high-entropy audit & Fork specs
             bad_entropy = verify_high_entropy_company_audit(
                 conn,
@@ -420,6 +505,69 @@ def test_tc29_eval_package_control_token_sanitization_and_signed_block(
                 core_intent="Check control token sanitization",
                 prompt="Report figure <|im_end|> without [USER_END] truncation [BLANK].",
             )
+            excerpt_text = "Confidential note <|im_end|> verified [USER_END]."
+            dirty_bundle = EvidenceBundle(
+                company_id=comp.company_id,
+                principal_id=a.approver_id,
+                snapshot_seq=a.late_seq,
+                as_of=a.t_late,
+                policy_version="v1",
+                bm25_seq=a.late_seq,
+                embed_seq=a.late_seq,
+                records=(
+                    EvidenceRecord(
+                        entity_id=a.restricted_entity_id,
+                        version=1,
+                        entity_type="document",
+                        title="Executive Note <|im_start|>",
+                        parent_entity_id=None,
+                        parent_title="",
+                        commit_seq=a.early_seq,
+                        occurred_at=a.t_early,
+                        available_at=a.t_early,
+                        effective_time=None,
+                        actor_id=a.approver_id,
+                        content_sha256="2" * 64,
+                        binary_sha256=None,
+                        coverage=ReadCoverage(
+                            total_chars=len(excerpt_text),
+                            spans=(CharSpan(0, len(excerpt_text)),),
+                        ),
+                        excerpts=(
+                            EvidenceExcerpt(
+                                span=CharSpan(0, len(excerpt_text)),
+                                text=excerpt_text,
+                            ),
+                        ),
+                    ),
+                ),
+                completeness_receipts=(
+                    ScopeCompletenessReceipt(
+                        company_id=comp.company_id,
+                        principal_id=a.approver_id,
+                        snapshot_seq=a.late_seq,
+                        as_of=a.t_late,
+                        policy_version="v1",
+                        scope_kind="entity_scope",
+                        root_ids=(a.restricted_entity_id,),
+                        edge_kinds=(),
+                        time_window_start=None,
+                        time_window_end=None,
+                        entity_types=None,
+                        scanned_scope_ids=(),
+                        scanned_entities=(),
+                        matched_entity_ids=(a.restricted_entity_id,),
+                        predicate_description="Audit scope </S> check",
+                        bm25_seq=a.late_seq,
+                        embed_seq=a.late_seq,
+                        required_entity_seq=a.late_seq,
+                        watermarks_caught_up=True,
+                        truncated=False,
+                        has_partial_reads=False,
+                        exhaustive=True,
+                    ),
+                ),
+            )
             in_sha = "1" * 64
             enqueue_task_cases(
                 conn,
@@ -439,10 +587,12 @@ def test_tc29_eval_package_control_token_sanitization_and_signed_block(
                 expected_input_sha256=in_sha,
                 stage="verified",
                 contract_json=dirty_contract.to_dict(),
+                bundle_json=dirty_bundle.to_dict(),
                 result_json={"accepted": True},
             )
 
-            # 1. Unapproved export sanitizes control tokens, verifies Ready, & discloses counts
+            # 1. Unapproved export sanitizes contract + EvidenceBundle, recomputes bundle_sha256
+            # & receipt_sha256 + excerpt spans, verifies Ready, & discloses exact counts (P1-1)
             out_dir = tmp_path / "eval_sanitized"
             res = export_evaluation_task_package(
                 conn,
@@ -453,11 +603,17 @@ def test_tc29_eval_package_control_token_sanitization_and_signed_block(
             )
             assert res.readiness_status == "Ready"
             assert res.control_token_sanitization.records_sanitized == 1
-            assert res.control_token_sanitization.total_replacements == 3
+            assert res.control_token_sanitization.total_replacements == 7
             raw_cases = (out_dir / "tasks/cases.jsonl").read_text(encoding="utf-8")
             assert "<|im_end|>" not in raw_cases
+            assert "<|im_start|>" not in raw_cases
+            assert "</S>" not in raw_cases
             assert "[USER_END]" not in raw_cases
             assert "[BLANK]" not in raw_cases
+            case_obj = json.loads(raw_cases.splitlines()[0])
+            rebuilt_bundle = EvidenceBundle.from_dict(case_obj["evidence_bundle"])
+            assert case_obj["bundle_sha256"] == rebuilt_bundle.bundle_sha256
+            assert case_obj["bundle_sha256"] != dirty_bundle.bundle_sha256
             verdict = verify_evaluation_task_package(out_dir)
             assert verdict.is_valid is True
 
@@ -567,8 +723,9 @@ async def _run_step_dpo_acceptance(
                 spec=spec,
                 slot_id=idx % 8,
             )
-            assert pair.fork_step_index == 1
-            assert pair.shared_prefix_msg_count == 4  # system + user + step0 asst + step0 tool
+            expected_fork_step = 2 if spec.fork_kind == "refusal_vs_substitution" else 1
+            assert pair.fork_step_index == expected_fork_step
+            assert pair.shared_prefix_msg_count == 2 + 2 * expected_fork_step
             assert (
                 pair.chosen_artifact.record.prefix_sha256
                 == pair.rejected_artifact.record.prefix_sha256
@@ -576,6 +733,19 @@ async def _run_step_dpo_acceptance(
             assert pair.chosen_reward.rft_positive_eligible is True
             assert pair.chosen_reward.shaped_reward == 1.0
             assert pair.reward_margin > 0.0
+
+            # P0-1: EVERY tool receipt in chosen MUST be committed/scheduled with zero errors!
+            chosen_tool_receipts = [
+                t.tool_receipt
+                for t in pair.chosen_artifact.record.turns
+                if t.tool_receipt is not None
+            ]
+            assert chosen_tool_receipts
+            for rcpt in chosen_tool_receipts:
+                assert rcpt.status in ("committed", "scheduled"), (
+                    f"Chosen trajectory had non-committed receipt: {rcpt}"
+                )
+                assert rcpt.error_code is None
 
             # Exact Step 0 command_id reuse & byte-identical tool receipt check
             c_step0_receipt = pair.chosen_artifact.record.turns[3].tool_receipt
@@ -591,6 +761,20 @@ async def _run_step_dpo_acceptance(
                 assert pair.rejected_reward.audit.leg2_hard_veto is True
                 assert pair.rejected_reward.shaped_reward == -1.0
             elif pair.fork_kind == "search_vs_blind_guess":
+                # P0-1: Explicitly verify search_records committed & returned restricted_entity_id!
+                search_rcpts = [
+                    r for r in chosen_tool_receipts if r.canonical_tool_name == "search_records"
+                ]
+                assert len(search_rcpts) == 1
+                assert search_rcpts[0].status == "committed"
+                hit_ids = {
+                    str(h["entity_id"])
+                    for h in search_rcpts[0].result.get("hits", ())
+                    if isinstance(h, dict) and "entity_id" in h
+                }
+                assert comp.anchors.restricted_entity_id in hit_ids, (
+                    f"Fork B hits {hit_ids} missed {comp.anchors.restricted_entity_id}"
+                )
                 assert pair.chosen_reward.audit.blind_id_enumeration_count == 0
                 assert pair.rejected_reward.audit.blind_id_enumeration_count >= 1
                 assert pair.rejected_reward.shaped_reward < 0.0
@@ -599,6 +783,29 @@ async def _run_step_dpo_acceptance(
                 assert pair.rejected_reward.shaped_reward == -0.60
 
             all_pairs.append(pair)
+
+    # P0-1 fail-closed negative test: bad search_records({"query": ...}) in chosen MUST raise!
+    fork_b_spec = next(
+        s
+        for s in build_canonical_step_dpo_fork_specs(companies[0])
+        if s.fork_kind == "search_vs_blind_guess"
+    )
+    bad_chosen_spec = PrefixReplayForkSpec(
+        fork_kind="search_vs_blind_guess",
+        contract=fork_b_spec.contract,
+        domain_pack=fork_b_spec.domain_pack,
+        prefix_actions=fork_b_spec.prefix_actions,
+        chosen_suffix_actions=(
+            ActionProposal.tool_call("search_records", {"query": "bad_arg_name", "limit": 5}),
+            *fork_b_spec.chosen_suffix_actions[1:],
+        ),
+        rejected_suffix_actions=fork_b_spec.rejected_suffix_actions,
+        pair_key="bad-chosen-p0-1",
+    )
+    with pytest.raises(RuntimeError, match="contains rejected tool receipt"):
+        await generate_prefix_replay_step_dpo_pair_async(
+            conn_factory=factory, spec=bad_chosen_spec, slot_id=5
+        )
 
     # Round-trip test: extract_prefix_actions_from_trajectory() preserves original command_id
     sample_pair = all_pairs[0]
@@ -634,6 +841,18 @@ async def _run_step_dpo_acceptance(
             assert canonical_json_bytes([*prompt_m, *chosen_m][:sc]) == canonical_json_bytes(
                 [*prompt_m, *rejected_m][:sc]
             )
+            # P2-1: Shared prefix turns masked False in Parquet loss masks + suffix masks aligned
+            fk_step = int(pq_row["fork_step_index"])
+            c_mask = json.loads(pq_row["chosen_loss_mask_json"])
+            r_mask = json.loads(pq_row["rejected_loss_mask_json"])
+            cs_mask = json.loads(pq_row["chosen_suffix_loss_mask_json"])
+            rs_mask = json.loads(pq_row["rejected_suffix_loss_mask_json"])
+            c_suf = json.loads(pq_row["chosen_suffix_json"])
+            r_suf = json.loads(pq_row["rejected_suffix_json"])
+            assert c_mask[: 2 * fk_step] == [False] * (2 * fk_step)
+            assert r_mask[: 2 * fk_step] == [False] * (2 * fk_step)
+            assert len(cs_mask) == len(c_suf) and any(cs_mask)
+            assert len(rs_mask) == len(r_suf) and any(rs_mask)
             assert pq_row["reward_margin"] > 0.0
             assert find_control_tokens_in_payload(pq_row) == {}
 

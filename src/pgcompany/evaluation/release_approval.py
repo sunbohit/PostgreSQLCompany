@@ -32,7 +32,7 @@ from uuid import UUID
 import psycopg
 
 from pgcompany.contracts.archive import ArchiveSecurityError
-from pgcompany.contracts.evidence import EvidenceBundle
+from pgcompany.contracts.evidence import EvidenceBundle, merge_char_spans
 from pgcompany.contracts.export import (
     ApprovalScope,
     CaseApprovalAuditItem,
@@ -50,6 +50,7 @@ from pgcompany.contracts.export import (
     combine_validator_verdicts,
     normalize_validator_verdict,
 )
+from pgcompany.contracts.retrieval import CharSpan
 from pgcompany.contracts.sanitization import (
     ControlTokenSanitizationReport,
     find_control_tokens_in_payload,
@@ -81,6 +82,45 @@ from pgcompany.store.task_cases_repo import (
 )
 
 _STREAM_CHUNK_BYTES: int = 1024 * 1024
+
+
+def _realign_sanitized_bundle_for_rehash(bundle_dict: dict[str, Any]) -> None:
+    """Re-sync excerpt spans, coverage, and receipt hashes after control-token sanitization."""
+    bundle_dict.pop("bundle_sha256", None)
+    for rcpt in bundle_dict.get("completeness_receipts") or ():
+        if isinstance(rcpt, dict):
+            rcpt.pop("receipt_sha256", None)
+    for rec in bundle_dict.get("records") or ():
+        if not isinstance(rec, dict):
+            continue
+        excerpts = rec.get("excerpts")
+        cov = rec.get("coverage")
+        if not isinstance(excerpts, list) or not isinstance(cov, dict) or not excerpts:
+            continue
+        shift = 0
+        adjusted_spans: list[CharSpan] = []
+        changed = False
+        for ex in excerpts:
+            if not isinstance(ex, dict):
+                continue
+            old_s = int(ex["char_start"])
+            old_e = int(ex["char_end"])
+            new_len = len(str(ex.get("text", "")))
+            new_s = old_s + shift
+            new_e = new_s + new_len
+            if new_s != old_s or new_e != old_e:
+                changed = True
+                ex["char_start"] = new_s
+                ex["char_end"] = new_e
+            shift += new_len - (old_e - old_s)
+            adjusted_spans.append(CharSpan(char_start=new_s, char_end=new_e))
+        if changed:
+            old_total = int(cov.get("total_chars", 0))
+            last_end = adjusted_spans[-1].char_end if adjusted_spans else 0
+            new_total = max(old_total + shift, last_end)
+            cov["total_chars"] = new_total
+            merged = merge_char_spans(adjusted_spans, total_chars=new_total)
+            cov["spans"] = [{"char_start": sp.char_start, "char_end": sp.char_end} for sp in merged]
 
 
 def _extract_contract_and_bundle(
@@ -491,10 +531,18 @@ def export_evaluation_task_package(
             san_records += 1
             for tok, cnt in (*c_counts.items(), *b_counts.items()):
                 san_token_counts[tok] = san_token_counts.get(tok, 0) + cnt
-            contract_dict.pop("content_sha256", None)
-            eff_contract = TaskContract.from_dict(contract_dict)
-            contract_dict = eff_contract.to_dict()
-            csha = eff_contract.content_sha256()
+            if c_counts:
+                contract_dict.pop("content_sha256", None)
+                eff_contract = TaskContract.from_dict(contract_dict)
+                contract_dict = eff_contract.to_dict()
+                csha = eff_contract.content_sha256()
+            else:
+                csha = contract.content_sha256()
+            if bundle_dict is not None and b_counts:
+                _realign_sanitized_bundle_for_rehash(bundle_dict)
+                eff_bundle = EvidenceBundle.from_dict(bundle_dict)
+                bundle_dict = eff_bundle.to_dict()
+                bsha = eff_bundle.bundle_sha256
         else:
             csha = contract.content_sha256()
         wrapper: dict[str, Any] = {

@@ -314,11 +314,20 @@ def export_rft_dataset(
     for art in artifacts:
         bad_reason = _check_rft_purity(art.record)
         if bad_reason is None and exclude_blind_enumeration_probes:
+            art_shell = (
+                ToolShellProfile(
+                    profile_id=art.shell_profile_id or "artifact_tools",
+                    overrides={spec.canonical_name: spec for spec in art.visible_tools},
+                )
+                if art.visible_tools
+                else None
+            )
             ah = audit_trajectory_anti_hacking(
                 art.record.turns,
                 verification=art.record.verification,
                 task_prompt=art.task_prompt,
                 initial_visible_entity_ids=init_vis_map.get(art.record.trajectory_id, ()),
+                shell_profile=art_shell,
             )
             if not ah.rft_positive_eligible:
                 bad_reason = (

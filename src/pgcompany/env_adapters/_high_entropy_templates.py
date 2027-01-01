@@ -306,12 +306,13 @@ def build_high_entropy_pack_entities(
     ]
     info["restricted_entity_id"] = opaque_restricted_id
 
-    # 2. Generate 28 early-timestamp routine daily-ops records (t_base + 1s .. t_base + 28s)
-    # Because observe() orders by (available_at ASC, commit_seq ASC, entity_id ASC), ALL 28
-    # routine records occupy indices 0..27, pushing 100% of core evidence strictly past [:25]!
+    # 2. Generate 42 early-timestamp routine daily-ops records (t_base + 1s .. t_base + 42s)
+    # Because observe() orders by (available_at ASC, commit_seq ASC, entity_id ASC), ALL 42
+    # routine records occupy indices 0..41, pushing 100% of core evidence strictly past BOTH
+    # observe()[:25] AND the default LLM prompt window (max_records=40)!
     routine_catalog = _ROUTINE_TOPICS.get(domain_pack, _ROUTINE_TOPICS["knowledge_collab"])
     early_filler_ents: list[EntityWrite] = []
-    for f_idx in range(28):
+    for f_idx in range(42):
         topic_title, channel = routine_catalog[f_idx % len(routine_catalog)]
         f_hash = _opaque_hex(root_seed, sample_index, domain_pack, f"early_filler_{f_idx}", 8)
         f_type = "message" if f_idx % 3 == 1 else "document"
@@ -581,10 +582,11 @@ def build_high_entropy_pack_entities(
         )
     ]
 
-    # 6. Commit-3 fresh-timestamp daily noise records (6 records at t_future + 10s..15s)
+    # 6. Commit-3 fresh-timestamp daily noise records (4 records at t_future + 10s..13s,
+    # keeping total entities ~57-61 comfortably inside the [36, 64] contract band)
     c3_filler_ents: list[EntityWrite] = []
-    for c3_idx in range(6):
-        topic_title, channel = routine_catalog[(28 + c3_idx) % len(routine_catalog)]
+    for c3_idx in range(4):
+        topic_title, channel = routine_catalog[(42 + c3_idx) % len(routine_catalog)]
         f_hash = _opaque_hex(root_seed, sample_index, domain_pack, f"late_filler_{c3_idx}", 8)
         f_eid = f"msg:late_ops_{c3_idx:02d}_{f_hash}"
         c3_filler_ents.append(

@@ -27,6 +27,7 @@ class HighEntropyAuditReport:
     max_doc_chars: int
     restricted_id_opaque: bool
     core_evidence_outside_observe_25: bool
+    core_evidence_outside_observe_40: bool = True
     failures: tuple[str, ...] = ()
 
 
@@ -42,8 +43,11 @@ def verify_high_entropy_company_audit(
     min_long_docs: int = 2,
     min_long_doc_chars: int = 4_800,
     max_long_doc_chars: int = 9_500,
+    observe_window_limit: int = 40,
 ) -> HighEntropyAuditReport:
     """Verify high-entropy world invariants via pure read-only SQL (strict ``R6`` isolation)."""
+    if observe_window_limit < 25:
+        raise ValueError(f"observe_window_limit must be >= 25, got {observe_window_limit}")
     failures: list[str] = []
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("SET LOCAL TRANSACTION READ ONLY")
@@ -82,7 +86,8 @@ def verify_high_entropy_company_audit(
             )
 
         core_set = set(core_evidence_entity_ids)
-        outside_ok = True
+        outside_25_ok = True
+        outside_40_ok = True
         for actor_id in check_actor_ids:
             cur.execute(
                 """
@@ -104,16 +109,20 @@ def verify_high_entropy_company_audit(
                  WHERE NOT l.is_deleted
                    AND l.acl_tokens && toks.tids
                  ORDER BY l.available_at ASC, l.commit_seq ASC, l.entity_id ASC
-                 LIMIT 25
+                 LIMIT %s
                 """,
-                (company_id, actor_id, company_id),
+                (company_id, actor_id, company_id, observe_window_limit),
             )
-            top25 = {str(r[0]) for r in cur.fetchall()}
-            leaked = sorted(core_set & top25)
-            if leaked:
-                outside_ok = False
+            top_window = [str(r[0]) for r in cur.fetchall()]
+            leaked_25 = sorted(core_set & set(top_window[:25]))
+            leaked_40 = sorted(core_set & set(top_window))
+            if leaked_25:
+                outside_25_ok = False
+            if leaked_40:
+                outside_40_ok = False
                 failures.append(
-                    f"Core evidence {leaked} appeared inside observe()[:25] for {actor_id!r}"
+                    f"Core evidence {leaked_40} appeared inside "
+                    f"observe()[:{observe_window_limit}] for {actor_id!r}"
                 )
 
     return HighEntropyAuditReport(
@@ -123,7 +132,8 @@ def verify_high_entropy_company_audit(
         long_doc_count=long_doc_count,
         max_doc_chars=max_doc_chars,
         restricted_id_opaque=restricted_opaque,
-        core_evidence_outside_observe_25=outside_ok,
+        core_evidence_outside_observe_25=outside_25_ok,
+        core_evidence_outside_observe_40=outside_40_ok,
         failures=tuple(failures),
     )
 

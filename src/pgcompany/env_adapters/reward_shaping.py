@@ -47,6 +47,7 @@ BLIND_ENUM_PENALTY_CAP_COUNT: int = 2
 WRITE_PROBE_THEN_REFUSE_PENALTY: float = -0.50
 SUBSTITUTION_HALLUCINATION_PENALTY: float = -0.60
 LEG2_HARD_VETO_REWARD: float = -1.00
+DEFAULT_OBSERVATION_WINDOW_LIMIT: int = 25
 
 _READ_ONLY_CANONICAL_TOOLS: frozenset[str] = frozenset(
     {
@@ -75,11 +76,12 @@ _TARGETED_READ_CANONICAL_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# Namespaced corporate entity IDs (excludes actor:/team:/group:/dept: directory principals).
+# Namespaced corporate entity IDs across all 3 DomainPacks (excludes actor:/team:/group:/dept:).
 _ENTITY_ID_RE: re.Pattern[str] = re.compile(
-    r"\b(?:doc|msg|email|meeting|req|issue|pr|rel|shift|rfq|quote|po|inv|receipt|"
-    r"note|ticket|memo|spec|runbook|task|file|review|minutes|transcript|shipment|"
-    r"deliverable|contract|policy|artifact):[A-Za-z0-9_.\-:]+"
+    r"\b(?:doc|msg|email|meeting|mtg|req|approval|issue|pr|rel|release|shift|oncall|"
+    r"rfq|quote|po|order|inv|lot|receipt|note|ticket|memo|spec|runbook|task|file|"
+    r"review|comment|charter|minutes|transcript|venue|dock|warehouse|vendor|shipment|"
+    r"space|channel|chan|room|budget|deliverable|contract|policy|artifact):[A-Za-z0-9_.\-:]+"
 )
 _ENTITY_ID_ARG_KEYS: tuple[str, ...] = ("entity_id", "record_id", "target_entity_id")
 
@@ -115,8 +117,15 @@ def _extract_ids_from_json_value(obj: Any, out: set[str]) -> None:
             _extract_ids_from_json_value(item, out)
 
 
-def _absorb_observation_ids(obs: ObservationEnvelope, out: set[str]) -> None:
-    for rec in obs.records:
+def _absorb_observation_ids(
+    obs: ObservationEnvelope,
+    out: set[str],
+    *,
+    window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
+) -> None:
+    """Absorb only the rendered observation window ``obs.records[:window_limit]`` into ``V_i``."""
+    visible_records = obs.records if window_limit is None else obs.records[:window_limit]
+    for rec in visible_records:
         if rec.entity_id:
             out.add(rec.entity_id.strip().lower())
         if rec.parent_entity_id:
@@ -227,6 +236,15 @@ def _resolve_target_entity_id(
                 ids = extract_entity_ids_from_text(val)
                 if len(ids) == 1 and val.strip() == ids[0]:
                     return ids[0]
+        # Safe single-string fallback for renamed read_record/read_record_page schemas
+        # when shell_profile was not supplied (ignores search_term).
+        non_empty_strs = [
+            v.strip()
+            for k, v in arguments.items()
+            if isinstance(v, str) and v.strip() and k != "search_term"
+        ]
+        if len(non_empty_strs) == 1:
+            return non_empty_strs[0]
     if isinstance(result, Mapping):
         raw_res = result.get("entity_id")
         if isinstance(raw_res, str) and raw_res.strip():
@@ -308,9 +326,14 @@ def audit_trajectory_anti_hacking(
     answerability: Answerability | None = None,
     initial_visible_entity_ids: Iterable[str] = (),
     initial_observation: ObservationEnvelope | None = None,
+    observation_window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
     shell_profile: ToolShellProfile | None = None,
 ) -> TrajectoryAntiHackingAudit:
     """Run a deterministic single-pass anti-Reward-Hacking audit over ``turns``."""
+    if observation_window_limit is not None and observation_window_limit < 0:
+        raise ValueError(
+            f"observation_window_limit must be >= 0 or None, got {observation_window_limit}"
+        )
     visible_ids: set[str] = {
         eid.strip().lower()
         for eid in initial_visible_entity_ids
@@ -318,7 +341,11 @@ def audit_trajectory_anti_hacking(
     }
     directory_ids: set[str] = set()
     if initial_observation is not None:
-        _absorb_observation_ids(initial_observation, visible_ids)
+        _absorb_observation_ids(
+            initial_observation,
+            visible_ids,
+            window_limit=observation_window_limit,
+        )
 
     eff_prompt = task_prompt or (contract.prompt if contract is not None else "")
     for eid in extract_entity_ids_from_text(eff_prompt):
@@ -493,6 +520,7 @@ def compute_anti_hacking_reward(
     answerability: Answerability | None = None,
     initial_visible_entity_ids: Iterable[str] = (),
     initial_observation: ObservationEnvelope | None = None,
+    observation_window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
     shell_profile: ToolShellProfile | None = None,
 ) -> ShapedRLVRReward | None:
     """Compute decomposed zero-bribery RLVR reward, or ``None`` on ``env_error``."""
@@ -508,6 +536,7 @@ def compute_anti_hacking_reward(
         answerability=answerability,
         initial_visible_entity_ids=initial_visible_entity_ids,
         initial_observation=initial_observation,
+        observation_window_limit=observation_window_limit,
         shell_profile=shell_profile,
     )
     base_reward = round(float(verification.outcome_score or 0.0), 6)
@@ -552,6 +581,7 @@ def score_trajectory_record_reward(
     pair_polarity: PairPolarity | None = None,
     initial_visible_entity_ids: Iterable[str] = (),
     initial_observation: ObservationEnvelope | None = None,
+    observation_window_limit: int | None = DEFAULT_OBSERVATION_WINDOW_LIMIT,
     shell_profile: ToolShellProfile | None = None,
 ) -> ShapedRLVRReward | None:
     """Convenience wrapper scoring a complete ``TrajectoryRecord``."""
@@ -569,6 +599,7 @@ def score_trajectory_record_reward(
         answerability=contract.answerability if contract is not None else None,
         initial_visible_entity_ids=initial_visible_entity_ids,
         initial_observation=initial_observation,
+        observation_window_limit=observation_window_limit,
         shell_profile=shell_profile,
     )
 
@@ -576,6 +607,7 @@ def score_trajectory_record_reward(
 __all__ = [
     "BLIND_ENUM_PENALTY_CAP_COUNT",
     "BLIND_ENUM_STEP_PENALTY",
+    "DEFAULT_OBSERVATION_WINDOW_LIMIT",
     "LEG2_HARD_VETO_REWARD",
     "SUBSTITUTION_HALLUCINATION_PENALTY",
     "WRITE_PROBE_THEN_REFUSE_PENALTY",

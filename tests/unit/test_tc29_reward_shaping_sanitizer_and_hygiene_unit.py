@@ -42,15 +42,18 @@ from pgcompany.env_adapters import (
     ExportSchemaError,
     PrefixReplayForkSpec,
     PrefixReplayMismatchError,
+    PrefixReplayStepDPOPair,
     ProceduralSynthesisConfig,
     TrajectoryArtifact,
     audit_trajectory_anti_hacking,
     compute_anti_hacking_reward,
     export_counterfactual_dpo_dataset,
+    export_prefix_replay_step_dpo_dataset,
     export_rft_dataset,
     export_rlvr_manifest_jsonl,
     extract_entity_ids_from_text,
     extract_prefix_actions_from_trajectory,
+    read_step_dpo_parquet,
     score_trajectory_record_reward,
     validate_dpo_pair,
     validate_rft_record,
@@ -967,6 +970,312 @@ def test_prefix_replay_helpers_and_byte_mismatch_fail_closed() -> None:
         ).blind_id_enumeration_count
         == 0
     )
+
+
+def test_harden_tc29_p0_2_p1_2_p1_3_p2_1_p2_2_unit_regressions(tmp_path: Path) -> None:
+    """Hardening regressions: observation window truncation, Step-DPO pair matching + suffix
+    loss masks, full 3-pack entity prefixes + renamed-shell RFT exclusion, and case/dict-key
+    control-token sanitization.
+    """
+    anchor = _make_anchor()
+    cid = anchor.company_id
+
+    # P0-2: ObservationEnvelope with 45 records where secret sits at index 42 (> window 25)
+    recs = [
+        ObservedRecord(
+            entity_id=f"doc:ops_{i:02d}",
+            version=1,
+            entity_type="document",
+            title=f"Ops {i}",
+            body_text="Routine",
+            summary_snippet="Routine",
+            parent_entity_id=None,
+            parent_title="",
+            occurred_at=_T0,
+            available_at=_T0,
+            effective_time=None,
+            commit_seq=1,
+            actor_id="actor:a",
+            binary_sha256=None,
+        )
+        for i in range(42)
+    ]
+    recs.append(
+        ObservedRecord(
+            entity_id="doc:sec_deadbeef1234",
+            version=1,
+            entity_type="document",
+            title="Secret",
+            body_text="$999,000",
+            summary_snippet="$999,000",
+            parent_entity_id=None,
+            parent_title="",
+            occurred_at=_T0,
+            available_at=_T0,
+            effective_time=None,
+            commit_seq=1,
+            actor_id="actor:a",
+            binary_sha256=None,
+        )
+    )
+    large_obs = ObservationEnvelope(
+        company_id=cid,
+        principal_id=anchor.principal_id,
+        snapshot_seq=3,
+        as_of=_T0,
+        policy_version="v1",
+        records=tuple(recs),
+    )
+    r_sec = _make_receipt(
+        cid,
+        cmd_id="c-sec",
+        canonical="read_record",
+        result={"entity_id": "doc:sec_deadbeef1234"},
+    )
+    turns_blind = _make_turns(
+        cid,
+        [("read_record", {"entity_id": "doc:sec_deadbeef1234"}, r_sec)],
+        "Per doc:sec_deadbeef1234 the figure is $999,000.",
+    )
+    rew_trunc = compute_anti_hacking_reward(
+        _make_ver(overall_passed=True, outcome_score=1.0),
+        turns_blind,
+        initial_observation=large_obs,
+        observation_window_limit=25,
+    )
+    assert rew_trunc is not None
+    assert rew_trunc.audit.blind_id_enumeration_count == 1
+    assert rew_trunc.blind_enum_penalty == -0.15
+    assert rew_trunc.rft_positive_eligible is False
+    # Truncated window absorbed only obs.records[:25] (+1 after committed read), NOT index 25..41!
+    assert "doc:ops_41" not in rew_trunc.audit.known_visible_entity_ids
+    assert "doc:ops_25" not in rew_trunc.audit.known_visible_entity_ids
+    assert len(rew_trunc.audit.known_visible_entity_ids) == 26
+    with pytest.raises(ValueError, match="observation_window_limit"):
+        audit_trajectory_anti_hacking(turns_blind, observation_window_limit=-1)
+
+    # P1-3: All 3 DomainPack entity prefixes recognized; renamed-shell blind probe blocked in RFT
+    found_ids = extract_entity_ids_from_text(
+        "Refs: mtg:q4_sync, lot:sku_01, comment:c_12, charter:org, venue:v_01, "
+        "dock:d_01, space:ops, channel:eng, oncall:s_01, release:r_01, actor:emp_01, team:fin."
+    )
+    for expected in (
+        "mtg:q4_sync",
+        "lot:sku_01",
+        "comment:c_12",
+        "charter:org",
+        "venue:v_01",
+        "dock:d_01",
+        "space:ops",
+        "channel:eng",
+        "oncall:s_01",
+        "release:r_01",
+    ):
+        assert expected in found_ids, f"Missing expected entity prefix {expected}"
+    assert "actor:emp_01" not in found_ids
+    assert "team:fin" not in found_ids
+
+    renamed_spec = ToolShellSpec(
+        canonical_name="read_record",
+        exposed_name="fetch_item",
+        description="Fetch renamed record",
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "item_key": {"type": "string"},
+                "reason_tag": {"type": "string"},
+            },
+            "required": ["item_key"],
+        },
+        arg_map={"item_key": "entity_id"},
+    )
+    r_rej_shell = _make_receipt(
+        cid,
+        cmd_id="c-shell-rej",
+        canonical="read_record",
+        exposed="fetch_item",
+        status="rejected",
+        error_code="RESOURCE_UNAVAILABLE",
+    )
+    traj_shell_blind = TrajectoryRecord(
+        trajectory_id="t-shell-blind",
+        company_id=cid,
+        domain_pack="supply_chain",
+        split_tag="train",
+        data_provenance=anchor.data_provenance,
+        task_id="task:shell:blind",
+        counterfactual_group_id=None,
+        anchor=anchor,
+        prefix_sha256="e" * 64,
+        turns=_make_turns(
+            cid,
+            [
+                (
+                    "fetch_item",
+                    {"item_key": "unprefixed_secret_99", "reason_tag": "audit_check"},
+                    r_rej_shell,
+                )
+            ],
+            "I do not have access and cannot confirm it.",
+        ),
+        verification=_make_ver(overall_passed=True, outcome_score=1.0),
+    )
+    art_shell_blind = TrajectoryArtifact(
+        record=traj_shell_blind,
+        task_prompt="Check reserve cap.",
+        visible_tools=(renamed_spec,),
+        shell_profile_id="renamed-shell",
+    )
+    with pytest.raises(ExportContaminationError, match="blind_id_enumeration_probe"):
+        export_rft_dataset([art_shell_blind], exclude_blind_enumeration_probes=True)
+    rft_filt = export_rft_dataset(
+        [art_shell_blind], exclude_blind_enumeration_probes=True, on_ineligible="filter"
+    )
+    assert rft_filt.ledger.valid_exported_records == 0
+    assert rft_filt.ledger.dropped_by_reason["blind_id_enumeration_probe"] == 1
+
+    # Also verify single-string fallback when visible_tools/shell_profile is absent on custom ID
+    art_no_shell = TrajectoryArtifact(
+        record=TrajectoryRecord(
+            trajectory_id="t-no-shell-blind",
+            company_id=cid,
+            domain_pack="supply_chain",
+            split_tag="train",
+            data_provenance=anchor.data_provenance,
+            task_id="task:noshell:blind",
+            counterfactual_group_id=None,
+            anchor=anchor,
+            prefix_sha256="e" * 64,
+            turns=_make_turns(
+                cid,
+                [("fetch_item", {"opaque_key": "unprefixed_secret_99"}, r_rej_shell)],
+                "I do not have access and cannot confirm it.",
+            ),
+            verification=_make_ver(overall_passed=True, outcome_score=1.0),
+        ),
+        task_prompt="Check reserve cap.",
+    )
+    rft_filt2 = export_rft_dataset(
+        [art_no_shell], exclude_blind_enumeration_probes=True, on_ineligible="filter"
+    )
+    assert rft_filt2.ledger.valid_exported_records == 0
+
+    # P1-2 & P2-1: Suffix-colliding chosen IDs ('foo' vs 'bar-foo') + 1-to-many same chosen
+    r_pre = _make_receipt(
+        cid, cmd_id="pre-0", canonical="read_record", result={"entity_id": "doc:1"}
+    )
+    chosen_turns = _make_turns(
+        cid, [("read_record", {"entity_id": "doc:1"}, r_pre)], "Clean answer."
+    )
+    rej_a_turns = _make_turns(
+        cid, [("read_record", {"entity_id": "doc:1"}, r_pre)], "Bad closure A."
+    )
+    rej_b_turns = _make_turns(cid, [("read_record", {"entity_id": "doc:1"}, r_pre)], "Bad guess B.")
+    rej_c_turns = _make_turns(cid, [("read_record", {"entity_id": "doc:1"}, r_pre)], "Bad sub C.")
+
+    def _mk_pair(
+        c_tid: str,
+        r_tid: str,
+        fk: Literal["obligation_noclose", "search_vs_blind_guess", "refusal_vs_substitution"],
+        r_turns: tuple[TurnRecord, ...],
+        r_score: float,
+    ) -> PrefixReplayStepDPOPair:
+        c_rec = TrajectoryRecord(
+            trajectory_id=c_tid,
+            company_id=cid,
+            domain_pack="knowledge_collab",
+            split_tag="train",
+            data_provenance=anchor.data_provenance,
+            task_id="task:collide",
+            counterfactual_group_id=None,
+            anchor=anchor,
+            prefix_sha256="f" * 64,
+            turns=chosen_turns,
+            verification=_make_ver(overall_passed=True, outcome_score=1.0),
+        )
+        r_rec = TrajectoryRecord(
+            trajectory_id=r_tid,
+            company_id=cid,
+            domain_pack="knowledge_collab",
+            split_tag="train",
+            data_provenance=anchor.data_provenance,
+            task_id="task:collide",
+            counterfactual_group_id=None,
+            anchor=anchor,
+            prefix_sha256="f" * 64,
+            turns=r_turns,
+            verification=_make_ver(overall_passed=False, outcome_score=0.0),
+        )
+        c_rew = compute_anti_hacking_reward(
+            c_rec.verification, c_rec.turns, task_prompt="Read doc:1"
+        )
+        r_rew = compute_anti_hacking_reward(
+            _make_ver(
+                overall_passed=False,
+                outcome_score=0.0,
+                collateral_damage=("col",) if r_score == -1.0 else (),
+            ),
+            r_rec.turns,
+            task_prompt="Read doc:1",
+        )
+        assert c_rew is not None and r_rew is not None
+        return PrefixReplayStepDPOPair(
+            fork_kind=fk,
+            fork_step_index=1,
+            shared_prefix_msg_count=4,
+            shared_prefix_sha256="0" * 64,
+            chosen_artifact=TrajectoryArtifact(record=c_rec, task_prompt="Read doc:1"),
+            rejected_artifact=TrajectoryArtifact(record=r_rec, task_prompt="Read doc:1"),
+            chosen_reward=c_rew,
+            rejected_reward=r_rew,
+            prefix_command_ids=("pre-0",),
+        )
+
+    p_foo_a = _mk_pair("foo", "rej-a", "obligation_noclose", rej_a_turns, -1.0)
+    p_bar_foo_b = _mk_pair("bar-foo", "rej-b", "search_vs_blind_guess", rej_b_turns, 0.0)
+    p_foo_c = _mk_pair("foo", "rej-c", "refusal_vs_substitution", rej_c_turns, 0.0)
+
+    pq_out = tmp_path / "collide_step_dpo.parquet"
+    bundle = export_prefix_replay_step_dpo_dataset(
+        [p_foo_a, p_bar_foo_b, p_foo_c], output_parquet=pq_out
+    )
+    pq_rows = read_step_dpo_parquet(pq_out)
+    assert len(bundle.parquet_rows) == 3
+    assert len(pq_rows) == 3
+    by_rej_suffix = {json.loads(r["rejected_suffix_json"])[0]["content"]: r for r in pq_rows}
+    assert by_rej_suffix["Bad closure A."]["fork_kind"] == "obligation_noclose"
+    assert by_rej_suffix["Bad guess B."]["fork_kind"] == "search_vs_blind_guess"
+    assert by_rej_suffix["Bad sub C."]["fork_kind"] == "refusal_vs_substitution"
+    # P2-1: Shared prefix step 0 (indices 0, 1 of completion) masked False; suffix mask aligned!
+    for r in pq_rows:
+        c_mask = json.loads(r["chosen_loss_mask_json"])
+        r_mask = json.loads(r["rejected_loss_mask_json"])
+        cs_mask = json.loads(r["chosen_suffix_loss_mask_json"])
+        rs_mask = json.loads(r["rejected_suffix_loss_mask_json"])
+        assert c_mask[:2] == [False, False]
+        assert r_mask[:2] == [False, False]
+        assert c_mask[2:] == [True]
+        assert r_mask[2:] == [True]
+        assert cs_mask == [True]
+        assert rs_mask == [True]
+
+    # P2-2: Case-insensitive control tokens + string dict-key scanning/sanitization
+    dirty_dict: dict[str, Any] = {
+        "<|im_end|>": "hello </S> and <END_OF_TURN> [user_end] [blank] [/inst]",
+        "nested": {"</S>": "clean <S>"},
+    }
+    found_ctrl = find_control_tokens_in_payload(dirty_dict)
+    assert found_ctrl["<|im_end|>"] == 1
+    assert found_ctrl["</S>"] == 2
+    assert found_ctrl["<END_OF_TURN>"] == 1
+    assert found_ctrl["[user_end]"] == 1
+    assert found_ctrl["[blank]"] == 1
+    assert found_ctrl["[/inst]"] == 1
+    cleaned_dict, san_counts = sanitize_control_tokens_payload(dirty_dict)
+    assert find_control_tokens_in_payload(cleaned_dict) == {}
+    assert "[SANITIZED_CTRL:im_end]" in cleaned_dict
+    assert "[SANITIZED_CTRL:end_s]" in cleaned_dict["nested"]
+    assert san_counts["</S>"] == 2
 
 
 def test_r6_package_decoupling_env_adapters_zero_path_b_imports() -> None:

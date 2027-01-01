@@ -101,6 +101,7 @@ from pgcompany.env_adapters.procedural_synth import (
 from pgcompany.env_adapters.reward_shaping import (
     BLIND_ENUM_PENALTY_CAP_COUNT,
     BLIND_ENUM_STEP_PENALTY,
+    DEFAULT_OBSERVATION_WINDOW_LIMIT,
     LEG2_HARD_VETO_REWARD,
     SUBSTITUTION_HALLUCINATION_PENALTY,
     WRITE_PROBE_THEN_REFUSE_PENALTY,
@@ -162,6 +163,7 @@ from pgcompany.store.overlay_adapter import (
 __all__ = [
     "BLIND_ENUM_PENALTY_CAP_COUNT",
     "BLIND_ENUM_STEP_PENALTY",
+    "DEFAULT_OBSERVATION_WINDOW_LIMIT",
     "DEFAULT_TCP0_BOUNDS",
     "ERR_INJECTED_RATE_LIMITED",
     "ERR_INJECTED_TRANSIENT_BUSY",

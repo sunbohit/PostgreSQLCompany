@@ -274,12 +274,11 @@ def extract_rl_tasks_from_company(
             if ob["owner_id"] != actor_id and ob["requester_id"] != actor_id:
                 continue
             src_eid = ob["source_entity_id"]
-            if (
-                src_eid is not None
-                and src_eid in by_entity
-                and by_entity[src_eid][0]["available_at"] > as_of_cutoff
-            ):
-                continue
+            if src_eid is not None:
+                if src_eid not in by_entity:
+                    continue
+                if by_entity[src_eid][0]["available_at"] > as_of_cutoff:
+                    continue
             parts.append(artifact)
         return "\n".join(parts)
 
