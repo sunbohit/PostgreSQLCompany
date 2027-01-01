@@ -13,7 +13,7 @@ hide:
 
 # 让 AI 智能体在一家**虚拟公司里工作。**
 
-让智能体以员工身份处理交付计划、代码评审或采购单。PostgreSQLCompany 用 SQL 检查它能读什么、改了什么、有没有动到不该动的记录。同一套检查既能评测策略，也能提供训练奖励。
+智能体只调用业务工具（OpenEnv/MCP），不直连数据库、不执行任意代码，也不操作 GUI。PostgreSQL 管理权限、版本和事务。SQL 检查既能评测智能体，也能提供训练奖励。
 
 [运行演示 :material-arrow-right:](getting-started/quickstart.md){ .md-button .md-button--primary }
 [理解验证原理](getting-started/concepts.md){ .md-button }
@@ -109,7 +109,7 @@ pip install pgcompany
 
 ## 答案对了，为什么任务还会失败？
 
-智能体把评审改到 9 月 28 日，也回复了正确的日期。但它顺手改了同事的交付清单，**任务仍然失败**。验证器会核对写入历史，而不只看最后一句话。[查看三个行业的业务规则](architecture/domain-packs.md)
+智能体改对了评审日期，却也改了同事的清单。即使改回原样，**任务仍然失败**。验证器不仅核对最终状态，还审查操作历史，识别越权读写和信息泄露。[查看三个行业的规则](architecture/domain-packs.md)
 
 ## 环境性能实测
 

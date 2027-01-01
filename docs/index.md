@@ -13,7 +13,7 @@ hide:
 
 # Give your agent a job in a **simulated company.**
 
-Put an AI agent in an employee’s seat. PostgreSQLCompany checks what it could read, what it changed and what it should have left alone. Use the same SQL checks to evaluate a policy or reward it during training.
+Agents call business tools (OpenEnv/MCP): no direct database access, code execution or GUI. PostgreSQL manages permissions, versions and transactions. SQL checks evaluate agents and provide training rewards.
 
 [Run the demo :material-arrow-right:](getting-started/quickstart.md){ .md-button .md-button--primary }
 [How it works](getting-started/concepts.md){ .md-button }
@@ -109,7 +109,7 @@ Clone the repository to run the Docker Compose stack, quickstart demo, golden ac
 
 ## A correct answer can still fail
 
-An agent moves a review to September 28 and reports the right date. It also edits a colleague’s checklist. **The task fails.** The verifier checks the write history as well as the final answer. [See the rules for all three workplaces](architecture/domain-packs.md).
+An agent sets the right review date, then edits and restores a colleague’s checklist. **The task still fails.** The verifier checks the final state and action history for unauthorized reads, writes and data leaks. [Domain rules](architecture/domain-packs.md).
 
 ## Environment benchmarks
 

@@ -14,9 +14,9 @@
 
 # Give your AI agent a job in&nbsp;a&nbsp;simulated&nbsp;company.
 
-PostgreSQLCompany uses **PostgreSQL 17** to model teams, permissions and deadlines.
-**Evaluate and diagnose agents** with deterministic SQL checks on reads and writes.
-Reuse those checks as **RLVR post-training rewards**. No production data or LLM judge fees.
+Agents call business tools (OpenEnv/MCP): no direct database access, code execution or GUI.
+**PostgreSQL 17** manages access, versions and transactions.
+Use deterministic SQL for **evaluation, diagnosis and RLVR rewards**. No production data or LLM judge.
 
 <p align="center">
   <picture>
@@ -74,9 +74,9 @@ If it also changes a colleague’s checklist, **the task fails**.
 | Software | Merge a reviewed change | No self-approval. |
 | Procurement | Approve an order | Stay within budget. |
 
-Each [domain pack](https://sunbohit.github.io/PostgreSQLCompany/architecture/domain-packs/) supplies business tools and rules.
-PostgreSQL enforces writes in transactions. The verifier checks the resulting state,
-the write history and policy violations against the task contract.
+Each [domain pack](https://sunbohit.github.io/PostgreSQLCompany/architecture/domain-packs/) defines the rules.
+The verifier checks the final state and audits the action history for unauthorized reads, writes and data leaks.
+Reverting an edit doesn’t erase it from the log.
 
 <details>
 <summary>Reproduce the Maya/Priya test and the extra-write failure</summary>
