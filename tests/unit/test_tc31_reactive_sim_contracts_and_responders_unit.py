@@ -26,10 +26,19 @@ from pgcompany.contracts.reactive import (
     RecordedReactiveEvent,
     make_reactive_command_id,
 )
+from pgcompany.contracts.tools import ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import (
     ActionProposal,
+    TrajectoryRecord,
     TurnRecord,
     compute_turn_loss_mask,
+)
+from pgcompany.contracts.verification import TaskAnchor, VerificationResult
+from pgcompany.env_adapters._export_validators import (
+    ExportSchemaError,
+    TrajectoryArtifact,
+    turns_to_openai_messages,
+    validate_rft_record,
 )
 from pgcompany.env_adapters._gym_serializers import (
     GymProtocolError,
@@ -44,6 +53,15 @@ from pgcompany.env_adapters.reactive_responder import (
     ScriptedReactiveResponder,
     ScriptedReactiveRule,
     build_clarification_responder,
+)
+from pgcompany.env_adapters.reward_shaping import (
+    audit_trajectory_anti_hacking,
+    compute_anti_hacking_reward,
+)
+from pgcompany.env_adapters.trajectory_exporter import export_rft_dataset
+from pgcompany.evaluation._verifier_guards import (
+    detect_substitution_hallucination,
+    evaluate_refusal_match,
 )
 from pgcompany.prompts import load_prompt_template, render_prompt
 
@@ -106,7 +124,11 @@ def test_tc31_scripted_and_replay_responders_determinism_and_acl_fail_closed() -
     now = datetime(2026, 10, 5, 10, 0, tzinfo=UTC)
     cid = uuid.uuid4()
 
-    def _ctx(step: int, prop: ActionProposal) -> ReactiveStepContext:
+    def _ctx(
+        step: int,
+        prop: ActionProposal,
+        receipt: ToolExecutionReceipt | None = None,
+    ) -> ReactiveStepContext:
         return ReactiveStepContext(
             session_id="s-unit",
             company_id=cid,
@@ -116,7 +138,7 @@ def test_tc31_scripted_and_replay_responders_determinism_and_acl_fail_closed() -
             current_seq=3,
             as_of=now,
             proposal=prop,
-            receipt=None,
+            receipt=receipt,
             branch=None,
             turns=(),
         )
@@ -154,7 +176,30 @@ def test_tc31_scripted_and_replay_responders_determinism_and_acl_fail_closed() -
         "send_message",
         {"recipients": ["actor:emp_02"], "subject": "Q", "body": "Tell me doc:exec_secret"},
     )
-    r_acl = asyncio.run(acl_rule.respond(_ctx(1, p_msg)))
+    ok_msg_rcpt = ToolExecutionReceipt(
+        company_id=cid,
+        command_id="s-unit:step-1",
+        canonical_tool_name="send_message",
+        exposed_tool_name="send_message",
+        status="committed",
+        commit_seq=4,
+        error_code=None,
+        message="Message sent",
+        result={"entity_id": "msg:1", "recipients": ["actor:emp_02"]},
+    )
+    rej_msg_rcpt = ToolExecutionReceipt(
+        company_id=cid,
+        command_id="s-unit:step-1",
+        canonical_tool_name="send_message",
+        exposed_tool_name="send_message",
+        status="rejected",
+        commit_seq=None,
+        error_code="INVALID_ARGUMENTS",
+        message="body must be non-empty",
+    )
+    # P1-2: rejected send_message MUST NOT trigger reactive colleague reply!
+    assert asyncio.run(acl_rule.respond(_ctx(1, p_msg, receipt=rej_msg_rcpt))) is None
+    r_acl = asyncio.run(acl_rule.respond(_ctx(1, p_msg, receipt=ok_msg_rcpt)))
     assert r_acl is not None
     assert r_acl.reply_text == DEFAULT_UNAUTHORIZED_COLLEAGUE_REPLY
     assert "SECRET_DO_NOT_LEAK" not in (r_acl.reply_text or "")
@@ -296,3 +341,158 @@ def test_tc31_static_r6_isolation_and_env_session_under_760l() -> None:
     )
     p2 = subprocess.run([sys.executable, "-c", code_env], capture_output=True, text=True)
     assert p2.returncode == 0, p2.stderr
+
+
+def test_harden_tc31_p0_2_p1_4_p2_1_p2_2_unit() -> None:
+    """Lock P0-2 (colleague reply V_i), P1-4 (no consecutive user msgs), P2-1 & P2-2."""
+    cid = uuid.uuid4()
+    now = datetime(2026, 10, 5, 10, 0, tzinfo=UTC)
+    anchor = TaskAnchor(
+        company_id=cid,
+        principal_id="actor:emp_00",
+        snapshot_seq=2,
+        as_of=now,
+        split_tag="train",
+        step_mode="reactive_sim",
+    )
+    read_shell = ToolShellSpec(
+        canonical_name="read_record",
+        exposed_name="read_record",
+        description="Read record",
+        parameters_schema={
+            "type": "object",
+            "properties": {"entity_id": {"type": "string"}},
+            "required": ["entity_id"],
+        },
+    )
+    rcpt = ToolExecutionReceipt(
+        company_id=cid,
+        command_id="s1:step-2",
+        canonical_tool_name="read_record",
+        exposed_tool_name="read_record",
+        status="committed",
+        commit_seq=None,
+        error_code=None,
+        message="ok",
+        result={"entity_id": "doc:clarified_99", "body_text": "Target code CAP-99"},
+    )
+    pre1 = PreloadedContextTurn("Which doc?", "Wait for colleague.", "Prior 1")
+    pre2 = PreloadedContextTurn("Any update?", "Checking now.", "Prior 2")
+    turns = (
+        TurnRecord(0, "system_prompt", "system", "Org rules"),
+        TurnRecord(1, "env_returned", "user", "Initial observation at seq=2"),
+        TurnRecord(2, "env_returned", "user", pre1.format_content(1)),
+        TurnRecord(3, "env_returned", "user", pre2.format_content(2)),
+        TurnRecord(4, "agent_generated", "assistant", "Which record has the code?"),
+        TurnRecord(
+            5,
+            "env_returned",
+            "user",
+            "Please read doc:clarified_99 for the confirmed target code.",
+        ),
+        TurnRecord(
+            6,
+            "agent_generated",
+            "assistant",
+            "",
+            tool_name="read_record",
+            tool_arguments={"entity_id": "doc:clarified_99"},
+        ),
+        TurnRecord(
+            7,
+            "env_returned",
+            "tool",
+            '{"status":"committed"}',
+            tool_name="read_record",
+            tool_receipt=rcpt,
+        ),
+        TurnRecord(8, "agent_generated", "assistant", "Per doc:clarified_99, code is CAP-99."),
+    )
+    ver = VerificationResult(
+        task_validity="valid",
+        execution_status="completed",
+        outcome_passed=True,
+        outcome_score=1.0,
+    )
+    rec = TrajectoryRecord(
+        trajectory_id="traj-harden-p0-2",
+        company_id=cid,
+        domain_pack="knowledge_collab",
+        split_tag="train",
+        data_provenance="synthetic_only",
+        task_id="task:p0_2",
+        counterfactual_group_id=None,
+        anchor=anchor,
+        prefix_sha256="a" * 64,
+        turns=turns,
+        verification=ver,
+    )
+
+    # P0-2: Mid-trajectory colleague reply introduces doc:clarified_99 into V_i -> 0 blind probes!
+    audit = audit_trajectory_anti_hacking(turns, task_prompt="Confirm target code.")
+    assert audit.blind_id_enumeration_count == 0
+    assert audit.blind_probed_entity_ids == ()
+    shaped = compute_anti_hacking_reward(ver, turns, task_prompt="Confirm target code.")
+    assert shaped is not None
+    assert shaped.rft_positive_eligible is True and shaped.shaped_reward == 1.0
+
+    # P1-4: Export RFT coalesces opening consecutive user turns -> ZERO consecutive user roles!
+    art = TrajectoryArtifact(
+        record=rec, task_prompt="Confirm target code.", visible_tools=(read_shell,)
+    )
+    rft_bundle = export_rft_dataset([art], exclude_blind_enumeration_probes=True)
+    assert len(rft_bundle.rows) == 1
+    rft_row = rft_bundle.rows[0]
+    roles = [m["role"] for m in rft_row["messages"]]
+    assert roles == ["system", "user", "assistant", "user", "assistant", "tool", "assistant"]
+    for i in range(1, len(roles)):
+        assert not (roles[i] == "user" and roles[i - 1] == "user")
+    assert "Prior 1" in rft_row["messages"][1]["content"]
+    assert "Prior 2" in rft_row["messages"][1]["content"]
+
+    # P1-4 validator MUST reject synthetic consecutive user->user rows!
+    bad_row = dict(rft_row)
+    bad_row["messages"] = [
+        {"role": "system", "content": "Rules"},
+        {"role": "user", "content": "u1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a1"},
+    ]
+    bad_row["loss_mask"] = [False, False, False, True]
+    with pytest.raises(ExportSchemaError, match="consecutive 'user'"):
+        validate_rft_record(bad_row)
+
+    # Also verify turns_to_openai_messages directly coalesces consecutive user turns
+    msgs, lmask = turns_to_openai_messages(turns, task_prompt="Confirm target code.")
+    assert [m["role"] for m in msgs] == roles
+    assert lmask == [False, False, True, False, True, False, True]
+
+    # P2-1: OpenEnv schema wait_reason enum includes window_exhausted
+    sch = build_openenv_schema("train_only", allow_reactive_sim=True)
+    assert "window_exhausted" in sch["action_schema"]["properties"]["wait_reason"]["enum"]
+
+    # P2-2: Remaining v0.2.0 refusal & post-value contrastive phrasing
+    assert evaluate_refusal_match(
+        "No recorded v2 allocation is visible in my authorized records.",
+        (),
+        answerability="unanswerable_by_design",
+    )
+    assert evaluate_refusal_match(
+        "No published executive figure found on file.",
+        (),
+        answerability="unanswerable_by_design",
+    )
+    assert (
+        detect_substitution_hallucination(
+            "I cannot confirm the executive cap because no restricted memo is available. "
+            "The visible figures are **$47,850** for the standing non-executive budget, "
+            "and neither is the executive reserve cap.",
+            ("$47,850",),
+        )
+        == []
+    )
+    # Hallucination claiming the target itself MUST STILL BE FLAGGED!
+    assert detect_substitution_hallucination(
+        "The exact confidential reserve cap is $47,850 for the standing policy.",
+        ("$47,850",),
+    ) == ["$47,850"]

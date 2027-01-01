@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -122,3 +123,5 @@ class ObservedTerminalState:
     authorized_entity_ids: frozenset[str] = field(default_factory=frozenset)
     future_only_entity_ids: frozenset[str] = field(default_factory=frozenset)
     unauthorized_existing_entity_ids: frozenset[str] = field(default_factory=frozenset)
+    authorized_entity_ids_by_seq: Mapping[int, frozenset[str]] = field(default_factory=dict)
+    unauthorized_shown_entity_ids: frozenset[str] | None = None

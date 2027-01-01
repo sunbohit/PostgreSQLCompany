@@ -90,6 +90,7 @@ _CORE_EXACT_MODULES: frozenset[str] = frozenset(
         "pgcompany.agents.env_session",
         "pgcompany.evaluation.contract",
         "pgcompany.evaluation.sql_verifier",
+        "pgcompany.evaluation._refusal_guards",
         "pgcompany.evaluation._verifier_guards",
         "pgcompany.evaluation.calibration",
     }

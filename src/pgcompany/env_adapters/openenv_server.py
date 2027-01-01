@@ -121,6 +121,7 @@ def build_openenv_schema(
                         "waiting_dependency",
                         "no_actionable_work",
                         "need_clarification",
+                        "window_exhausted",
                     ],
                 },
                 "token_ids": {"type": "array", "items": {"type": "integer"}},

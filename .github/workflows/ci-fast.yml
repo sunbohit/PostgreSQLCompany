@@ -76,6 +76,7 @@ jobs:
               assert len(mig_files) >= 11, f"Expected >= 11 migrations in wheel, found {mig_files}"
               assert "pgcompany/prompts/agents/actor_org_rules.md" in wnames
               assert "pgcompany/prompts/agents/role_work_profile.md" in wnames
+              assert "pgcompany/prompts/agents/reactive_colleague.md" in wnames
               assert any(n.endswith(".dist-info/licenses/LICENSE") for n in wnames)
               for n in wnames:
                   assert "__pycache__/" not in n and not n.endswith((".pyc", ".pyo")), f"Bytecode in wheel: {n}"

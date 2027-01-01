@@ -301,6 +301,11 @@ def _validate_message_sequence_and_loss_mask(
         elif role == "user":
             if mask_val is not False:
                 raise ExportSchemaError(f"{label}: user turn at {idx} must have loss_mask=False")
+            if idx > 0 and messages[idx - 1].get("role") == "user":
+                raise ExportSchemaError(
+                    f"{label}: consecutive 'user' messages at {idx - 1} and {idx} violate strict "
+                    "chat templates"
+                )
             if pending_tool_call_ids:
                 raise ExportSchemaError(
                     f"{label}: unclosed tool_calls {pending_tool_call_ids} before user at {idx}"
@@ -572,11 +577,25 @@ def turns_to_openai_messages(
 
         if turn.producer == "env_returned" and turn.role == "user":
             content = turn.content_text
-            if task_prompt.strip() and not injected_prompt and task_prompt.strip() not in content:
-                content = f"{task_prompt.strip()}\n\n{content}"
-                injected_prompt = True
-            messages.append({"role": "user", "content": content})
-            loss_mask.append(False)
+            if messages and messages[-1].get("role") == "user":
+                # Coalesce consecutive env_returned user turns (e.g., initial observation +
+                # Backward-Context PreloadedContextTurns) into ONE user message so strict
+                # chat templates (Qwen/Llama/Gemma/ms-swift) never see adjacent user roles!
+                prev = str(messages[-1].get("content", ""))
+                messages[-1] = {
+                    "role": "user",
+                    "content": f"{prev}\n\n{content}" if prev else content,
+                }
+            else:
+                if (
+                    task_prompt.strip()
+                    and not injected_prompt
+                    and task_prompt.strip() not in content
+                ):
+                    content = f"{task_prompt.strip()}\n\n{content}"
+                    injected_prompt = True
+                messages.append({"role": "user", "content": content})
+                loss_mask.append(False)
             continue
 
         if turn.producer == "agent_generated":

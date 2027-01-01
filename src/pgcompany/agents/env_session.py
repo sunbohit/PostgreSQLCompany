@@ -7,6 +7,7 @@ byte-stable ``prefix_sha256``, exact ``producer`` tagging, and strict ``infra_er
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -141,6 +142,9 @@ class LocalEnvSession:
         self._prefix_sha256: str = ""
         self._current_seq: int = 0
         self._step_count: int = 0
+        self._clear_episode_buffers()
+
+    def _clear_episode_buffers(self) -> None:
         self._turns: list[TurnRecord] = []
         self._last_observation: ObservationEnvelope | None = None
         self._committed_command_ids: list[str] = []
@@ -393,22 +397,13 @@ class LocalEnvSession:
         self._prefix_sha256 = prefix_digest
         self._current_seq = anchor.snapshot_seq
         self._step_count = 0
+        self._clear_episode_buffers()
         self._last_observation = obs
-        self._committed_command_ids = []
-        self._committed_write_tools = []
-        self._written_entity_ids = set()
-        self._canonical_tool_calls = []
         self._observed_inline_entity_ids = _sh.extract_full_inline_entity_ids(obs)
-        self._read_coverage = {}
-        self._reactive_events = []
         for hook in (self._fault_injector, self._reactive_responder):
             reset_fn = getattr(hook, "reset", None)
             if callable(reset_fn):
                 reset_fn()
-        self._final_response = None
-        self._final_wait_reason = None
-        self._had_infra_error = False
-        self._last_infra_error = None
         self._turns = _sh.build_initial_turns(
             prefix_text, obs, anchor, self._preloaded_context_turns
         )
@@ -441,7 +436,8 @@ class LocalEnvSession:
         resp = await self._reactive_responder.respond(ctx)
         if resp is None:
             return None, self._last_observation
-        new_seq, new_obs, reply_turn, recorded = _sh.apply_reactive_response_sync(
+        new_seq, new_obs, reply_turn, recorded = await asyncio.to_thread(
+            _sh.apply_reactive_response_sync,
             self._conn_factory,
             session_id=self._session_id,
             anchor=anchor,
@@ -463,6 +459,25 @@ class LocalEnvSession:
             self._turns.append(reply_turn)
         self._reactive_events.append(recorded)
         return reply_turn, new_obs
+
+    def _abort_with_infra(
+        self,
+        *,
+        step_idx: int,
+        exc: BaseException,
+        tool_name: str | None,
+        prior_turns: tuple[TurnRecord, ...],
+    ) -> StepOutcome:
+        infra = _sh.build_infra_error(exc)
+        err_turn = self.record_infra_error(infra, tool_name=tool_name)
+        return StepOutcome(
+            step_index=step_idx,
+            receipt=None,
+            observation=None,
+            done=True,
+            infra_error=infra,
+            emitted_turns=(*prior_turns, err_turn),
+        )
 
     async def step(self, proposal: ActionProposal) -> StepOutcome:
         anchor = self._require_active()
@@ -507,9 +522,14 @@ class LocalEnvSession:
                 and proposal.wait_reason == "need_clarification"
                 and self._reactive_responder is not None
             ):
-                reply_turn, new_obs = await self._run_reactive_hook(
-                    anchor=anchor, step_idx=step_idx, proposal=proposal, receipt=None
-                )
+                try:
+                    reply_turn, new_obs = await self._run_reactive_hook(
+                        anchor=anchor, step_idx=step_idx, proposal=proposal, receipt=None
+                    )
+                except _sh.REACTIVE_INFRA_EXCEPTIONS as exc:
+                    return self._abort_with_infra(
+                        step_idx=step_idx, exc=exc, tool_name=None, prior_turns=(agent_turn,)
+                    )
                 if reply_turn is not None:
                     reached_max = self._step_count >= self._max_steps
                     if reached_max:
@@ -567,7 +587,13 @@ class LocalEnvSession:
                 receipt = injected
                 obs = self._last_observation
             else:
-                receipt, self._current_seq, obs, self._retriever = _sh.execute_agent_tool_sync(
+                (
+                    receipt,
+                    self._current_seq,
+                    obs,
+                    self._retriever,
+                ) = await asyncio.to_thread(
+                    _sh.execute_agent_tool_sync,
                     self._conn_factory,
                     req=req,
                     anchor=anchor,
@@ -588,42 +614,20 @@ class LocalEnvSession:
                     self._committed_write_tools.append(receipt.canonical_tool_name)
                     self._written_entity_ids.update(_sh.extract_written_entity_ids(receipt))
         except _sh.INFRA_EXCEPTIONS as exc:
-            infra = InfraErrorInfo(
-                error_type=type(exc).__name__,
-                message=str(exc),
-                retryable=isinstance(exc, (psycopg.OperationalError, OSError, TimeoutError)),
-            )
-            env_err_turn = self.record_infra_error(infra, tool_name=proposal.tool_name)
-            return StepOutcome(
-                step_index=step_idx,
-                receipt=None,
-                observation=None,
-                done=True,
-                infra_error=infra,
-                emitted_turns=(agent_turn, env_err_turn),
+            return self._abort_with_infra(
+                step_idx=step_idx, exc=exc, tool_name=proposal.tool_name, prior_turns=(agent_turn,)
             )
 
         self._last_observation = obs
         if obs is not None:
             self._observed_inline_entity_ids.update(_sh.extract_full_inline_entity_ids(obs))
-        formatted_text = (
-            self._response_formatter(receipt)
-            if self._response_formatter is not None
-            else _sh.format_tool_receipt_text(receipt)
+        formatted_text, reached_max = _sh.format_step_tool_content(
+            receipt,
+            response_formatter=self._response_formatter,
+            step_idx=step_idx,
+            max_steps=self._max_steps,
+            wrap_up_hint_threshold=self._wrap_up_hint_threshold,
         )
-        reached_max = self._step_count >= self._max_steps
-        remaining = max(0, self._max_steps - self._step_count)
-        if (
-            self._wrap_up_hint_threshold is not None
-            and not reached_max
-            and 0 < remaining <= self._wrap_up_hint_threshold
-        ):
-            formatted_text = (
-                f"{formatted_text}\n"
-                f"[STEP BUDGET NOTICE] {remaining} step(s) remaining "
-                f"(step {step_idx}/{self._max_steps}). Finish any final check now and "
-                "provide your concise, grounded final response."
-            )
         env_turn = TurnRecord(
             turn_index=len(self._turns),
             producer="env_returned",
@@ -637,9 +641,17 @@ class LocalEnvSession:
         self._turns.append(env_turn)
         emitted_list: list[TurnRecord] = [agent_turn, env_turn]
         if not reached_max and self._step_mode == "reactive_sim":
-            reply_turn, obs = await self._run_reactive_hook(
-                anchor=anchor, step_idx=step_idx, proposal=proposal, receipt=receipt
-            )
+            try:
+                reply_turn, obs = await self._run_reactive_hook(
+                    anchor=anchor, step_idx=step_idx, proposal=proposal, receipt=receipt
+                )
+            except _sh.REACTIVE_INFRA_EXCEPTIONS as exc:
+                return self._abort_with_infra(
+                    step_idx=step_idx,
+                    exc=exc,
+                    tool_name=proposal.tool_name,
+                    prior_turns=(agent_turn, env_turn),
+                )
             if reply_turn is not None:
                 emitted_list.append(reply_turn)
         if reached_max:
@@ -732,12 +744,4 @@ class LocalEnvSession:
     async def release(self) -> None:
         self._active = False
         self._done = False
-        self._last_observation = None
-        self._read_coverage = {}
-        self._turns = []
-        self._committed_command_ids = []
-        self._committed_write_tools = []
-        self._written_entity_ids = set()
-        self._canonical_tool_calls = []
-        self._observed_inline_entity_ids = set()
-        self._reactive_events = []
+        self._clear_episode_buffers()

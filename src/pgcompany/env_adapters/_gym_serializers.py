@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,7 +23,7 @@ from pgcompany.contracts.observation import (
     MemoryRevocationMode,
     ObservationEnvelope,
 )
-from pgcompany.contracts.reactive import ReactiveResponder
+from pgcompany.contracts.reactive import PreloadedContextTurn, ReactiveResponder
 from pgcompany.contracts.retrieval import RetrievalResult
 from pgcompany.contracts.tools import ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import ActionProposal, InfraErrorInfo, StepOutcome, WaitReason
@@ -400,6 +400,8 @@ def build_reset_response_payload(
     prefix_sha256: str,
     system_prompt: str,
     visible_tools: tuple[ToolShellSpec, ...],
+    refresh_observation_on_write: bool = True,
+    preloaded_context_turns: Sequence[PreloadedContextTurn] = (),
 ) -> dict[str, Any]:
     return {
         "episode_id": episode_id,
@@ -413,7 +415,9 @@ def build_reset_response_payload(
             "prompt": contract.prompt if contract is not None else None,
             "domain_pack": domain_pack,
             "split_tag": anchor.split_tag,
-            "step_mode": "frozen_company",
+            "step_mode": anchor.step_mode,
+            "refresh_observation_on_write": refresh_observation_on_write,
+            "preloaded_context_turns": [p.to_dict() for p in preloaded_context_turns],
             "prefix_sha256": prefix_sha256,
             "system_prompt": system_prompt,
             "visible_tools": [serialize_tool_spec(t) for t in visible_tools],

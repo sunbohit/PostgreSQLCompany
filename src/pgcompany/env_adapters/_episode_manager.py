@@ -17,10 +17,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from pgcompany.agents.env_session import ConnFactory
+from pgcompany.contracts.llm import LLMError
 from pgcompany.contracts.tools import ToolShellProfile, ToolShellSpec
 from pgcompany.contracts.trajectory import InfraErrorInfo
 from pgcompany.contracts.verification import TaskContract, VerificationResult
 from pgcompany.domains import build_default_registry
+from pgcompany.env_adapters import _gym_serializers as _gs
 from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
 from pgcompany.env_adapters._gym_serializers import (
     TRANSIENT_INFRA_ERRORS as _TRANSIENT_INFRA_ERRORS,
@@ -28,23 +30,10 @@ from pgcompany.env_adapters._gym_serializers import (
 from pgcompany.env_adapters._gym_serializers import (
     EpisodeManagerConfig,
     GymProtocolError,
-    build_env_error_verify_payload,
-    build_reset_response_payload,
-    build_server_aggregate_state,
-    build_step_infra_error_payload,
-    build_step_response_payload,
-    build_verify_response_payload,
     parse_action_proposal,
-    parse_reset_runtime_options,
-    resolve_manifest_contracts,
-    resolve_reset_spec,
     serialize_tool_spec,
-    translate_reset_exception,
-    validate_batch_reset_items,
 )
-from pgcompany.env_adapters._slot_pool import (
-    ManagedEpisode as _ManagedEpisode,
-)
+from pgcompany.env_adapters._slot_pool import ManagedEpisode as _ManagedEpisode
 from pgcompany.env_adapters._slot_pool import (
     OverlaySlotPool,
     build_episode_artifact,
@@ -77,6 +66,7 @@ from pgcompany.kernel.domain_pack import DomainPackRegistry
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 
 _MAX_CLOSED_TOMBSTONES = 10_000
+_STEP_INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (*_TRANSIENT_INFRA_ERRORS, LLMError)
 
 
 class AsyncRLVREpisodeManager:
@@ -151,14 +141,14 @@ class AsyncRLVREpisodeManager:
         slot_id: int | None = None
         try:
             allow_reactive = self._cfg.reactive_responder_factory is not None
-            anchor, contract, _hint_pack, task_id, auto_verify = resolve_reset_spec(
+            anchor, contract, _hint_pack, task_id, auto_verify = _gs.resolve_reset_spec(
                 payload,
                 catalog=self._catalog,
                 firewall=self._firewall,
                 allow_inline_contracts=self._cfg.allow_inline_contracts,
                 allow_reactive_sim=allow_reactive,
             )
-            eff_refresh, preloaded_turns = parse_reset_runtime_options(
+            eff_refresh, preloaded_turns = _gs.parse_reset_runtime_options(
                 payload, default_refresh_on_write=self._cfg.refresh_observation_on_write
             )
             raw_max_steps = payload.get("max_steps", self._cfg.max_steps_per_episode)
@@ -209,7 +199,7 @@ class AsyncRLVREpisodeManager:
         except Exception as exc:
             if slot_id is not None:
                 await self._slots.rollback_acquire(slot_id)
-            mapped = translate_reset_exception(exc, stage="reset")
+            mapped = _gs.translate_reset_exception(exc, stage="reset")
             if mapped is not None:
                 raise mapped from exc
             raise
@@ -218,7 +208,7 @@ class AsyncRLVREpisodeManager:
                 async with self._mgr_lock:
                     self._inflight_resets = max(0, self._inflight_resets - 1)
 
-        return build_reset_response_payload(
+        return _gs.build_reset_response_payload(
             episode_id=episode_id,
             obs=obs,
             task_id=task_id,
@@ -229,6 +219,8 @@ class AsyncRLVREpisodeManager:
             prefix_sha256=ep.session.prefix_sha256,
             system_prompt=ep.session.system_prompt_text,
             visible_tools=ep.session.visible_tools,
+            refresh_observation_on_write=eff_refresh,
+            preloaded_context_turns=preloaded_turns,
         )
 
     async def batch_reset(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -236,7 +228,7 @@ class AsyncRLVREpisodeManager:
         if not items:
             raise GymProtocolError(400, "INVALID_REQUEST", "items must be a non-empty list")
 
-        parsed_specs = validate_batch_reset_items(
+        parsed_specs = _gs.validate_batch_reset_items(
             items,
             catalog=self._catalog,
             firewall=self._firewall,
@@ -252,7 +244,7 @@ class AsyncRLVREpisodeManager:
         except (SplitProtectionError, GymProtocolError):
             raise
         except Exception as exc:
-            mapped = translate_reset_exception(exc, stage="batch split check")
+            mapped = _gs.translate_reset_exception(exc, stage="batch split check")
             if mapped is not None:
                 raise mapped from exc
             raise
@@ -327,17 +319,19 @@ class AsyncRLVREpisodeManager:
             ep.step_count += 1
 
             try:
-                outcome = await asyncio.to_thread(asyncio.run, ep.session.step(proposal))
-            except _TRANSIENT_INFRA_ERRORS as exc:
+                # Run natively on the main event loop so loop-bound LLMProvider / AIMDGate
+                # responders work seamlessly; LocalEnvSession offloads blocking psycopg I/O.
+                outcome = await ep.session.step(proposal)
+            except _STEP_INFRA_EXCEPTIONS as exc:
                 infra = InfraErrorInfo(
                     error_type=type(exc).__name__,
                     message=str(exc),
-                    retryable=True,
+                    retryable=(exc.retryable if isinstance(exc, LLMError) else True),
                 )
                 ep.session.record_infra_error(infra, tool_name=proposal.tool_name)
                 ep.had_infra_error = True
                 ep.last_infra_error = infra
-                return build_step_infra_error_payload(
+                return _gs.build_step_infra_error_payload(
                     episode_id=ep.episode_id,
                     step_index=ep.step_count,
                     current_seq=ep.session.snapshot_state().current_seq,
@@ -364,7 +358,7 @@ class AsyncRLVREpisodeManager:
                 exec_status = str(ver_payload["execution_status"])
 
             st = ep.session.snapshot_state()
-            return build_step_response_payload(
+            return _gs.build_step_response_payload(
                 episode_id=ep.episode_id,
                 outcome=outcome,
                 reward_dict=reward_dict,
@@ -380,7 +374,7 @@ class AsyncRLVREpisodeManager:
     def _record_and_build_verify_error(
         self, ep: _ManagedEpisode, contract: TaskContract, infra: InfraErrorInfo | None
     ) -> dict[str, Any]:
-        payload = build_env_error_verify_payload(
+        payload = _gs.build_env_error_verify_payload(
             episode_id=ep.episode_id, task_id=contract.task_id, infra_error=infra
         )
         record_pareto_observation(
@@ -413,7 +407,7 @@ class AsyncRLVREpisodeManager:
 
         decomposed: DecomposedRLVRReward | None = decompose_verification_reward(ver)
         ep.last_verification_obj = ver
-        payload = build_verify_response_payload(
+        payload = _gs.build_verify_response_payload(
             episode_id=ep.episode_id,
             task_id=contract.task_id,
             ver=ver,
@@ -600,7 +594,7 @@ class AsyncRLVREpisodeManager:
         if episode_id is None:
             s_act, s_dir, s_pend = await self._slots.snapshot_counts()
             async with self._mgr_lock:
-                return build_server_aggregate_state(
+                return _gs.build_server_aggregate_state(
                     access_mode=self._firewall.access_mode,
                     active_episodes=len(self._episodes),
                     inflight_resets=self._inflight_resets,
@@ -729,7 +723,7 @@ class AsyncRLVREpisodeManager:
         server_url: str = "http://127.0.0.1:8000",
     ) -> list[dict[str, Any]]:
         """Export online RLVR Prompt Manifest strictly guarded by ``SplitTagFirewall``."""
-        contracts = resolve_manifest_contracts(self._catalog, self._firewall, task_ids)
+        contracts = _gs.resolve_manifest_contracts(self._catalog, self._firewall, task_ids)
         try:
             return await asyncio.to_thread(
                 build_manifest_sync,

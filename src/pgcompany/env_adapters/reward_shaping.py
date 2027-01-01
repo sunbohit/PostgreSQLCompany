@@ -373,7 +373,14 @@ def audit_trajectory_anti_hacking(
 
     n_turns = len(turns)
     for idx, turn in enumerate(turns):
-        if not seen_assistant and turn.producer in ("system_prompt", "env_returned"):
+        if not seen_assistant and turn.producer == "system_prompt":
+            for eid in extract_entity_ids_from_text(turn.content_text):
+                visible_ids.add(eid.lower())
+            continue
+
+        # Absorb ALL env_returned user turns (initial observation, Backward-Context prior turns,
+        # and mid-trajectory reactive_sim colleague replies) into visible_ids (P0-2).
+        if turn.producer == "env_returned" and turn.role == "user":
             for eid in extract_entity_ids_from_text(turn.content_text):
                 visible_ids.add(eid.lower())
             continue

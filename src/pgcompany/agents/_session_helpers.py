@@ -18,6 +18,7 @@ from pgcompany.contracts.kernel import (
     StaleEpochError,
     UnsupportedBranchError,
 )
+from pgcompany.contracts.llm import LLMError
 from pgcompany.contracts.observation import (
     AuthorizationUnavailableError,
     MemoryRevocationMode,
@@ -36,7 +37,7 @@ from pgcompany.contracts.tools import (
     ToolShellProfile,
     ToolShellSpec,
 )
-from pgcompany.contracts.trajectory import TurnRecord
+from pgcompany.contracts.trajectory import InfraErrorInfo, TurnRecord
 from pgcompany.contracts.verification import CheckDetail, TaskAnchor, VerificationResult
 from pgcompany.kernel.acl import record_shown_visibility_receipt
 from pgcompany.kernel.domain_pack import DomainPackRegistry
@@ -61,6 +62,16 @@ INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (
     AuthorizationUnavailableError,
     UnsupportedBranchError,
 )
+REACTIVE_INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (*INFRA_EXCEPTIONS, LLMError)
+
+
+def build_infra_error(exc: BaseException) -> InfraErrorInfo:
+    retryable = (
+        exc.retryable
+        if isinstance(exc, LLMError)
+        else isinstance(exc, (psycopg.OperationalError, OSError, TimeoutError))
+    )
+    return InfraErrorInfo(error_type=type(exc).__name__, message=str(exc), retryable=retryable)
 
 
 def format_static_prefix(
@@ -601,12 +612,44 @@ def execute_agent_tool_sync(
     return receipt, new_seq, obs, eff_retriever
 
 
+def format_step_tool_content(
+    receipt: ToolExecutionReceipt,
+    *,
+    response_formatter: Callable[[ToolExecutionReceipt], str] | None,
+    step_idx: int,
+    max_steps: int,
+    wrap_up_hint_threshold: int | None,
+) -> tuple[str, bool]:
+    """Format a tool receipt turn and append optional ``<= threshold`` wrap-up notice."""
+    formatted_text = (
+        response_formatter(receipt)
+        if response_formatter is not None
+        else format_tool_receipt_text(receipt)
+    )
+    reached_max = step_idx >= max_steps
+    remaining = max(0, max_steps - step_idx)
+    if (
+        wrap_up_hint_threshold is not None
+        and not reached_max
+        and 0 < remaining <= wrap_up_hint_threshold
+    ):
+        formatted_text = (
+            f"{formatted_text}\n"
+            f"[STEP BUDGET NOTICE] {remaining} step(s) remaining "
+            f"(step {step_idx}/{max_steps}). Finish any final check now and "
+            "provide your concise, grounded final response."
+        )
+    return formatted_text, reached_max
+
+
 __all__ = [
     "DEFAULT_SYSTEM_INSTRUCTIONS",
     "INFRA_EXCEPTIONS",
+    "REACTIVE_INFRA_EXCEPTIONS",
     "apply_reactive_response_sync",
     "bootstrap_session_sync",
     "build_audited_read_turns",
+    "build_infra_error",
     "build_initial_turns",
     "build_parse_error_turns",
     "build_preloaded_context_turns",
@@ -616,6 +659,7 @@ __all__ = [
     "extract_full_inline_entity_ids",
     "extract_written_entity_ids",
     "format_static_prefix",
+    "format_step_tool_content",
     "format_tool_receipt_text",
     "maybe_record_shown_receipt",
 ]

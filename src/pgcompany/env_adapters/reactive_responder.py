@@ -21,6 +21,7 @@ Engines provided:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from typing import Any
 import psycopg
 
 from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
+from pgcompany.contracts.observation import ObservationEnvelope
 from pgcompany.contracts.reactive import (
     ReactiveBranchToolWrite,
     ReactiveResponder,
@@ -37,6 +39,7 @@ from pgcompany.contracts.reactive import (
     ReactiveStepContext,
     RecordedReactiveEvent,
 )
+from pgcompany.contracts.tools import ActorIdentity
 from pgcompany.contracts.trajectory import ProposalKind, WaitReason
 from pgcompany.kernel.tool_compile import load_session_bootstrap_cur
 from pgcompany.prompts import render_prompt
@@ -116,6 +119,7 @@ class ScriptedReactiveRule:
     keyword_any: tuple[str, ...] = ()
     require_entity_visible: str | None = None
     unauthorized_reply_text: str = DEFAULT_UNAUTHORIZED_COLLEAGUE_REPLY
+    require_committed: bool = True
     once: bool = True
 
     def __post_init__(self) -> None:
@@ -172,6 +176,12 @@ class ScriptedReactiveResponder:
             )
             if actual_tool != rule.trigger_tool_name:
                 return False
+        if (
+            rule.require_committed
+            and ctx.proposal.proposal_kind == "tool_call"
+            and (ctx.receipt is None or ctx.receipt.status not in ("committed", "scheduled"))
+        ):
+            return False
         if rule.target_recipient_id is not None:
             recips = _extract_target_recipients(ctx)
             if rule.target_recipient_id not in recips:
@@ -202,7 +212,8 @@ class ScriptedReactiveResponder:
                             "reason": "no_conn_factory_for_acl_check",
                         },
                     )
-                allowed = _check_colleague_entity_visibility(
+                allowed = await asyncio.to_thread(
+                    _check_colleague_entity_visibility,
                     self._conn_factory,
                     ctx=ctx,
                     colleague_actor_id=rule.responder_actor_id,
@@ -268,30 +279,36 @@ class LLMReactiveResponder:
         is_colleague_msg = (
             ctx.proposal.proposal_kind == "tool_call"
             and actual_tool == self._trigger_tool_name
+            and ctx.receipt is not None
+            and ctx.receipt.status in ("committed", "scheduled")
             and self._colleague_actor_id in _extract_target_recipients(ctx)
         )
         if not (is_wait_clarify or is_colleague_msg):
             return None
 
-        # Phase 1: Short READ ONLY PG transaction -> IMMEDIATELY closed before LLM call!
-        with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL TRANSACTION READ ONLY")
-            _pack_id, identity = load_session_bootstrap_cur(
-                cur,
-                company_id=ctx.company_id,
-                principal_id=self._colleague_actor_id,
-                branch=ctx.branch,
-                snapshot_seq=ctx.current_seq,
-            )
-            obs = observe(
-                conn,
-                company_id=ctx.company_id,
-                principal_id=self._colleague_actor_id,
-                snapshot_seq=ctx.current_seq,
-                as_of=ctx.as_of,
-                branch=ctx.branch,
-                limit=self._max_visible_records,
-            )
+        # Phase 1: Short READ ONLY PG transaction offloaded via to_thread -> closed before LLM!
+        def _load_colleague_context() -> tuple[ActorIdentity, ObservationEnvelope]:
+            with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
+                cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                _pack_id, ident = load_session_bootstrap_cur(
+                    cur,
+                    company_id=ctx.company_id,
+                    principal_id=self._colleague_actor_id,
+                    branch=ctx.branch,
+                    snapshot_seq=ctx.current_seq,
+                )
+                col_obs = observe(
+                    conn,
+                    company_id=ctx.company_id,
+                    principal_id=self._colleague_actor_id,
+                    snapshot_seq=ctx.current_seq,
+                    as_of=ctx.as_of,
+                    branch=ctx.branch,
+                    limit=self._max_visible_records,
+                )
+                return ident, col_obs
+
+        identity, obs = await asyncio.to_thread(_load_colleague_context)
 
         # Phase 2: ZERO DB connections open while rendering prompt & awaiting LLMProvider!
         visible_lines = [

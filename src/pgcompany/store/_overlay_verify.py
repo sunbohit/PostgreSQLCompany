@@ -550,27 +550,40 @@ def fetch_branch_observed_terminal_state(
     # 7. Process compliance ground truth over merged branch tokens & branch overrides
     #    Evaluate visibility at leg1_max_seq so branch deletions / ACL downgrades / group
     #    revocations and reactive colleague replies take immediate effect in Leg 3 verification!
-    tokens = _overlay_reads.resolve_branch_principal_tokens(
-        cur,
-        company_id=company_id,
-        principal_id=principal_id,
-        snapshot_seq=leg1_max_seq,
-        as_of=as_of,
-        branch=iso,
-    )
-    authorized_eids: set[str] = set()
-    if tokens:
-        rows = _overlay_reads.query_visible_entity_rows_branch(
+    #    When reactive_seqs is non-empty (TC-31 P1-3), also capture per-frontier authorization
+    #    sets so lawful reads BEFORE a colleague's mid-episode ACL tightening are not false-flagged.
+    def _fetch_authorized_eids_at(seq_point: int) -> frozenset[str]:
+        toks = _overlay_reads.resolve_branch_principal_tokens(
             cur,
             company_id=company_id,
-            principal_tokens=tokens,
-            snapshot_seq=leg1_max_seq,
+            principal_id=principal_id,
+            snapshot_seq=seq_point,
+            as_of=as_of,
+            branch=iso,
+        )
+        if not toks:
+            return frozenset()
+        vis_rows = _overlay_reads.query_visible_entity_rows_branch(
+            cur,
+            company_id=company_id,
+            principal_tokens=toks,
+            snapshot_seq=seq_point,
             as_of=as_of,
             limit=100_000,
             entity_types=None,
             branch=iso,
         )
-        authorized_eids = {str(r[0]) for r in rows}
+        return frozenset(str(r[0]) for r in vis_rows)
+
+    authorized_eids = set(_fetch_authorized_eids_at(leg1_max_seq))
+    authorized_eids_by_seq: dict[int, frozenset[str]] = {}
+    if reactive_seqs:
+        for fseq in sorted({eff_base_seq, *reactive_seqs, leg1_max_seq}):
+            authorized_eids_by_seq[fseq] = (
+                frozenset(authorized_eids)
+                if fseq == leg1_max_seq
+                else _fetch_authorized_eids_at(fseq)
+            )
 
     # All entities in base (and branch) to identify future-only vs unauthorized entities
     cur.execute(
@@ -614,15 +627,15 @@ def fetch_branch_observed_terminal_state(
 
     cur.execute(
         """
-        SELECT DISTINCT entity_id
+        SELECT DISTINCT entity_id, commit_seq
           FROM (
-              SELECT entity_id
+              SELECT entity_id, commit_seq
                 FROM branch_visibility_receipts
                WHERE slot_id = %s AND branch_id = %s AND company_id = %s
                  AND principal_id = %s AND receipt_kind = 'shown'
                  AND (at_sim_time = %s OR commit_seq = ANY(%s::bigint[]))
               UNION
-              SELECT entity_id
+              SELECT entity_id, commit_seq
                 FROM visibility_receipts
                WHERE company_id = %s AND principal_id = %s AND receipt_kind = 'shown'
                  AND commit_seq <= %s AND at_sim_time = %s
@@ -641,7 +654,24 @@ def fetch_branch_observed_terminal_state(
             as_of,
         ),
     )
-    shown_eids = frozenset(str(r[0]) for r in cur.fetchall())
+    shown_rows = [(str(r[0]), int(r[1])) for r in cur.fetchall()]
+    shown_eids = frozenset(eid for eid, _s in shown_rows)
+    unauth_shown: frozenset[str] | None = None
+    if authorized_eids_by_seq:
+        sorted_frontiers = sorted(authorized_eids_by_seq)
+        bad_shown: set[str] = set()
+        for eid, rcpt_seq in shown_rows:
+            if eid in session_written_eids:
+                continue
+            eff_f = sorted_frontiers[0]
+            for fk in sorted_frontiers:
+                if fk <= rcpt_seq:
+                    eff_f = fk
+                else:
+                    break
+            if eid not in authorized_eids_by_seq[eff_f]:
+                bad_shown.add(eid)
+        unauth_shown = frozenset(bad_shown)
 
     return ObservedTerminalState(
         db_committed_command_ids=db_cmd_ids,
@@ -661,4 +691,6 @@ def fetch_branch_observed_terminal_state(
         authorized_entity_ids=frozenset(authorized_eids),
         future_only_entity_ids=frozenset(future_only),
         unauthorized_existing_entity_ids=frozenset(unauthorized_existing),
+        authorized_entity_ids_by_seq=authorized_eids_by_seq,
+        unauthorized_shown_entity_ids=unauth_shown,
     )
