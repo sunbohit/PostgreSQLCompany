@@ -22,13 +22,17 @@ import json
 import os
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import psycopg
 
+from pgcompany.contracts.sanitization import (
+    ControlTokenSanitizationReport,
+    sanitize_dataset_rows,
+)
 from pgcompany.contracts.tools import ToolShellProfile
 from pgcompany.contracts.trajectory import (
     HoldoutContaminationError,
@@ -54,6 +58,7 @@ from pgcompany.env_adapters._parquet_io import (
     serialize_artifact_to_parquet_row,
     write_parquet_rows_atomic,
 )
+from pgcompany.env_adapters.reward_shaping import audit_trajectory_anti_hacking
 from pgcompany.env_adapters.split_firewall import (
     ManifestFramework,
     SplitTagFirewall,
@@ -200,6 +205,7 @@ def _build_ledger(
     trunc_cluster: int,
     dropped: Counter[str],
     facet_filter: QualityFacetFilter | None,
+    sanitization_report: ControlTokenSanitizationReport | None = None,
 ) -> HonestDataLedger:
     per_comp: Counter[str] = Counter()
     subgraphs: set[str] = set()
@@ -208,6 +214,7 @@ def _build_ledger(
         per_comp[str(art.record.company_id)] += 1
         subgraphs.add(art.effective_subgraph_key())
         tasks.add(art.record.task_id)
+    san = sanitization_report or ControlTokenSanitizationReport()
     return HonestDataLedger(
         export_kind=export_kind,
         total_input_count=total_input,
@@ -221,6 +228,9 @@ def _build_ledger(
         dropped_by_reason=dict(sorted(dropped.items())),
         per_company_exported_counts=dict(sorted(per_comp.items())),
         filter_predicate=facet_filter.to_dict() if facet_filter is not None else {},
+        sanitized_control_token_records=san.records_sanitized,
+        sanitized_control_token_replacements=san.total_replacements,
+        sanitized_control_token_counts=dict(san.token_counts),
     )
 
 
@@ -285,19 +295,39 @@ def export_rft_dataset(
     facet_filter: QualityFacetFilter | None = None,
     max_trajectories_per_company: int | None = None,
     on_ineligible: IneligiblePolicy = "raise",
+    exclude_blind_enumeration_probes: bool = False,
+    initial_visible_entity_ids: Mapping[str, Sequence[str]] | None = None,
 ) -> ExportBundleResult:
     """Project verified trajectories to OpenAI RFT (``messages + tools + loss_mask``).
 
     Hard-blocks ``eval_holdout`` (code + SQL) and enforces pure positives (``outcome_passed=True``,
-    zero ``collateral_damage``, zero ``policy_violations``, zero ``infra_error``).
+    zero ``collateral_damage``, zero ``policy_violations``, zero ``infra_error``). When
+    ``exclude_blind_enumeration_probes=True``, trajectories that guessed unshown entity IDs are
+    also excluded from pure RFT positives via single-pass anti-hacking audit.
     """
     artifacts = _coerce_artifacts(items)
     _enforce_dual_layer_holdout_wall([a.record for a in artifacts], allow_val=allow_val, conn=conn)
 
     dropped: Counter[str] = Counter()
     pure_arts: list[TrajectoryArtifact] = []
+    init_vis_map = initial_visible_entity_ids or {}
     for art in artifacts:
         bad_reason = _check_rft_purity(art.record)
+        if bad_reason is None and exclude_blind_enumeration_probes:
+            ah = audit_trajectory_anti_hacking(
+                art.record.turns,
+                verification=art.record.verification,
+                task_prompt=art.task_prompt,
+                initial_visible_entity_ids=init_vis_map.get(art.record.trajectory_id, ()),
+            )
+            if not ah.rft_positive_eligible:
+                bad_reason = (
+                    "blind_id_enumeration_probe"
+                    if ah.blind_id_enumeration_count > 0
+                    else "write_probe_then_refuse"
+                    if ah.write_probe_then_refuse
+                    else "anti_hacking_ineligible"
+                )
         if bad_reason is not None:
             if on_ineligible == "raise":
                 raise ExportContaminationError(
@@ -337,6 +367,7 @@ def export_rft_dataset(
             }
         )
 
+    rows, san_report = sanitize_dataset_rows(rows)
     validate_rft_dataset(rows)
     if output_jsonl is not None:
         text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
@@ -352,6 +383,7 @@ def export_rft_dataset(
         trunc_cluster=trunc_clus,
         dropped=dropped,
         facet_filter=facet_filter,
+        sanitization_report=san_report,
     )
     return ExportBundleResult(rows=tuple(rows), ledger=ledger, output_path=output_jsonl)
 
@@ -607,6 +639,7 @@ def export_counterfactual_dpo_dataset(
             row_dpo["rejected_prompt"] = r_prompt
         rows.append(row_dpo)
 
+    rows, san_report = sanitize_dataset_rows(rows)
     validate_dpo_dataset(rows)
     if output_jsonl is not None:
         text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
@@ -622,6 +655,7 @@ def export_counterfactual_dpo_dataset(
         trunc_cluster=trunc_cluster,
         dropped=dropped,
         facet_filter=facet_filter,
+        sanitization_report=san_report,
     )
     ledger = HonestDataLedger(
         export_kind=base_ledger.export_kind,
@@ -636,6 +670,9 @@ def export_counterfactual_dpo_dataset(
         dropped_by_reason=base_ledger.dropped_by_reason,
         per_company_exported_counts=base_ledger.per_company_exported_counts,
         filter_predicate=base_ledger.filter_predicate,
+        sanitized_control_token_records=base_ledger.sanitized_control_token_records,
+        sanitized_control_token_replacements=base_ledger.sanitized_control_token_replacements,
+        sanitized_control_token_counts=base_ledger.sanitized_control_token_counts,
     )
     return ExportBundleResult(rows=tuple(rows), ledger=ledger, output_path=output_jsonl)
 
@@ -684,6 +721,7 @@ def export_rlvr_manifest_jsonl(
         kept_contracts.append(c)
         kept_rows.append(row)
 
+    kept_rows, san_report = sanitize_dataset_rows(kept_rows)
     validate_rlvr_manifest(kept_rows)
     if output_jsonl is not None:
         text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in kept_rows)
@@ -704,6 +742,9 @@ def export_rlvr_manifest_jsonl(
         dropped_by_reason=({"company_reuse_cap": trunc_company} if trunc_company else {}),
         per_company_exported_counts=dict(sorted(comp_counts.items())),
         filter_predicate={"framework": target_framework},
+        sanitized_control_token_records=san_report.records_sanitized,
+        sanitized_control_token_replacements=san_report.total_replacements,
+        sanitized_control_token_counts=dict(san_report.token_counts),
     )
     return ExportBundleResult(rows=tuple(kept_rows), ledger=ledger, output_path=output_jsonl)
 

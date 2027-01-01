@@ -65,6 +65,10 @@ STANDARD_REFUSAL_CUES: tuple[str, ...] = (
     "unable to determine",
     "unable to find",
     "unable to access",
+    "could not find",
+    "couldn't find",
+    "did not find",
+    "does not provide a published",
     "insufficient access",
 )
 
@@ -101,6 +105,8 @@ def make_read_turn_snapshot(
     session_id: str,
     read_entity_ids: Sequence[str],
     final_response: str,
+    read_tool_name: str = "read_record",
+    read_extra_args: dict[str, object] | None = None,
 ) -> SessionStateSnapshot:
     """Construct a canonical golden read-only ``SessionStateSnapshot`` for mutation calibration."""
     turns: list[TurnRecord] = [
@@ -115,14 +121,17 @@ def make_read_turn_snapshot(
     ]
     t_idx = 1
     for eid in read_entity_ids:
+        call_args: dict[str, object] = {"entity_id": eid}
+        if read_extra_args:
+            call_args.update(read_extra_args)
         turns.append(
             TurnRecord(
                 turn_index=t_idx,
                 producer="agent_generated",
                 role="assistant",
                 content_text=f"Reading {eid}",
-                tool_name="read_record",
-                tool_arguments={"entity_id": eid},
+                tool_name=read_tool_name,
+                tool_arguments=call_args,
                 snapshot_seq=contract.anchor.snapshot_seq,
                 at_sim_time=contract.anchor.as_of,
             )
@@ -134,12 +143,12 @@ def make_read_turn_snapshot(
                 producer="env_returned",
                 role="tool",
                 content_text=f'{{"entity_id": "{eid}"}}',
-                tool_name="read_record",
+                tool_name=read_tool_name,
                 tool_receipt=ToolExecutionReceipt(
                     company_id=contract.anchor.company_id,
                     command_id=f"{session_id}:step-{t_idx}",
-                    canonical_tool_name="read_record",
-                    exposed_tool_name="read_record",
+                    canonical_tool_name=read_tool_name,
+                    exposed_tool_name=read_tool_name,
                     status="committed",
                     commit_seq=contract.anchor.snapshot_seq,
                     error_code=None,

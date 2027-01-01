@@ -50,6 +50,11 @@ from pgcompany.contracts.export import (
     combine_validator_verdicts,
     normalize_validator_verdict,
 )
+from pgcompany.contracts.sanitization import (
+    ControlTokenSanitizationReport,
+    find_control_tokens_in_payload,
+    sanitize_control_tokens_payload,
+)
 from pgcompany.contracts.verification import DataProvenance, SplitTag, TaskContract
 from pgcompany.evaluation._eval_package_verify import (
     verify_evaluation_task_package as verify_evaluation_task_package,
@@ -392,6 +397,7 @@ def export_evaluation_task_package(
     require_approved: bool = True,
     eval_runner_identity_map: Mapping[str, str] | None = None,
     overwrite: bool = False,
+    sanitize_control_tokens: bool = True,
     validator: DownstreamPackageValidator | None = None,
     skip_validation: bool = False,
     raise_on_blocked: bool = True,
@@ -467,9 +473,30 @@ def export_evaluation_task_package(
     case_lines: list[str] = []
     approval_lines: list[str] = []
     fingerprints: list[EvalPackageCaseFingerprint] = []
+    san_records = 0
+    san_token_counts: dict[str, int] = {}
 
     for row, contract, bundle, bsha in parsed_rows:
-        csha = contract.content_sha256()
+        contract_dict = contract.to_dict()
+        bundle_dict = bundle.to_dict() if bundle is not None else None
+        raw_ctrl = find_control_tokens_in_payload((contract_dict, bundle_dict))
+        if raw_ctrl:
+            if require_approved or not sanitize_control_tokens:
+                raise ReleaseBlockedError(
+                    f"Task {contract.task_id!r} (case {row.case_index}) contains raw control "
+                    f"terminator token(s) {raw_ctrl}; sanitize before signing release approval"
+                )
+            contract_dict, c_counts = sanitize_control_tokens_payload(contract_dict)
+            bundle_dict, b_counts = sanitize_control_tokens_payload(bundle_dict)
+            san_records += 1
+            for tok, cnt in (*c_counts.items(), *b_counts.items()):
+                san_token_counts[tok] = san_token_counts.get(tok, 0) + cnt
+            contract_dict.pop("content_sha256", None)
+            eff_contract = TaskContract.from_dict(contract_dict)
+            contract_dict = eff_contract.to_dict()
+            csha = eff_contract.content_sha256()
+        else:
+            csha = contract.content_sha256()
         wrapper: dict[str, Any] = {
             "suite_id": str(suite_id),
             "case_index": row.case_index,
@@ -482,8 +509,8 @@ def export_evaluation_task_package(
             "contract_content_sha256": csha,
             "bundle_sha256": bsha,
             "approval_sha256": row.approval_sha256,
-            "contract": contract.to_dict(),
-            "evidence_bundle": bundle.to_dict() if bundle is not None else None,
+            "contract": contract_dict,
+            "evidence_bundle": bundle_dict,
         }
         case_lines.append(json.dumps(wrapper, sort_keys=True, ensure_ascii=False))
         fingerprints.append(
@@ -596,6 +623,11 @@ def export_evaluation_task_package(
                 )
         verdict = combine_validator_verdicts(tuple(verdicts))
 
+    san_report = ControlTokenSanitizationReport(
+        records_sanitized=san_records,
+        total_replacements=sum(san_token_counts.values()),
+        token_counts=tuple(sorted(san_token_counts.items())),
+    )
     result = EvalPackageExportResult(
         suite_id=suite_id,
         split_tag=pkg_split,
@@ -605,6 +637,7 @@ def export_evaluation_task_package(
         readiness_status=verdict.readiness_status,
         verdict=verdict,
         elapsed_seconds=round(time.monotonic() - t0, 4),
+        control_token_sanitization=san_report,
     )
     if result.readiness_status == "Blocked" and raise_on_blocked:
         raise ExportValidationBlockedError(

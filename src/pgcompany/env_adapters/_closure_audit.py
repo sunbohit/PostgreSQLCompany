@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -10,6 +12,120 @@ import psycopg
 
 from pgcompany.kernel.acl import INTERNAL_TOKEN_KEY
 from pgcompany.store import bootstrap_repo
+
+_OPAQUE_RESTRICTED_ID_RE = re.compile(r"^[a-z_]+:sec_[0-9a-f]{12}$")
+
+
+@dataclass(frozen=True)
+class HighEntropyAuditReport:
+    """Lightweight pure-SQL entropy self-audit for ``rlvr_high_entropy`` (zero Path B imports)."""
+
+    company_id: UUID
+    passed: bool
+    total_entities: int
+    long_doc_count: int
+    max_doc_chars: int
+    restricted_id_opaque: bool
+    core_evidence_outside_observe_25: bool
+    failures: tuple[str, ...] = ()
+
+
+def verify_high_entropy_company_audit(
+    conn: psycopg.Connection[Any],
+    company_id: UUID,
+    *,
+    restricted_entity_id: str,
+    core_evidence_entity_ids: Sequence[str],
+    check_actor_ids: Sequence[str],
+    min_entities: int = 36,
+    max_entities: int = 64,
+    min_long_docs: int = 2,
+    min_long_doc_chars: int = 4_800,
+    max_long_doc_chars: int = 9_500,
+) -> HighEntropyAuditReport:
+    """Verify high-entropy world invariants via pure read-only SQL (strict ``R6`` isolation)."""
+    failures: list[str] = []
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+
+        cur.execute(
+            """
+            SELECT COUNT(DISTINCT entity_id)::int,
+                   COUNT(DISTINCT entity_id) FILTER (
+                       WHERE length(body_text) BETWEEN %s AND %s
+                   )::int,
+                   COALESCE(MAX(length(body_text)), 0)::int
+              FROM entity_versions
+             WHERE company_id = %s
+            """,
+            (min_long_doc_chars, max_long_doc_chars, company_id),
+        )
+        row = cur.fetchone()
+        total_entities = int(row[0]) if row is not None else 0
+        long_doc_count = int(row[1]) if row is not None else 0
+        max_doc_chars = int(row[2]) if row is not None else 0
+
+        if not (min_entities <= total_entities <= max_entities):
+            failures.append(
+                f"Entity count {total_entities} outside [{min_entities}, {max_entities}]"
+            )
+        if long_doc_count < min_long_docs:
+            failures.append(
+                f"Long doc count {long_doc_count} < {min_long_docs} "
+                f"(range {min_long_doc_chars}..{max_long_doc_chars} chars)"
+            )
+
+        restricted_opaque = _OPAQUE_RESTRICTED_ID_RE.match(restricted_entity_id) is not None
+        if not restricted_opaque:
+            failures.append(
+                f"Restricted entity ID {restricted_entity_id!r} is not an opaque hash ID"
+            )
+
+        core_set = set(core_evidence_entity_ids)
+        outside_ok = True
+        for actor_id in check_actor_ids:
+            cur.execute(
+                """
+                WITH toks AS (
+                    SELECT COALESCE(token_ids, ARRAY[]::int[]) AS tids
+                      FROM principal_token_sets
+                     WHERE company_id = %s AND principal_id = %s
+                ),
+                latest AS (
+                    SELECT DISTINCT ON (ev.entity_id)
+                           ev.entity_id, ev.available_at, ev.commit_seq, ev.acl_tokens,
+                           ev.is_deleted
+                      FROM entity_versions ev
+                     WHERE ev.company_id = %s
+                     ORDER BY ev.entity_id ASC, ev.version DESC
+                )
+                SELECT l.entity_id
+                  FROM latest l, toks
+                 WHERE NOT l.is_deleted
+                   AND l.acl_tokens && toks.tids
+                 ORDER BY l.available_at ASC, l.commit_seq ASC, l.entity_id ASC
+                 LIMIT 25
+                """,
+                (company_id, actor_id, company_id),
+            )
+            top25 = {str(r[0]) for r in cur.fetchall()}
+            leaked = sorted(core_set & top25)
+            if leaked:
+                outside_ok = False
+                failures.append(
+                    f"Core evidence {leaked} appeared inside observe()[:25] for {actor_id!r}"
+                )
+
+    return HighEntropyAuditReport(
+        company_id=company_id,
+        passed=not failures,
+        total_entities=total_entities,
+        long_doc_count=long_doc_count,
+        max_doc_chars=max_doc_chars,
+        restricted_id_opaque=restricted_opaque,
+        core_evidence_outside_observe_25=outside_ok,
+        failures=tuple(failures),
+    )
 
 
 @dataclass(frozen=True)

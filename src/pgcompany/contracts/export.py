@@ -23,6 +23,7 @@ from pgcompany.contracts.archive import (
     validate_safe_relative_path,
 )
 from pgcompany.contracts.hashing import canonical_sha256
+from pgcompany.contracts.sanitization import ControlTokenSanitizationReport
 from pgcompany.contracts.verification import DataProvenance, SplitTag
 
 ExportReadinessStatus = Literal["Ready", "Blocked", "Unvalidated"]
@@ -631,6 +632,9 @@ class EvalPackageExportResult:
     readiness_status: ExportReadinessStatus
     verdict: DownstreamValidatorVerdict
     elapsed_seconds: float
+    control_token_sanitization: ControlTokenSanitizationReport = field(
+        default_factory=ControlTokenSanitizationReport
+    )
 
 
 @dataclass(frozen=True)

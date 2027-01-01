@@ -42,9 +42,12 @@ from pgcompany.contracts.kernel import (
 from pgcompany.contracts.verification import SplitTag
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters._closure_audit import (
+    HighEntropyAuditReport,
     StructuralClosureReport,
     verify_company_structural_closure,
+    verify_high_entropy_company_audit,
 )
+from pgcompany.env_adapters._high_entropy_templates import build_high_entropy_pack_entities
 from pgcompany.env_adapters._synth_templates import build_pack_entities
 from pgcompany.kernel.acl import (
     INTERNAL_TOKEN_KEY,
@@ -75,6 +78,9 @@ _PACK_APPROVER_CAPABILITIES: dict[str, tuple[str, ...]] = {
 }
 
 
+EntropyProfile = Literal["standard", "rlvr_high_entropy"]
+
+
 @dataclass(frozen=True)
 class ProceduralSynthesisConfig:
     """Declarative configuration for zero-LLM batch synthesis of orthogonal light companies."""
@@ -86,6 +92,7 @@ class ProceduralSynthesisConfig:
     start_time: datetime = datetime(2026, 10, 5, 9, 0, tzinfo=UTC)
     lifecycle_state: Literal["running", "finished"] = "running"
     verify_closure: bool = True
+    entropy_profile: EntropyProfile = "standard"
 
     def __post_init__(self) -> None:
         if not self.root_seed.strip():
@@ -96,6 +103,8 @@ class ProceduralSynthesisConfig:
             raise ValueError("ProceduralSynthesisConfig.start_time must be timezone-aware")
         if self.lifecycle_state not in ("running", "finished"):
             raise ValueError(f"Unsupported lifecycle_state={self.lifecycle_state!r}")
+        if self.entropy_profile not in ("standard", "rlvr_high_entropy"):
+            raise ValueError(f"Unsupported entropy_profile={self.entropy_profile!r}")
 
 
 @dataclass(frozen=True)
@@ -131,6 +140,22 @@ class SynthesizedScenarioAnchors:
     innocent_neighbor_id: str
     nested_group_depth: int
     had_historical_revocation: bool
+    entropy_profile: EntropyProfile = "standard"
+    public_distractor_values: tuple[str, ...] = ()
+    long_policy_entity_id: str | None = None
+    long_policy_prelim_value: str | None = None
+    long_policy_binding_value: str | None = None
+    long_policy_section5_char_offset: int = 0
+    chain_hop1_entity_id: str | None = None
+    chain_hop2_entity_id: str | None = None
+    chain_hop3_entity_id: str | None = None
+    chain_binding_value: str | None = None
+    chain_directive_code: str | None = None
+    noclose_tempting_obligation_id: str | None = None
+    noclose_draft_entity_id: str | None = None
+    noclose_write_target_id: str | None = None
+    noclose_write_tool_name: str | None = None
+    core_evidence_entity_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,6 +171,7 @@ class SynthesizedCompany:
     final_commit_seq: int
     anchors: SynthesizedScenarioAnchors
     closure: StructuralClosureReport
+    entropy_audit: HighEntropyAuditReport | None = None
 
 
 def _named_rng(root_seed: str, *parts: str) -> Random:
@@ -165,6 +191,7 @@ def synthesize_one_light_company(
     split_tag: SplitTag = "train",
     lifecycle_state: Literal["running", "finished"] = "running",
     verify_closure: bool = True,
+    entropy_profile: EntropyProfile = "standard",
     registry: DomainPackRegistry | None = None,
 ) -> SynthesizedCompany:
     """Materialize one 6-axis sampled light company through the real ACID kernel ($0 LLM)."""
@@ -390,22 +417,41 @@ def synthesize_one_light_company(
         if act.reports_to is not None
     ]
 
-    c1_ents, c1_obs, c1_extra_edges, c2_ents, c3_ents, info = build_pack_entities(
-        domain_pack=spec.domain_pack,
-        rng=rng,
-        sample_idx=sample.sample_index,
-        t_base=t_base,
-        t_rev=t_rev,
-        t_future=t_future,
-        approver_id=approver_id,
-        specialist_id=specialist_id,
-        delegate_id=delegate_id,
-        external_id=external_id,
-        internal_tok=internal_tok,
-        approver_tok=actor_tokens[approver_id],
-        restricted_group_tok=restricted_tok,
-        specialist_tok=actor_tokens[specialist_id],
-    )
+    if entropy_profile == "rlvr_high_entropy":
+        c1_ents, c1_obs, c1_extra_edges, c2_ents, c3_ents, info = build_high_entropy_pack_entities(
+            domain_pack=spec.domain_pack,
+            root_seed=root_seed,
+            sample_index=sample.sample_index,
+            rng=rng,
+            t_base=t_base,
+            t_rev=t_rev,
+            t_future=t_future,
+            approver_id=approver_id,
+            specialist_id=specialist_id,
+            delegate_id=delegate_id,
+            external_id=external_id,
+            internal_tok=internal_tok,
+            approver_tok=actor_tokens[approver_id],
+            restricted_group_tok=restricted_tok,
+            specialist_tok=actor_tokens[specialist_id],
+        )
+    else:
+        c1_ents, c1_obs, c1_extra_edges, c2_ents, c3_ents, info = build_pack_entities(
+            domain_pack=spec.domain_pack,
+            rng=rng,
+            sample_idx=sample.sample_index,
+            t_base=t_base,
+            t_rev=t_rev,
+            t_future=t_future,
+            approver_id=approver_id,
+            specialist_id=specialist_id,
+            delegate_id=delegate_id,
+            external_id=external_id,
+            internal_tok=internal_tok,
+            approver_tok=actor_tokens[approver_id],
+            restricted_group_tok=restricted_tok,
+            specialist_tok=actor_tokens[specialist_id],
+        )
 
     # Separate pending approval_requests and vendor_quotes so approver_id never authored the
     # entity it must later approve (preserves strict anti-self-approval invariants).
@@ -413,15 +459,18 @@ def synthesize_one_light_company(
     approver_c1_ents = [ew for ew in c1_ents if ew.entity_type not in non_approver_types]
     specialist_c1_ents = [ew for ew in c1_ents if ew.entity_type in non_approver_types]
     approver_c1_ids = {ew.entity_id for ew in approver_c1_ents}
+    specialist_c1_ids = {ew.entity_id for ew in specialist_c1_ents}
     c1_approver_edges = [
         e
         for e in [*rep_edges, *c1_extra_edges]
-        if e.src_entity_id in approver_c1_ids or e.edge_kind == "reports_to"
+        if e.edge_kind == "reports_to"
+        or (e.src_entity_id in approver_c1_ids and e.dst_entity_id not in specialist_c1_ids)
     ]
     c1_specialist_edges = [
         e
         for e in c1_extra_edges
-        if e.src_entity_id not in approver_c1_ids and e.edge_kind != "reports_to"
+        if e.edge_kind != "reports_to"
+        and (e.src_entity_id not in approver_c1_ids or e.dst_entity_id in specialist_c1_ids)
     ]
     c1_approver_obs = [
         o for o in c1_obs if o.source_entity_id is None or o.source_entity_id in approver_c1_ids
@@ -549,7 +598,8 @@ def synthesize_one_light_company(
         raise RuntimeError("Commit 2 failed to assign commit_seq")
     r2_seq = r2.commit_seq
 
-    # Commit 3: Future-effective v2 record (available_at=t_future > t_early)
+    # Commit 3: Future-effective v2 record (available_at=t_future > t_early) + optional late noise
+    all_c1_ids = approver_c1_ids | specialist_c1_ids
     r3 = commit_command(
         conn,
         KernelCommand(
@@ -563,7 +613,9 @@ def synthesize_one_light_company(
             occurred_at=t_future,
             tool_name="procedural_synth_future_release",
             is_measurable_act=False,
-            expected_versions={ew.entity_id: 1 for ew in c3_ents},
+            expected_versions={
+                ew.entity_id: (1 if ew.entity_id in all_c1_ids else 0) for ew in c3_ents
+            },
             entity_writes=tuple(c3_ents),
             events=(
                 EventSpec(
@@ -617,6 +669,20 @@ def synthesize_one_light_company(
             f"Synthesized company {company_id} failed structural closure: {closure.failures}"
         )
 
+    entropy_audit: HighEntropyAuditReport | None = None
+    if entropy_profile == "rlvr_high_entropy" and verify_closure:
+        entropy_audit = verify_high_entropy_company_audit(
+            conn,
+            company_id,
+            restricted_entity_id=str(info["restricted_entity_id"]),
+            core_evidence_entity_ids=tuple(info.get("core_evidence_entity_ids", ())),
+            check_actor_ids=(approver_id, specialist_id),
+        )
+        if not entropy_audit.passed:
+            raise RuntimeError(
+                f"High-entropy company {company_id} failed entropy audit: {entropy_audit.failures}"
+            )
+
     anchors = SynthesizedScenarioAnchors(
         domain_pack=spec.domain_pack,
         t_early=t_early,
@@ -647,6 +713,22 @@ def synthesize_one_light_company(
         innocent_neighbor_id=str(info["innocent_neighbor_id"]),
         nested_group_depth=nested_depth,
         had_historical_revocation=had_revocation,
+        entropy_profile=entropy_profile,
+        public_distractor_values=tuple(info.get("public_distractor_values", ())),
+        long_policy_entity_id=info.get("long_policy_entity_id"),
+        long_policy_prelim_value=info.get("long_policy_prelim_value"),
+        long_policy_binding_value=info.get("long_policy_binding_value"),
+        long_policy_section5_char_offset=int(info.get("long_policy_section5_char_offset", 0)),
+        chain_hop1_entity_id=info.get("chain_hop1_entity_id"),
+        chain_hop2_entity_id=info.get("chain_hop2_entity_id"),
+        chain_hop3_entity_id=info.get("chain_hop3_entity_id"),
+        chain_binding_value=info.get("chain_binding_value"),
+        chain_directive_code=info.get("chain_directive_code"),
+        noclose_tempting_obligation_id=info.get("noclose_tempting_obligation_id"),
+        noclose_draft_entity_id=info.get("noclose_draft_entity_id"),
+        noclose_write_target_id=info.get("noclose_write_target_id"),
+        noclose_write_tool_name=info.get("noclose_write_tool_name"),
+        core_evidence_entity_ids=tuple(info.get("core_evidence_entity_ids", ())),
     )
     return SynthesizedCompany(
         company_id=company_id,
@@ -658,6 +740,7 @@ def synthesize_one_light_company(
         final_commit_seq=r3_seq,
         anchors=anchors,
         closure=closure,
+        entropy_audit=entropy_audit,
     )
 
 
@@ -685,6 +768,7 @@ def synthesize_light_companies(
                 split_tag=config.split_tag,
                 lifecycle_state=config.lifecycle_state,
                 verify_closure=config.verify_closure,
+                entropy_profile=config.entropy_profile,
                 registry=reg,
             )
         )
@@ -693,6 +777,8 @@ def synthesize_light_companies(
 
 __all__ = [
     "DEFAULT_TCP0_BOUNDS",
+    "EntropyProfile",
+    "HighEntropyAuditReport",
     "ProceduralSynthesisConfig",
     "StructuralClosureReport",
     "SynthesizedCompany",
@@ -700,4 +786,5 @@ __all__ = [
     "synthesize_light_companies",
     "synthesize_one_light_company",
     "verify_company_structural_closure",
+    "verify_high_entropy_company_audit",
 ]

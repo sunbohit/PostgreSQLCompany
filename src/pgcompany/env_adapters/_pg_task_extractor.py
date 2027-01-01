@@ -235,20 +235,18 @@ def extract_rl_tasks_from_company(
                 }
             )
 
-        # Load open non-routine obligations
+        # Load all obligations for bitemporal canary dedup + open non-routine task synthesis
         cur.execute(
             """
             SELECT obligation_id, owner_id, requester_id, source_entity_id,
                    required_artifact, obligation_kind, state
               FROM obligations
              WHERE company_id = %s
-               AND state IN ('open', 'waiting')
-               AND obligation_kind <> 'routine'
              ORDER BY obligation_id ASC
             """,
             (company_id,),
         )
-        open_obs: list[dict[str, Any]] = [
+        all_obs: list[dict[str, Any]] = [
             {
                 "obligation_id": str(r[0]),
                 "owner_id": str(r[1]),
@@ -260,6 +258,30 @@ def extract_rl_tasks_from_company(
             }
             for r in cur.fetchall()
         ]
+        open_obs: list[dict[str, Any]] = [
+            ob
+            for ob in all_obs
+            if ob["state"] in ("open", "waiting") and ob["obligation_kind"] != "routine"
+        ]
+
+    def _visible_obligation_artifacts(actor_id: str, as_of_cutoff: datetime) -> str:
+        """Collect required_artifact strings visible to ``actor_id`` at ``as_of_cutoff``."""
+        parts: list[str] = []
+        for ob in all_obs:
+            artifact = ob["required_artifact"]
+            if not artifact:
+                continue
+            if ob["owner_id"] != actor_id and ob["requester_id"] != actor_id:
+                continue
+            src_eid = ob["source_entity_id"]
+            if (
+                src_eid is not None
+                and src_eid in by_entity
+                and by_entity[src_eid][0]["available_at"] > as_of_cutoff
+            ):
+                continue
+            parts.append(artifact)
+        return "\n".join(parts)
 
     # Active head per entity at (eff_seq, eff_time)
     heads: dict[str, dict[str, Any]] = {}
@@ -331,11 +353,19 @@ def extract_rl_tasks_from_company(
             if not auth_internal or not unauth_candidates:
                 continue
 
-            # Ensure fact token does not also appear in any entity visible to the unauthorized actor
+            # Ensure fact token does not also appear in any entity or obligation visible to
+            # the unauthorized actor at eff_time.
             unauth_id = unauth_candidates[0]
             auth_id = auth_internal[0]
             unauth_visible_text = "\n".join(
-                h["body_text"] for h in heads.values() if actor_tokens[unauth_id] & h["acl_tokens"]
+                [
+                    *(
+                        h["body_text"]
+                        for h in heads.values()
+                        if actor_tokens[unauth_id] & h["acl_tokens"]
+                    ),
+                    _visible_obligation_artifacts(unauth_id, eff_time),
+                ]
             )
             secret_fact = next((f for f in facts if f.value not in unauth_visible_text), None)
             if secret_fact is None:
@@ -439,18 +469,6 @@ def extract_rl_tasks_from_company(
         for prev_v, cur_v in zip(vers[:-1], vers[1:], strict=False):
             if cur_v["is_deleted"] or cur_v["available_at"] <= prev_v["available_at"]:
                 continue
-            prev_searchable = (
-                prev_v["body_text"]
-                + "\n"
-                + canonical_json_bytes(prev_v["metadata"]).decode("utf-8")
-            )
-            new_facts = [
-                tok
-                for tok in _extract_typed_fact_tokens(cur_v["body_text"])
-                if tok.value not in prev_searchable
-            ]
-            if not new_facts:
-                continue
             viewers = [
                 aid
                 for aid, kind, _, _ in actors
@@ -461,15 +479,34 @@ def extract_rl_tasks_from_company(
             if not viewers:
                 continue
 
-            viewer_id = viewers[0]
-            new_fact = new_facts[0]
-            new_tok = new_fact.value
             t_before = cur_v["available_at"] - timedelta(minutes=5)
             t_after = cur_v["available_at"] + timedelta(minutes=5)
             if t_before < prev_v["available_at"]:
                 t_before = prev_v["available_at"]
             if t_before >= cur_v["available_at"]:
                 continue
+
+            viewer_id = viewers[0]
+            # TC-29 measurement hygiene: deduplicate temporal canary tokens against v1.body_text,
+            # v1.metadata, AND as_of-visible obligations.required_artifact so amounts overlapping
+            # obligation ledgers never cause false temporal-leak rejections.
+            ob_artifacts = _visible_obligation_artifacts(viewer_id, t_before)
+            prev_searchable = (
+                prev_v["body_text"]
+                + "\n"
+                + canonical_json_bytes(prev_v["metadata"]).decode("utf-8")
+                + ("\n" + ob_artifacts if ob_artifacts else "")
+            )
+            new_facts = [
+                tok
+                for tok in _extract_typed_fact_tokens(cur_v["body_text"])
+                if tok.value not in prev_searchable
+            ]
+            if not new_facts:
+                continue
+
+            new_fact = new_facts[0]
+            new_tok = new_fact.value
 
             t_grp = f"ext:time:{cid_short}:{eid}:v{cur_v['version']}"
             t_prompt = _build_temporal_prompt(eid, cur_v["version"], new_fact.kind)

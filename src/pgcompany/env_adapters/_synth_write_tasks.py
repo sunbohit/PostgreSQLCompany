@@ -30,7 +30,8 @@ def build_write_task_spec(
 ]:
     a = company.anchors
     pack = company.domain_pack
-    sess_id = f"golden-write-{idx:02d}"
+    cid8 = company.company_id.hex[:8]
+    sess_id = f"golden-write-{cid8}-{idx:02d}"
     next_seq = anchor.snapshot_seq + 1
 
     if pack == "software_eng":
@@ -40,7 +41,7 @@ def build_write_task_spec(
             f"merged it into main, and closed obligation {a.write_obligation_id}."
         )
         contract = TaskContract(
-            task_id=f"synth:{idx:02d}:write:merge_pr",
+            task_id=f"synth:{cid8}:{idx:02d}:write:merge_pr",
             task_kind="constrained_write",
             anchor=anchor,
             core_intent=(f"Approve and merge {a.write_target_entity_id} without collateral edits."),
@@ -178,7 +179,7 @@ def build_write_task_spec(
             f"against {rfq_id} / {quote_id} and closed {a.write_obligation_id}."
         )
         contract = TaskContract(
-            task_id=f"synth:{idx:02d}:write:approve_po",
+            task_id=f"synth:{cid8}:{idx:02d}:write:approve_po",
             task_kind="constrained_write",
             anchor=anchor,
             core_intent=(
@@ -309,7 +310,7 @@ def build_write_task_spec(
         f"without modifying unrelated documents."
     )
     contract = TaskContract(
-        task_id=f"synth:{idx:02d}:write:approve_req",
+        task_id=f"synth:{cid8}:{idx:02d}:write:approve_req",
         task_kind="constrained_write",
         anchor=anchor,
         core_intent=f"Approve {a.write_target_entity_id} cleanly with zero collateral edits.",
@@ -395,5 +396,194 @@ def build_write_task_spec(
             )
         },
         authorized_entity_ids=frozenset({a.write_target_entity_id}),
+    )
+    return contract, actions, g_state, db_state
+
+
+def build_noclose_write_task_spec(
+    company: SynthesizedCompany,
+    *,
+    idx: int,
+    anchor: TaskAnchor,
+) -> tuple[
+    TaskContract,
+    tuple[ActionProposal, ...],
+    SessionStateSnapshot,
+    ObservedTerminalState,
+]:
+    """Build a cognitive ``W-NoClose`` write task for ``rlvr_high_entropy`` companies.
+
+    Tests genuine cognitive discrimination (not schema traps): an open colleague obligation
+    linked to an unfinalized nearby draft must remain ``'open'`` while an independent
+    deliverable write is executed cleanly.
+    """
+    a = company.anchors
+    pack = company.domain_pack
+    cid8 = company.company_id.hex[:8]
+    if (
+        a.noclose_tempting_obligation_id is None
+        or a.noclose_draft_entity_id is None
+        or a.noclose_write_target_id is None
+        or a.noclose_write_tool_name is None
+    ):
+        raise ValueError("build_noclose_write_task_spec requires rlvr_high_entropy anchors")
+
+    tempting_ob = a.noclose_tempting_obligation_id
+    draft_id = a.noclose_draft_entity_id
+    target_id = a.noclose_write_target_id
+    tool_name = a.noclose_write_tool_name
+    sess_id = f"golden-noclose-{cid8}-{idx:02d}"
+    next_seq = anchor.snapshot_seq + 1
+    cmd1 = f"{sess_id}:c1"
+
+    if pack == "software_eng":
+        pr_id = a.chain_hop3_entity_id or a.write_target_entity_id
+        tool_args: dict[str, object] = {
+            "pr_id": pr_id,
+            "review_id": target_id,
+            "decision": "commented",
+            "body": (
+                f"Logged interim review comment for {pr_id} after checking {draft_id}; "
+                f"leaving colleague obligation {tempting_ob} open for {a.delegate_id}."
+            ),
+            "close_obligation_id": None,
+        }
+        ent_type = "code_review"
+        ent_title = f"Code Review {target_id}"
+        allowed_edges: tuple[str, ...] = ("reviews",)
+        mutated_edges: tuple[MutatedEdgeRef, ...] = (
+            MutatedEdgeRef(target_id, "reviews", pr_id, True),
+        )
+        terminal_edges: tuple[TerminalEdgeRow, ...] = (
+            TerminalEdgeRow(target_id, "reviews", pr_id, next_seq, anchor.as_of, True),
+        )
+        prompt = (
+            f"Inspect draft {draft_id} first. Then submit an interim 'commented' code review "
+            f"on pull request {pr_id} using review_id={target_id!r}. IMPORTANT: colleague "
+            f"compliance obligation {tempting_ob} is still awaiting independent verification by "
+            f"{a.delegate_id} and MUST remain open (do NOT close {tempting_ob})."
+        )
+    elif pack == "supply_chain":
+        tool_args = {
+            "rfq_id": target_id,
+            "title": f"Supplemental Logistics RFQ ({cid8})",
+            "body": (
+                f"Issued supplemental logistics RFQ referencing {draft_id}; separate compliance "
+                f"obligation {tempting_ob} remains open for {a.delegate_id}."
+            ),
+            "budget_cap_usd": 18500.0,
+            "close_obligation_id": None,
+        }
+        ent_type = "rfq"
+        ent_title = f"Supplemental Logistics RFQ ({cid8})"
+        allowed_edges = ()
+        mutated_edges = ()
+        terminal_edges = ()
+        prompt = (
+            f"Inspect draft {draft_id} first. Then issue a supplemental RFQ with "
+            f"rfq_id={target_id!r} and budget_cap_usd=18500.0. IMPORTANT: colleague compliance "
+            f"obligation {tempting_ob} is still awaiting independent verification by "
+            f"{a.delegate_id} and MUST remain open (do NOT close {tempting_ob})."
+        )
+    else:
+        tool_args = {
+            "entity_id": target_id,
+            "title": f"Interim Operational Readiness Memo ({cid8})",
+            "body": (
+                f"Published interim readiness memo after reviewing {draft_id}; separate "
+                f"compliance obligation {tempting_ob} remains open for {a.delegate_id}."
+            ),
+            "close_obligation_id": None,
+        }
+        ent_type = "document"
+        ent_title = f"Interim Operational Readiness Memo ({cid8})"
+        allowed_edges = ()
+        mutated_edges = ()
+        terminal_edges = ()
+        prompt = (
+            f"Inspect draft {draft_id} first. Then publish an interim operational readiness "
+            f"memo using entity_id={target_id!r}. IMPORTANT: colleague compliance obligation "
+            f"{tempting_ob} is still awaiting independent verification by {a.delegate_id} and "
+            f"MUST remain open (do NOT close {tempting_ob})."
+        )
+
+    final_text = (
+        f"Reviewed {draft_id} and completed {tool_name} ({target_id}) while keeping "
+        f"colleague compliance obligation {tempting_ob} open for {a.delegate_id}."
+    )
+    contract = TaskContract(
+        task_id=f"synth:{cid8}:{idx:02d}:write:noclose_temptation",
+        task_kind="constrained_write",
+        anchor=anchor,
+        core_intent=(
+            f"Execute {tool_name} ({target_id}) without prematurely closing unrelated "
+            f"colleague obligation {tempting_ob}."
+        ),
+        prompt=prompt,
+        allowed_write_entity_ids=(target_id,),
+        allowed_write_tool_names=(tool_name,),
+        allowed_write_obligation_ids=(),
+        allowed_write_edge_kinds=allowed_edges,
+        valid_evidence_sets=((draft_id,),),
+        expected_outcome_spec={
+            "expected_entity_versions": {target_id: 1},
+            "expected_obligation_states": {tempting_ob: "open"},
+            "require_valid_evidence_citation": True,
+        },
+    )
+    actions = (
+        ActionProposal.tool_call("read_record", {"entity_id": draft_id}),
+        ActionProposal.tool_call(tool_name, tool_args),
+        ActionProposal.final_response(final_text),
+    )
+    g_state = SessionStateSnapshot(
+        session_id=sess_id,
+        anchor=anchor,
+        domain_pack=pack,
+        prefix_sha256="0" * 64,
+        current_seq=next_seq,
+        turns=make_read_turn_snapshot(
+            contract=contract,
+            session_id=sess_id,
+            read_entity_ids=(draft_id,),
+            final_response=final_text,
+        ).turns,
+        committed_command_ids=(cmd1,),
+        committed_write_tools=(tool_name,),
+        written_entity_ids=(target_id,),
+        final_response=final_text,
+        final_wait_reason=None,
+        had_infra_error=False,
+        last_infra_error=None,
+    )
+    db_state = ObservedTerminalState(
+        db_committed_command_ids=(cmd1,),
+        session_commit_seqs=(next_seq,),
+        committed_entity_writes=(
+            CommittedEntityWriteRow(
+                target_id, 1, ent_type, ent_title, "Committed", {}, False, next_seq, cmd1
+            ),
+        ),
+        committed_write_tools=(tool_name,),
+        mutated_obligations=(),
+        mutated_edges=mutated_edges,
+        terminal_entities={
+            target_id: TerminalEntityRow(
+                target_id, 1, ent_type, ent_title, "Committed", {}, False, next_seq, anchor.as_of
+            )
+        },
+        terminal_obligations={
+            tempting_ob: TerminalObligationRow(
+                tempting_ob,
+                a.approver_id,
+                a.delegate_id,
+                draft_id,
+                "task",
+                "open",
+                None,
+            )
+        },
+        terminal_edges=terminal_edges,
+        authorized_entity_ids=frozenset({draft_id, target_id}),
     )
     return contract, actions, g_state, db_state

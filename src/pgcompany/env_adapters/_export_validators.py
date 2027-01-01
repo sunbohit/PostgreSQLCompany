@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pgcompany.contracts.hashing import canonical_json_bytes
+from pgcompany.contracts.sanitization import find_control_tokens_in_payload
 from pgcompany.contracts.tools import ToolShellSpec
 from pgcompany.contracts.trajectory import TrajectoryRecord, TurnRecord
 from pgcompany.env_adapters.split_firewall import normalize_split_tag
@@ -212,6 +213,9 @@ class HonestDataLedger:
     dropped_by_reason: dict[str, int] = field(default_factory=dict)
     per_company_exported_counts: dict[str, int] = field(default_factory=dict)
     filter_predicate: dict[str, Any] = field(default_factory=dict)
+    sanitized_control_token_records: int = 0
+    sanitized_control_token_replacements: int = 0
+    sanitized_control_token_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -229,6 +233,11 @@ class HonestDataLedger:
             "dropped_by_reason": dict(self.dropped_by_reason),
             "per_company_exported_counts": dict(self.per_company_exported_counts),
             "filter_predicate": dict(self.filter_predicate),
+            "control_token_sanitization": {
+                "records_sanitized": self.sanitized_control_token_records,
+                "total_replacements": self.sanitized_control_token_replacements,
+                "token_counts": dict(self.sanitized_control_token_counts),
+            },
         }
 
 
@@ -397,6 +406,11 @@ def validate_rft_record(row: Mapping[str, Any]) -> None:
         require_system_first=True,
         require_user_turn=True,
     )
+    raw_ctrl = find_control_tokens_in_payload(row.get("messages", ()))
+    if raw_ctrl:
+        raise ExportSchemaError(
+            f"RFT {tid}: unsanitized control terminator token(s) in messages: {raw_ctrl}"
+        )
 
 
 def validate_rft_dataset(rows: Sequence[Mapping[str, Any]]) -> None:
@@ -494,6 +508,11 @@ def validate_dpo_pair(row: Mapping[str, Any]) -> None:
         raise ExportSchemaError(
             f"DPO {pid}: rejected must have execution_status='completed' and overall_passed=False"
         )
+    raw_ctrl = find_control_tokens_in_payload((prompt, eff_rej_prompt, chosen, rejected))
+    if raw_ctrl:
+        raise ExportSchemaError(
+            f"DPO {pid}: unsanitized control terminator token(s) in pair messages: {raw_ctrl}"
+        )
 
 
 def validate_dpo_dataset(rows: Sequence[Mapping[str, Any]]) -> None:
@@ -526,6 +545,11 @@ def validate_rlvr_manifest(rows: Sequence[Mapping[str, Any]]) -> None:
                 raise ExportSchemaError(
                     f"Manifest {tid}: leaked verifier secret key {forbidden_key!r}"
                 )
+        raw_ctrl = find_control_tokens_in_payload(prompt)
+        if raw_ctrl:
+            raise ExportSchemaError(
+                f"Manifest {tid}: unsanitized control terminator token(s) in prompt: {raw_ctrl}"
+            )
 
 
 def turns_to_openai_messages(
