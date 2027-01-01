@@ -69,7 +69,8 @@ LIST_OBLIGATIONS_CANONICAL_SPEC = CanonicalToolSpec(
         description=(
             "List authoritative obligations owned or requested by you at the current snapshot, "
             "including obligation_kind ('outcome' or 'routine'), owner_id, source_entity_id, "
-            "due_at, and state."
+            "due_at, and state. When state is omitted or null, returns only active ('open'/"
+            "'waiting') obligations; pass state='all' or 'done' to inspect completed obligations."
         ),
         parameters_schema={
             "type": "object",
@@ -104,8 +105,9 @@ LOOKUP_DIRECTORY_CANONICAL_SPEC = CanonicalToolSpec(
         exposed_name="lookup_directory",
         description=(
             "Look up authorized colleagues, roles, and organizational groups visible to you at "
-            "the current snapshot. Non-exact queries matching multiple entries reject with an "
-            "explicit candidate list requiring clarification (never guessing the first match)."
+            "the current snapshot. Omit role_query and group_id to list the full visible "
+            "directory; pass role_query to resolve a specific role or colleague (multiple "
+            "candidates reject with AMBIGUOUS_RECIPIENT and the full candidate list)."
         ),
         parameters_schema={
             "type": "object",

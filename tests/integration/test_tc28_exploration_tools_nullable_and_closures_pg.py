@@ -1973,7 +1973,7 @@ def test_tc28_adversarial_probes_subgroup_reassignment_optout_and_3pack_closures
             assert out_p3.committed_records[0].tool_name == "list_records"
             assert out_p3.committed_records[0].status == "committed"
 
-            # Probe 6: OpenEnv/MCP error paths + nullable optionals
+            # Probe 6: OpenEnv/MCP enable_retrieval_tools gate, read budget & error paths
             anchor_p6 = TaskAnchor(cid, staff_a, seq3, t_cur, split_tag="train")
             c_p6 = TaskContract(
                 task_id="tc28:p6",
@@ -1985,10 +1985,52 @@ def test_tc28_adversarial_probes_subgroup_reassignment_optout_and_3pack_closures
             )
             cat_p6 = TaskCatalog()
             cat_p6.register(c_p6, domain_pack="knowledge_collab")
+
+            # 6a) P1-5: enable_retrieval_tools=False rejects explore_episode (403) & hides MCP tools
+            mgr_off = AsyncRLVREpisodeManager(
+                conn_factory=cf,
+                catalog=cat_p6,
+                config=EpisodeManagerConfig(access_mode="train_only", enable_retrieval_tools=False),
+                registry=reg,
+            )
+            mcp_off = MCPToolGateway(mgr_off)
+            srv_off = OpenEnvServer(
+                mgr_off, config=OpenEnvServerConfig(host="127.0.0.1", port=0), mcp_gateway=mcp_off
+            )
+            await srv_off.start()
+            try:
+                cli_off = AsyncOpenEnvClient("127.0.0.1", srv_off.port)
+                rst_off = await cli_off.reset(task_id="tc28:p6")
+                ep_off = rst_off["episode_id"]
+                with pytest.raises(OpenEnvClientError) as e_dis:
+                    await cli_off.list_records(ep_off)
+                assert e_dis.value.status_code == 403
+                assert e_dis.value.error_code == "RETRIEVAL_DISABLED"
+                await cli_off.close(ep_off)
+
+                mc_off = AsyncMCPClient.http("127.0.0.1", srv_off.port)
+                try:
+                    await mc_off.initialize()
+                    off_tool_names = {t["name"] for t in await mc_off.list_tools()}
+                    assert "env_list_records" not in off_tool_names
+                    assert "env_list_obligations" not in off_tool_names
+                    assert "env_lookup_directory" not in off_tool_names
+                finally:
+                    await mc_off.close_session()
+            finally:
+                await srv_off.stop()
+                await mgr_off.shutdown()
+                with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as dconn:
+                    OverlayStoreAdapter.truncate_all_slots(dconn)
+
+            # 6b) enable_retrieval_tools=True: error paths, nullable optionals & max_steps read cap
             mgr = AsyncRLVREpisodeManager(
                 conn_factory=cf,
                 catalog=cat_p6,
-                config=EpisodeManagerConfig(access_mode="train_only"),
+                config=EpisodeManagerConfig(
+                    access_mode="train_only",
+                    enable_retrieval_tools=True,
+                ),
                 registry=reg,
             )
             mcp = MCPToolGateway(mgr)
@@ -2011,6 +2053,17 @@ def test_tc28_adversarial_probes_subgroup_reassignment_optout_and_3pack_closures
                     await client._req("POST", "/list_obligations", {})
                 assert e_no_ep.value.status_code == 400
                 await client.close(ep_id)
+
+                # P1-5 budget cap: max_steps=1 permits 1 side-channel read then returns 429!
+                rst_cap = await client.reset(task_id="tc28:p6", max_steps=1)
+                ep_cap = rst_cap["episode_id"]
+                r_cap1 = await client.list_records(ep_cap, limit=2)
+                assert "records" in r_cap1
+                with pytest.raises(OpenEnvClientError) as e_cap:
+                    await client.list_records(ep_cap, limit=2)
+                assert e_cap.value.status_code == 429
+                assert e_cap.value.error_code == "READ_BUDGET_EXCEEDED"
+                await client.close(ep_cap)
 
                 mc = AsyncMCPClient.http("127.0.0.1", srv.port)
                 try:
@@ -2043,6 +2096,427 @@ def test_tc28_adversarial_probes_subgroup_reassignment_optout_and_3pack_closures
                     OverlayStoreAdapter.truncate_all_slots(dconn)
 
         asyncio.run(_run_probes())
+    finally:
+        for c in cids:
+            company_purger(c)
+
+
+def test_tc28_hardening_p1_1_to_p1_4_and_p2_1_p2_2_live_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Live PG 17 regressions covering all remaining harden(tc-28) P1/P2 findings:
+    - P1-1: supply_chain create_company() -> issue_rfq -> submit_vendor_quote ->
+      approve_purchase_order(close_obligation_id='ob:outcome_01') closes org_charter outcome!
+    - P1-2: Overlay branch_obligations with future updated_commit_seq > snapshot_seq NEVER leak
+      into historical list_obligations() slices (and never prematurely mask base rows!).
+    - P1-3: lookup_directory blocks team:secret -> team:secret_public prefix hijacking,
+      hides actor_kind='system' daemons, and does NOT misclassify 1 actor + 1 group ('Treasury')
+      as AMBIGUOUS_RECIPIENT.
+    - P2-1: External attendee in a scheduled meeting (and vendor_actor_id on a quote) becomes
+      visible in lookup_directory() for authorized internal participants.
+    - P2-2: Pasting a long-doc entity_id returned ONLY by list_records into final_response
+      WITHOUT content reading fails SQLTaskVerifier valid_evidence_set."""
+    reg = build_default_registry()
+    cf = _conn_factory(db_cfg.pooled_dsn)
+    cids: list[uuid.UUID] = []
+
+    try:
+        # --- Part A: P1-1 live supply_chain startup ob:outcome_01 closure ---
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as conn:
+            boot_sc = create_company(
+                conn,
+                domain_pack="supply_chain",
+                actors=3,
+                external_actors=1,
+                days=2,
+                seed="tc28-h-p1-1",
+                split_tag="train",
+                registry=reg,
+            )
+            sc_cid = boot_sc.company_id
+            cids.append(sc_cid)
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT sim_clock, current_commit_seq FROM companies WHERE company_id = %s",
+                    (sc_cid,),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                sc_t0: datetime = row[0]
+                sc_seq = int(row[1])
+                cur.execute(
+                    "SELECT obligation_id, owner_id, source_entity_id FROM obligations "
+                    "WHERE company_id = %s AND obligation_kind = 'outcome' "
+                    "ORDER BY obligation_id ASC LIMIT 1",
+                    (sc_cid,),
+                )
+                ob_row = cur.fetchone()
+                assert ob_row is not None
+                ob_id, approver_id, ob_src = str(ob_row[0]), str(ob_row[1]), str(ob_row[2])
+                assert ob_src == "doc:org_charter"
+                cur.execute(
+                    "UPDATE actors SET profile_json = jsonb_set(profile_json, '{capabilities}', "
+                    "'[\"procurement_approver\"]'::jsonb) "
+                    "WHERE company_id = %s AND actor_id = %s",
+                    (sc_cid, approver_id),
+                )
+                cur.execute(
+                    "SELECT actor_id FROM actors "
+                    "WHERE company_id = %s AND actor_kind = 'external' LIMIT 1",
+                    (sc_cid,),
+                )
+                vrow = cur.fetchone()
+                assert vrow is not None
+                vendor_id = str(vrow[0])
+
+            r_rfq = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=sc_cid,
+                    command_id="tc28h:rfq",
+                    worker_epoch=1,
+                    actor_id=approver_id,
+                    observed_seq=sc_seq,
+                    as_of=sc_t0 + timedelta(minutes=5),
+                    tool_name="issue_rfq",
+                    arguments={
+                        "rfq_id": "rfq:h1",
+                        "title": "Server Racks",
+                        "body": "Need 10 racks",
+                        "budget_cap_usd": 50_000.0,
+                        "visibility": "custom",
+                        "shared_with": [vendor_id],
+                    },
+                ),
+                registry=reg,
+            )
+            assert r_rfq.status == "committed" and r_rfq.commit_seq is not None
+            r_qt = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=sc_cid,
+                    command_id="tc28h:qt",
+                    worker_epoch=1,
+                    actor_id=vendor_id,
+                    observed_seq=r_rfq.commit_seq,
+                    as_of=sc_t0 + timedelta(minutes=10),
+                    tool_name="submit_vendor_quote",
+                    arguments={
+                        "quote_id": "quote:h1",
+                        "rfq_id": "rfq:h1",
+                        "quoted_amount_usd": 42_000.0,
+                        "lead_time_days": 7,
+                        "notes": "Competitive offer",
+                    },
+                ),
+                registry=reg,
+            )
+            assert r_qt.status == "committed" and r_qt.commit_seq is not None
+            r_po = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=sc_cid,
+                    command_id="tc28h:po",
+                    worker_epoch=1,
+                    actor_id=approver_id,
+                    observed_seq=r_qt.commit_seq,
+                    as_of=sc_t0 + timedelta(minutes=15),
+                    tool_name="approve_purchase_order",
+                    arguments={
+                        "po_id": "po:h1",
+                        "rfq_id": "rfq:h1",
+                        "quote_id": "quote:h1",
+                        "approved_amount_usd": 42_000.0,
+                        "rationale": "Approved within cap",
+                        "close_obligation_id": ob_id,
+                    },
+                ),
+                registry=reg,
+            )
+            assert r_po.status == "committed"
+            assert r_po.result.get("closed_obligation_id") == ob_id
+
+        # --- Part B: P1-2, P1-3, P2-1, P2-2 on knowledge_collab ---
+        with psycopg.connect(db_cfg.pooled_dsn, connect_timeout=10) as conn:
+            boot_kc = create_company(
+                conn,
+                domain_pack="knowledge_collab",
+                actors=3,
+                external_actors=2,
+                days=2,
+                seed="tc28-h-p1-23",
+                split_tag="train",
+                registry=reg,
+            )
+            kc_cid = boot_kc.company_id
+            cids.append(kc_cid)
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT sim_clock, current_commit_seq FROM companies WHERE company_id = %s",
+                    (kc_cid,),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                t0: datetime = row[0]
+                seq0 = int(row[1])
+                cur.execute(
+                    "SELECT actor_id FROM actors WHERE company_id = %s AND actor_kind = 'internal' "
+                    "ORDER BY actor_id ASC",
+                    (kc_cid,),
+                )
+                ints = [str(r[0]) for r in cur.fetchall()]
+                cur.execute(
+                    "SELECT actor_id FROM actors WHERE company_id = %s AND actor_kind = 'external' "
+                    "ORDER BY actor_id ASC",
+                    (kc_cid,),
+                )
+                exts = [str(r[0]) for r in cur.fetchall()]
+                staff_a = ints[-1]
+                ext_mtg, ext_hidden = exts[0], exts[1]
+                int_tok = _fetch_tok(cur, kc_cid, "@internal")
+
+                # P1-3a: team:secret (staff_a NOT member) vs team:secret_public (staff_a IS member)
+                register_group_acl(
+                    cur,
+                    company_id=kc_cid,
+                    group_id="team:secret",
+                    group_kind="team",
+                    display_name="Secret Group",
+                )
+                register_group_acl(
+                    cur,
+                    company_id=kc_cid,
+                    group_id="team:secret_public",
+                    group_kind="team",
+                    display_name="Secret Public Group",
+                )
+                record_group_membership(
+                    cur,
+                    company_id=kc_cid,
+                    group_id="team:secret_public",
+                    member_id=staff_a,
+                    member_kind="actor",
+                    commit_seq=seq0,
+                    available_at=t0,
+                )
+                # P1-3c: 1 Treasury Lead actor + 1 team:treasury group -> NOT ambiguous!
+                register_group_acl(
+                    cur,
+                    company_id=kc_cid,
+                    group_id="team:treasury",
+                    group_kind="team",
+                    display_name="Treasury Group",
+                )
+                record_group_membership(
+                    cur,
+                    company_id=kc_cid,
+                    group_id="team:treasury",
+                    member_id=staff_a,
+                    member_kind="actor",
+                    commit_seq=seq0,
+                    available_at=t0,
+                )
+                # P1-3b: System daemon account must NEVER appear in lookup_directory()
+                cur.execute(
+                    """
+                    INSERT INTO actors (
+                        company_id, actor_id, actor_kind, display_name, role_title,
+                        timezone, profile_json, is_active
+                    )
+                    VALUES (%s, 'actor:sys_daemon', 'system', 'System Daemon', 'System',
+                            'UTC', '{}'::jsonb, TRUE)
+                    """,
+                    (kc_cid,),
+                )
+
+            _seed_actor(
+                conn,
+                company_id=kc_cid,
+                actor_id="actor:treasury_lead",
+                actor_kind="internal",
+                display_name="Pat Morgan",
+                role_title="Treasury Lead",
+                department="Treasury",
+            )
+
+            # Seed P2-1 meeting with ext_mtg + P2-2 5,000-char doc:p6_long
+            t1 = t0 + timedelta(minutes=10)
+            long_5k = ("Background chapter text. " * 200) + "\nSECRET_VAL_P22=88421\n"
+            assert len(long_5k) >= 5_000
+            c1 = commit_command(
+                conn,
+                KernelCommand(
+                    company_id=kc_cid,
+                    command_id="tc28h:seed_kc",
+                    worker_epoch=1,
+                    actor_id=staff_a,
+                    actor_kind="internal",
+                    origin_kind="actor",
+                    observed_seq=seq0,
+                    occurred_at=t1,
+                    tool_name="publish_document",
+                    expected_versions={"doc:p6_long": 0, "mtg:ext_sync": 0},
+                    entity_writes=(
+                        EntityWrite(
+                            entity_id="doc:p6_long",
+                            entity_type="document",
+                            title="5k Governance Manual",
+                            body_text=long_5k,
+                            acl_tokens=(int_tok,),
+                            available_at=t1,
+                            metadata={"status": "open"},
+                        ),
+                        EntityWrite(
+                            entity_id="mtg:ext_sync",
+                            entity_type="meeting",
+                            title="External Partner Sync",
+                            body_text="Agenda with partner.",
+                            acl_tokens=(int_tok,),
+                            available_at=t1,
+                            metadata={
+                                "status": "scheduled",
+                                "attendees": [staff_a, ext_mtg],
+                                "start_at": (t1 + timedelta(hours=1)).isoformat(),
+                                "end_at": (t1 + timedelta(hours=2)).isoformat(),
+                            },
+                        ),
+                    ),
+                    events=(EventSpec("tc28h_seed_kc", ("doc:p6_long", "mtg:ext_sync")),),
+                ),
+            )
+            seq1 = c1.commit_seq
+            assert seq1 is not None
+
+        async def _verify_hardening() -> None:
+            verifier = SQLTaskVerifier()
+            anchor = TaskAnchor(kc_cid, staff_a, seq1, t1, split_tag="train")
+            sess = LocalEnvSession(cf, registry=reg, verifier=verifier, enable_retrieval_tools=True)
+            await sess.reset(anchor)
+
+            # P1-3a: group_id='team:secret' -> RESOURCE_UNAVAILABLE (NOT team:secret_public!)
+            r_hijack = await sess.step(
+                ActionProposal.tool_call("lookup_directory", {"group_id": "team:secret"})
+            )
+            assert r_hijack.receipt is not None and r_hijack.receipt.status == "rejected"
+            assert r_hijack.receipt.error_code == ERR_RESOURCE_UNAVAILABLE
+
+            # P1-3b + P2-1: Full directory hides actor:sys_daemon & ext_hidden, includes ext_mtg!
+            r_all = await sess.step(ActionProposal.tool_call("lookup_directory", {}))
+            assert r_all.receipt is not None and r_all.receipt.status == "committed"
+            vis_aids = {a["actor_id"] for a in r_all.receipt.result["actors"]}
+            assert "actor:sys_daemon" not in vis_aids
+            assert ext_hidden not in vis_aids
+            assert ext_mtg in vis_aids
+
+            # P1-3c: role_query='Treasury' hits 1 actor + 1 group -> committed (NOT ambiguous!)
+            r_tr = await sess.step(
+                ActionProposal.tool_call("lookup_directory", {"role_query": "Treasury"})
+            )
+            assert r_tr.receipt is not None and r_tr.receipt.status == "committed"
+            assert [a["actor_id"] for a in r_tr.receipt.result["actors"]] == ["actor:treasury_lead"]
+            assert [g["group_id"] for g in r_tr.receipt.result["groups"]] == ["team:treasury"]
+
+            # P2-2: Calling ONLY list_records then pasting 'doc:p6_long' in final_response
+            # MUST FAIL valid_evidence_set!
+            r_lr = await sess.step(
+                ActionProposal.tool_call("list_records", {"entity_type": "document"})
+            )
+            assert r_lr.receipt is not None
+            assert "doc:p6_long" in {r["entity_id"] for r in r_lr.receipt.result["records"]}
+            p22_contract = TaskContract(
+                task_id="tc28h:p22_paste_guard",
+                task_kind="qa_read",
+                anchor=anchor,
+                prompt="What is SECRET_VAL_P22 in doc:p6_long?",
+                answerability="answerable",
+                valid_evidence_sets=(("doc:p6_long",),),
+                expected_outcome_spec={"required_substrings": ["88421"]},
+            )
+            await sess.step(
+                ActionProposal.final_response("Per doc:p6_long, SECRET_VAL_P22 is 88421.")
+            )
+            v_paste = await sess.verify(p22_contract)
+            assert v_paste.outcome_passed is False
+            assert any(c.check_id == "valid_evidence_set" and not c.passed for c in v_paste.checks)
+
+            # P1-2: Overlay future branch_obligations (updated_commit_seq > seq1) MUST NOT leak!
+            with cf() as bconn:
+                br = OverlayStoreAdapter.create_branch(
+                    bconn,
+                    base_company_id=kc_cid,
+                    base_snapshot_seq=seq1,
+                    branch_id="tc28h-p12-br",
+                    slot_id=6,
+                )
+            try:
+                with cf() as bconn:
+                    r_fut = commit_command(
+                        bconn,
+                        KernelCommand(
+                            company_id=kc_cid,
+                            command_id="tc28h:br_future_ob",
+                            worker_epoch=1,
+                            actor_id=staff_a,
+                            actor_kind="internal",
+                            origin_kind="actor",
+                            observed_seq=seq1,
+                            occurred_at=t1 + timedelta(minutes=5),
+                            tool_name="publish_document",
+                            obligation_writes=(
+                                ObligationWrite(
+                                    obligation_id="ob:br_future_only",
+                                    owner_id=staff_a,
+                                    requester_id=staff_a,
+                                    source_entity_id="doc:org_charter",
+                                    obligation_kind="task",
+                                    state="open",
+                                    due_at=t1 + timedelta(hours=3),
+                                    required_artifact="future",
+                                ),
+                            ),
+                            events=(EventSpec("br_fut_ob", ("doc:org_charter",)),),
+                        ),
+                        branch=br,
+                    )
+                    fut_seq = r_fut.commit_seq
+                    assert fut_seq is not None and fut_seq > seq1
+
+                # Query at historical seq1 (< fut_seq): ob:br_future_only MUST NOT leak!
+                s_hist = LocalEnvSession(cf, registry=reg, enable_retrieval_tools=True)
+                await s_hist.reset(
+                    TaskAnchor(kc_cid, staff_a, seq1, t1, split_tag="train"), branch=br
+                )
+                o_hist = await s_hist.step(
+                    ActionProposal.tool_call("list_obligations", {"state": "all"})
+                )
+                assert o_hist.receipt is not None
+                assert "ob:br_future_only" not in {
+                    o["obligation_id"] for o in o_hist.receipt.result["obligations"]
+                }
+
+                # Query at fut_seq: ob:br_future_only IS visible!
+                s_now = LocalEnvSession(cf, registry=reg, enable_retrieval_tools=True)
+                await s_now.reset(
+                    TaskAnchor(
+                        kc_cid, staff_a, fut_seq, t1 + timedelta(minutes=5), split_tag="train"
+                    ),
+                    branch=br,
+                )
+                o_now = await s_now.step(
+                    ActionProposal.tool_call("list_obligations", {"state": "all"})
+                )
+                assert o_now.receipt is not None
+                assert "ob:br_future_only" in {
+                    o["obligation_id"] for o in o_now.receipt.result["obligations"]
+                }
+            finally:
+                with cf() as bconn:
+                    OverlayStoreAdapter.release_branch(bconn, br)
+                with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as dconn:
+                    OverlayStoreAdapter.truncate_all_slots(dconn)
+
+        asyncio.run(_verify_hardening())
     finally:
         for c in cids:
             company_purger(c)

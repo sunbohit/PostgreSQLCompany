@@ -127,7 +127,9 @@ LIFECYCLE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "name": "env_list_obligations",
         "description": (
             "List authoritative obligations owned or requested by the current actor inside "
-            "the active branch (including obligation_kind 'outcome'|'routine')."
+            "the active branch (including obligation_kind 'outcome'|'routine'). Omitting state "
+            "or passing null returns active ('open'/'waiting') obligations; pass state='all' or "
+            "'done' to inspect completed obligations."
         ),
         "inputSchema": {
             "type": "object",
@@ -154,8 +156,10 @@ LIFECYCLE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     {
         "name": "env_lookup_directory",
         "description": (
-            "Look up ACL-authorized colleagues, roles, and groups inside the active branch "
-            "(rejects ambiguous non-exact queries with candidate list requiring clarification)."
+            "Look up ACL-authorized colleagues, roles, and groups inside the active branch. "
+            "Omit role_query and group_id to list the full visible directory; pass role_query "
+            "to resolve a specific role/colleague (multiple candidates reject with "
+            "AMBIGUOUS_RECIPIENT and the full candidate list)."
         ),
         "inputSchema": {
             "type": "object",

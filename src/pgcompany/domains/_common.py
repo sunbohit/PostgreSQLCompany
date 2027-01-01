@@ -22,9 +22,10 @@ from pgcompany.contracts.tools import (
     ToolShellSpec,
 )
 
-# Explicit whitelist of optional foreign-key reference-ID argument names across all 3 DomainPacks
-# and read-only exploration tools. Empty/whitespace "" on these OPTIONAL keys normalizes to None;
-# required keys, entity creation IDs (e.g. message_id), and free-text fields are NEVER altered.
+# Explicit whitelist of optional reference/identifier argument names across all 3 DomainPacks
+# and read-only exploration tools. Empty/whitespace "" on these OPTIONAL keys normalizes to None,
+# and literal null-like strings ("none", "null", "n/a", "nil") are rejected with clear guidance.
+# Required keys and free-text fields (title, body, note, reason, etc.) are NEVER altered.
 OPTIONAL_REF_ID_FIELDS: frozenset[str] = frozenset(
     {
         "close_obligation_id",
@@ -39,8 +40,23 @@ OPTIONAL_REF_ID_FIELDS: frozenset[str] = frozenset(
         "group_id",
         "po_id",
         "location_resource_id",
+        "comment_id",
+        "meeting_id",
+        "minutes_entity_id",
+        "transcript_entity_id",
+        "venue_receipt_id",
+        "issue_id",
+        "review_id",
+        "shift_id",
+        "assignee",
+        "binary_sha256",
     }
 )
+
+# Optional creation-ID fields where empty/whitespace "" remains rejected by existing compiler
+# contracts (e.g. send_message(message_id=" ")), while literal "none"/"null"/"n/a"/"nil" MUST
+# still fail closed with ERR_INVALID_ARGUMENTS so no literal entity named 'none' is ever created.
+OPTIONAL_LITERAL_SENTINEL_ONLY_FIELDS: frozenset[str] = frozenset({"message_id"})
 
 # Case-insensitive literal null-like strings that MUST NEVER be silently swallowed; instead
 # they fail closed with an actionable ERR_INVALID_ARGUMENTS message to preserve clean JSON
@@ -166,6 +182,10 @@ def normalize_optional_arguments(
                 return {}, CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, sentinel_err)
             cleaned[key] = stripped
             continue
+        if key in OPTIONAL_LITERAL_SENTINEL_ONLY_FIELDS and isinstance(val, str):
+            sentinel_err = check_literal_null_sentinel(key, val)
+            if sentinel_err is not None:
+                return {}, CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, sentinel_err)
         cleaned[key] = val
 
     return cleaned, None
@@ -176,6 +196,7 @@ def compile_optional_obligation_closure(
     raw_close_obligation_id: Any,
     *,
     expected_entity_ids: Sequence[str] | None = None,
+    allow_org_outcome: bool = False,
     missing_error_code: str = ERR_UNAUTHORIZED_ACTION,
     terminal_error_code: str = ERR_INVALID_ARGUMENTS,
     field_name: str = "close_obligation_id",
@@ -223,13 +244,19 @@ def compile_optional_obligation_closure(
             f"Obligation {ob_id!r} is already in terminal state {ob.state!r}",
         )
     if expected_entity_ids is not None:
-        allowed = {str(x) for x in expected_entity_ids if x}
-        if ob.source_entity_id is not None and ob.source_entity_id not in allowed:
-            return None, CompiledToolAction.reject(
-                ERR_INVALID_ARGUMENTS,
-                f"Obligation {ob_id!r} is linked to {ob.source_entity_id!r}, "
-                f"not to {sorted(allowed)!r}",
-            )
+        is_bootstrap_org_outcome = (
+            allow_org_outcome
+            and ob.obligation_kind == "outcome"
+            and ob.source_entity_id == "doc:org_charter"
+        )
+        if not is_bootstrap_org_outcome:
+            allowed = {str(x) for x in expected_entity_ids if x}
+            if ob.source_entity_id is not None and ob.source_entity_id not in allowed:
+                return None, CompiledToolAction.reject(
+                    ERR_INVALID_ARGUMENTS,
+                    f"Obligation {ob_id!r} is linked to {ob.source_entity_id!r}, "
+                    f"not to {sorted(allowed)!r}",
+                )
     return (
         ObligationWrite(
             obligation_id=ob.obligation_id,
@@ -249,6 +276,7 @@ def compile_optional_obligation_closure(
 
 __all__ = [
     "LITERAL_NULL_SENTINELS",
+    "OPTIONAL_LITERAL_SENTINEL_ONLY_FIELDS",
     "OPTIONAL_REF_ID_FIELDS",
     "check_literal_null_sentinel",
     "compile_optional_obligation_closure",

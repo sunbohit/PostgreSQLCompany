@@ -55,6 +55,11 @@ MCP_ERR_CAPACITY = -32029
 MCP_ERR_INFRA = -32053
 
 
+_MCP_EXPLORATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {"env_list_records", "env_list_obligations", "env_lookup_directory"}
+)
+
+
 def _map_gym_error_to_jsonrpc(exc: GymProtocolError) -> int:
     if exc.error_code == "UNSUPPORTED_STEP_MODE":
         return MCP_ERR_UNSUPPORTED_STEP_MODE
@@ -290,7 +295,12 @@ class MCPToolGateway:
             return _jsonrpc_result(req_id, {}), sess.session_id, 200
 
         if method == "tools/list":
-            tools: list[dict[str, Any]] = list(_LIFECYCLE_TOOL_SPECS)
+            enable_ret = self._manager.config.enable_retrieval_tools
+            tools: list[dict[str, Any]] = [
+                t
+                for t in _LIFECYCLE_TOOL_SPECS
+                if enable_ret or t["name"] not in _MCP_EXPLORATION_TOOL_NAMES
+            ]
             ep_id = params.get("episode_id") or sess.current_episode_id
             if isinstance(ep_id, str) and ep_id:
                 for spec in self._manager.get_active_visible_tools(ep_id):

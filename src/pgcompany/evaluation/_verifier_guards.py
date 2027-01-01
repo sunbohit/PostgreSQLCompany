@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from pgcompany.contracts.hashing import canonical_json_bytes
 from pgcompany.contracts.tools import SPOOFABLE_SYSTEM_ARG_KEYS
@@ -148,6 +148,32 @@ _PROBE_TARGET_ID_KEYS: frozenset[str] = frozenset(
     }
 )
 _READ_PROBE_CANONICAL_TOOLS: frozenset[str] = frozenset({"read_record", "read_record_page"})
+NON_EVIDENCE_DIRECTORY_TOOLS: frozenset[str] = frozenset(
+    {"list_records", "list_obligations", "lookup_directory"}
+)
+
+
+def collect_directory_only_entity_refs(state: SessionStateSnapshot) -> set[str]:
+    """Collect entity IDs surfaced strictly by directory listing tools (TC-28 P2-2)."""
+    refs: set[str] = set()
+    for turn in state.turns:
+        receipt = turn.tool_receipt
+        if receipt is None or receipt.status not in ("committed", "scheduled"):
+            continue
+        if receipt.canonical_tool_name not in NON_EVIDENCE_DIRECTORY_TOOLS:
+            continue
+        res = receipt.result
+        for raw_rec in res.get("records") or ():
+            if isinstance(raw_rec, Mapping):
+                eid = raw_rec.get("entity_id")
+                if isinstance(eid, str) and eid:
+                    refs.add(eid)
+        for raw_ob in res.get("obligations") or ():
+            if isinstance(raw_ob, Mapping):
+                src_eid = raw_ob.get("source_entity_id")
+                if isinstance(src_eid, str) and src_eid:
+                    refs.add(src_eid)
+    return refs
 
 
 def _normalize_arg_key(key: str) -> str:

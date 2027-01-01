@@ -364,9 +364,12 @@ def list_actor_obligations_merged(
             """
             SELECT obligation_id
               FROM branch_obligations
-             WHERE slot_id = %s AND branch_id = %s AND company_id = %s
+             WHERE slot_id = %s
+               AND branch_id = %s
+               AND company_id = %s
+               AND updated_commit_seq <= %s
             """,
-            (slot_id, bid, company_id),
+            (slot_id, bid, company_id, snapshot_seq),
         )
         overridden_ids = {str(r[0]) for r in cur.fetchall()}
 
@@ -379,6 +382,7 @@ def list_actor_obligations_merged(
              WHERE bo.slot_id = %s
                AND bo.branch_id = %s
                AND bo.company_id = %s
+               AND bo.updated_commit_seq <= %s
                AND (bo.owner_id = %s OR bo.requester_id = %s)
                AND (
                    NOT EXISTS (
@@ -415,6 +419,7 @@ def list_actor_obligations_merged(
                 slot_id,
                 bid,
                 company_id,
+                snapshot_seq,
                 principal_id,
                 principal_id,
                 snapshot_seq,

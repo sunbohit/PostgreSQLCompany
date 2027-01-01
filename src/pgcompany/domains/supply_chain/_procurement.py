@@ -437,6 +437,7 @@ def compile_approve_purchase_order(
         ctx,
         eff_raw_ob,
         expected_entity_ids=(rfq_id, quote_id, po_id),
+        allow_org_outcome=True,
         missing_error_code=ERR_RESOURCE_UNAVAILABLE,
         terminal_error_code=ERR_IMMUTABLE_ENTITY,
         field_name=eff_ob_field,

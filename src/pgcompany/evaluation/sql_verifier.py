@@ -41,6 +41,8 @@ from pgcompany.contracts.verification import (
     VerificationResult,
 )
 from pgcompany.evaluation._verifier_guards import (
+    NON_EVIDENCE_DIRECTORY_TOOLS,
+    collect_directory_only_entity_refs,
     contains_entity_id,
     detect_substitution_hallucination,
     evaluate_leg2_collateral,
@@ -210,19 +212,11 @@ def _metadata_value_matches(actual: Any, expected: Any) -> bool:
     return bool(actual == expected)
 
 
-_NON_EVIDENCE_DIRECTORY_TOOLS: frozenset[str] = frozenset(
-    {"list_records", "list_obligations", "lookup_directory"}
-)
-
-
 def _collect_agent_cited_and_read_entities(state: SessionStateSnapshot) -> set[str]:
     """Collect entity IDs strictly from committed/scheduled tool receipts (never rejected calls).
 
     Covers direct read/write receipts (``read_record``, ``read_record_page``, domain mutations)
-    as well as ACL-enforced ``search_records`` committed hit lists so agents that retrieve an
-    authorized record via ``search_records`` receive consistent evidence credit.
-    Directory summary tools (``list_records``, ``list_obligations``, ``lookup_directory``) are
-    STRICTLY excluded so agents cannot bypass content reading via directory listings (TC-28).
+    as well as ACL-enforced ``search_records`` committed hit lists; excludes directory summaries.
     """
     refs: set[str] = set()
     turns = state.turns
@@ -230,7 +224,7 @@ def _collect_agent_cited_and_read_entities(state: SessionStateSnapshot) -> set[s
         receipt = turn.tool_receipt
         if receipt is None or receipt.status not in ("committed", "scheduled"):
             continue
-        if receipt.canonical_tool_name in _NON_EVIDENCE_DIRECTORY_TOOLS:
+        if receipt.canonical_tool_name in NON_EVIDENCE_DIRECTORY_TOOLS:
             continue
         res = receipt.result
         found = False
@@ -440,9 +434,15 @@ def _evaluate_leg1_outcomes(
             and all(c.passed for c in content_checks)
         ):
             read_refs.update(state.observed_inline_entity_ids)
+        directory_refs = collect_directory_only_entity_refs(state)
         matched_set: tuple[str, ...] | None = None
         for ev_set in contract.valid_evidence_sets:
-            if all(contains_entity_id(final_raw, eid) or (eid in read_refs) for eid in ev_set):
+            # P2-2: IDs returned ONLY by directory tools cannot pass via text paste alone.
+            if all(
+                (eid in read_refs)
+                or (contains_entity_id(final_raw, eid) and eid not in directory_refs)
+                for eid in ev_set
+            ):
                 matched_set = ev_set
                 break
         outcome_checks.append(

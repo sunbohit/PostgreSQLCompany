@@ -871,3 +871,195 @@ def test_tc28_a4_tool_shell_randomizer_zero_collisions_for_new_exploration_tools
                     translated, ignored = bundle.profile.translate_arguments(sh, sample_exposed)
                     assert ignored == ()
                     assert set(translated.keys()) == orig_keys
+
+
+def test_tc28_hardening_p1_1_org_outcome_p1_4_all_11_id_fields_and_p2_3_descriptions() -> None:
+    """Hardening unit regressions:
+    - P1-1: approve_purchase_order closes OutcomeBootstrapSpec (outcome + doc:org_charter)
+      while STILL rejecting unrelated task obligations (task + rfq:small).
+    - P1-4: All 11 newly covered optional ID/hash/assignee fields reject literal 'none' with
+      ERR_INVALID_ARGUMENTS (never creating literal entity 'none'!), and empty '' normalizes
+      cleanly on assignee / binary_sha256 / issue_id / etc.
+    - P2-3: list_obligations & lookup_directory tool descriptions clarify default behaviors."""
+    cid = uuid.uuid4()
+    alice = ActorIdentity(
+        company_id=cid,
+        actor_id="actor:a",
+        actor_kind="internal",
+        display_name="Alice",
+        role_title="VP Ops",
+        timezone="UTC",
+        profile={"capabilities": ["procurement_approver"]},
+    )
+    ctx = _FakeCtx(
+        actor=alice,
+        company_id=cid,
+        recipients={
+            "actor:b": RecipientResolution(
+                "resolved", "actor:b", RecipientCandidate("actor:b", "actor", "Bob", "internal")
+            )
+        },
+        obligations={
+            "ob:outcome_01": ObligationSnapshot(
+                "ob:outcome_01",
+                "actor:a",
+                "actor:b",
+                "doc:org_charter",
+                "outcome",
+                "open",
+                T0,
+                "po",
+                None,
+                None,
+            ),
+            "ob:unrelated_task": ObligationSnapshot(
+                "ob:unrelated_task",
+                "actor:a",
+                "actor:b",
+                "rfq:small",
+                "task",
+                "open",
+                T0,
+                "po",
+                None,
+                None,
+            ),
+        },
+        heads={
+            "rfq:1": AuthorizedEntityHead(
+                "rfq:1",
+                1,
+                "rfq",
+                None,
+                "",
+                "RFQ 1",
+                "Spec",
+                {"status": "open", "budget_cap_usd": 50_000.0},
+                (1, 10),
+                "a" * 64,
+                T0,
+                None,
+                "actor:b",
+            ),
+            "quote:1": AuthorizedEntityHead(
+                "quote:1",
+                1,
+                "vendor_quote",
+                "rfq:1",
+                "RFQ 1",
+                "Quote 1",
+                "Bid",
+                {
+                    "rfq_id": "rfq:1",
+                    "vendor_actor_id": "actor:b",
+                    "quoted_amount_usd": 25_000.0,
+                    "status": "submitted",
+                },
+                (1, 10),
+                "b" * 64,
+                T0,
+                None,
+                "actor:b",
+            ),
+        },
+    )
+
+    sc = SupplyChainPack()
+    ok_org = sc.compile_tool(
+        ctx,
+        "approve_purchase_order",
+        {
+            "po_id": "po:org1",
+            "rfq_id": "rfq:1",
+            "quote_id": "quote:1",
+            "approved_amount_usd": 20_000.0,
+            "rationale": "Closes startup outcome",
+            "close_obligation_id": "ob:outcome_01",
+        },
+    )
+    assert ok_org.kind == "command" and ok_org.command is not None
+    assert ok_org.command.obligation_writes[0].obligation_id == "ob:outcome_01"
+
+    rej_unrel = sc.compile_tool(
+        ctx,
+        "approve_purchase_order",
+        {
+            "po_id": "po:org2",
+            "rfq_id": "rfq:1",
+            "quote_id": "quote:1",
+            "approved_amount_usd": 20_000.0,
+            "rationale": "Wrong task link",
+            "close_obligation_id": "ob:unrelated_task",
+        },
+    )
+    assert rej_unrel.kind == "rejected" and rej_unrel.error_code == ERR_INVALID_ARGUMENTS
+
+    # P1-4: Literal 'none' rejected on message_id, issue_id, assignee, binary_sha256, etc.!
+    kc = KnowledgeCollabPack()
+    se = SoftwareEngPack()
+
+    rej_msg_none = kc.compile_tool(
+        ctx,
+        "send_message",
+        {"recipients": ["actor:b"], "body": "Hi", "message_id": "none"},
+    )
+    assert rej_msg_none.kind == "rejected" and rej_msg_none.error_code == ERR_INVALID_ARGUMENTS
+    assert "Omit 'message_id' or pass JSON null" in rej_msg_none.error_message
+
+    rej_issue_none = se.compile_tool(
+        ctx, "create_issue", {"title": "Bug", "body": "Body", "issue_id": "none"}
+    )
+    assert rej_issue_none.kind == "rejected" and rej_issue_none.error_code == ERR_INVALID_ARGUMENTS
+    assert "Omit 'issue_id' or pass JSON null" in rej_issue_none.error_message
+
+    rej_assignee_none = se.compile_tool(
+        ctx, "create_issue", {"title": "Bug", "body": "Body", "assignee": "none"}
+    )
+    assert rej_assignee_none.kind == "rejected"
+    assert rej_assignee_none.error_code == ERR_INVALID_ARGUMENTS
+    assert "Omit 'assignee' or pass JSON null" in rej_assignee_none.error_message
+
+    # Empty '' normalizes cleanly on assignee, issue_id, binary_sha256
+    ok_assignee_empty = se.compile_tool(
+        ctx, "create_issue", {"title": "Bug", "body": "Body", "assignee": "", "issue_id": " "}
+    )
+    assert ok_assignee_empty.kind == "command" and ok_assignee_empty.command is not None
+
+    ok_sha_empty = kc.compile_tool(
+        ctx,
+        "publish_document",
+        {"entity_id": "doc:clean_sha", "title": "T", "body": "B", "binary_sha256": ""},
+    )
+    assert ok_sha_empty.kind == "command" and ok_sha_empty.command is not None
+    assert ok_sha_empty.command.entity_writes[0].binary_sha256 is None
+
+    # All 11 newly covered fields reject literal 'null'/'none' cleanly when optional
+    for fld in (
+        "message_id",
+        "comment_id",
+        "meeting_id",
+        "minutes_entity_id",
+        "transcript_entity_id",
+        "venue_receipt_id",
+        "issue_id",
+        "review_id",
+        "shift_id",
+        "assignee",
+        "binary_sha256",
+    ):
+        _, err = normalize_optional_arguments({fld: "null"}, required_fields=())
+        assert err is not None and err.error_code == ERR_INVALID_ARGUMENTS
+
+    # P2-3: Clarifying tool descriptions present on both session & MCP schemas
+    lo_spec = next(
+        s for s in SESSION_RETRIEVAL_CANONICAL_TOOLS if s.canonical_name == "list_obligations"
+    )
+    ld_spec = next(
+        s for s in SESSION_RETRIEVAL_CANONICAL_TOOLS if s.canonical_name == "lookup_directory"
+    )
+    assert "state='all'" in lo_spec.default_shell.description
+    assert "Omit role_query and group_id" in ld_spec.default_shell.description
+    mcp_lo = next(t for t in LIFECYCLE_TOOL_SPECS if t["name"] == "env_list_obligations")
+    mcp_ld = next(t for t in LIFECYCLE_TOOL_SPECS if t["name"] == "env_lookup_directory")
+    assert "state='all'" in mcp_lo["description"]
+    assert "Omit role_query and group_id" in mcp_ld["description"]

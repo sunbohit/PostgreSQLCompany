@@ -111,7 +111,9 @@ class ManagedEpisode:
     created_mono: float
     last_activity_mono: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    max_steps: int = 32
     step_count: int = 0
+    side_channel_reads: int = 0
     closed: bool = False
     had_infra_error: bool = False
     last_infra_error: InfraErrorInfo | None = None
@@ -344,6 +346,7 @@ def open_episode_branch_sync(
         created_at_utc=datetime.now(UTC),
         created_mono=now_mono,
         last_activity_mono=now_mono,
+        max_steps=max_steps,
     )
     return ep, obs
 

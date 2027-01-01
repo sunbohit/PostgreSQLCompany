@@ -180,7 +180,11 @@ def _fetch_connected_actor_ids_merged(
     if iso is None:
         cur.execute(
             """
-            SELECT ev.actor_id, ev.metadata_json->'recipients'
+            SELECT ev.actor_id,
+                   ev.metadata_json->'recipients',
+                   ev.metadata_json->'attendees',
+                   ev.metadata_json->'participants',
+                   ev.metadata_json->>'vendor_actor_id'
               FROM entity_versions ev
              WHERE ev.company_id = %s
                AND ev.commit_seq <= %s
@@ -206,8 +210,12 @@ def _fetch_connected_actor_ids_merged(
                  WHERE bev.slot_id = %s AND bev.branch_id = %s AND bev.company_id = %s
                    AND bev.commit_seq <= %s AND bev.available_at <= %s
             )
-            SELECT actor_id, recipients FROM (
-                SELECT bev.actor_id, bev.metadata_json->'recipients' AS recipients
+            SELECT actor_id, recipients, attendees, participants, vendor_actor_id FROM (
+                SELECT bev.actor_id,
+                       bev.metadata_json->'recipients' AS recipients,
+                       bev.metadata_json->'attendees' AS attendees,
+                       bev.metadata_json->'participants' AS participants,
+                       bev.metadata_json->>'vendor_actor_id' AS vendor_actor_id
                   FROM branch_entity_versions bev
                  WHERE bev.slot_id = %s AND bev.branch_id = %s AND bev.company_id = %s
                    AND bev.commit_seq <= %s AND bev.available_at <= %s
@@ -219,7 +227,11 @@ def _fetch_connected_actor_ids_merged(
                    AND bev.is_deleted = FALSE
                    AND bev.acl_tokens && %s::int4[]
                 UNION ALL
-                SELECT ev.actor_id, ev.metadata_json->'recipients' AS recipients
+                SELECT ev.actor_id,
+                       ev.metadata_json->'recipients' AS recipients,
+                       ev.metadata_json->'attendees' AS attendees,
+                       ev.metadata_json->'participants' AS participants,
+                       ev.metadata_json->>'vendor_actor_id' AS vendor_actor_id
                   FROM entity_versions ev
                  WHERE ev.company_id = %s
                    AND ev.commit_seq <= %s AND ev.available_at <= %s
@@ -257,12 +269,15 @@ def _fetch_connected_actor_ids_merged(
                 tok_list,
             ),
         )
-    for aid, recips in cur.fetchall():
+    for aid, recips, attendees, participants, vendor_aid in cur.fetchall():
         connected.add(str(aid))
-        if isinstance(recips, list):
-            for rec in recips:
-                if isinstance(rec, str) and rec:
-                    connected.add(rec)
+        for raw_list in (recips, attendees, participants):
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if isinstance(item, str) and item:
+                        connected.add(item)
+        if isinstance(vendor_aid, str) and vendor_aid:
+            connected.add(vendor_aid)
 
     obs, _ = _exploration_reads.list_actor_obligations_merged(
         cur,
@@ -365,7 +380,6 @@ def lookup_directory_merged(
                     "display_name": str(gname),
                 }
             )
-    auth_group_by_id = {g["group_id"]: g for g in authorized_groups}
 
     connected_actor_ids = _fetch_connected_actor_ids_merged(
         cur,
@@ -383,6 +397,7 @@ def lookup_directory_merged(
         SELECT actor_id, actor_kind, display_name, role_title, timezone, profile_json, is_active
           FROM actors
          WHERE company_id = %s
+           AND actor_kind <> 'system'
          ORDER BY actor_id ASC
         """,
         (company_id,),
@@ -414,21 +429,33 @@ def lookup_directory_merged(
                 "is_active": active_at_slice,
             }
         )
-    visible_actor_by_id = {a["actor_id"]: a for a in visible_actors}
 
     target_group: dict[str, Any] | None = None
     scoped_actors = visible_actors
     if group_id is not None:
         gq = group_id.strip()
-        if gq in auth_group_by_id:
-            target_group = auth_group_by_id[gq]
+        gql = gq.lower()
+        exact_group = next(
+            (g for g in authorized_groups if g["group_id"].lower() == gql),
+            None,
+        )
+        if exact_group is not None:
+            target_group = exact_group
+        elif ":" in gq:
+            # Canonical namespaced group_id (e.g. 'team:secret') MUST match exact ID only;
+            # never fall back to substring matching that would hijack 'team:secret_public'!
+            return {"lookup_status": "not_found", "query": gq, "ambiguous": False}
         else:
-            gql = gq.lower()
-            matched_groups = [
-                g
-                for g in authorized_groups
-                if gql in g["group_id"].lower() or gql in g["display_name"].lower()
-            ]
+            exact_name_groups = [g for g in authorized_groups if g["display_name"].lower() == gql]
+            matched_groups = (
+                exact_name_groups
+                if len(exact_name_groups) == 1
+                else [
+                    g
+                    for g in authorized_groups
+                    if gql in g["group_id"].lower() or gql in g["display_name"].lower()
+                ]
+            )
             if len(matched_groups) >= 2:
                 candidates = [{"kind": "group", **g} for g in matched_groups]
                 return {
@@ -457,22 +484,29 @@ def lookup_directory_merged(
 
     if role_query is not None:
         rq = role_query.strip()
-        if rq in visible_actor_by_id and (
-            target_group is None or any(a["actor_id"] == rq for a in scoped_actors)
-        ):
+        rql = rq.lower()
+        exact_actor = next(
+            (a for a in scoped_actors if a["actor_id"].lower() == rql),
+            None,
+        )
+        if exact_actor is not None:
             return {
                 "lookup_status": "ok",
-                "actors": [visible_actor_by_id[rq]],
+                "actors": [exact_actor],
                 "groups": [target_group] if target_group is not None else [],
                 "ambiguous": False,
             }
-        if target_group is None and rq in auth_group_by_id:
-            grp = auth_group_by_id[rq]
+        exact_rq_group = (
+            next((g for g in authorized_groups if g["group_id"].lower() == rql), None)
+            if target_group is None
+            else None
+        )
+        if exact_rq_group is not None:
             mids = set(
                 _overlay_reads.fetch_group_actor_members_merged(
                     cur,
                     company_id=company_id,
-                    group_ids=(grp["group_id"],),
+                    group_ids=(exact_rq_group["group_id"],),
                     snapshot_seq=snapshot_seq,
                     as_of=as_of,
                     branch=iso,
@@ -481,11 +515,18 @@ def lookup_directory_merged(
             return {
                 "lookup_status": "ok",
                 "actors": [a for a in visible_actors if a["actor_id"] in mids],
-                "groups": [grp],
+                "groups": [exact_rq_group],
+                "ambiguous": False,
+            }
+        if ":" in rq:
+            # Canonical namespaced ID that did not match exactly MUST NOT prefix-hijack siblings!
+            return {
+                "lookup_status": "ok",
+                "actors": [],
+                "groups": [target_group] if target_group is not None else [],
                 "ambiguous": False,
             }
 
-        rql = rq.lower()
         matched_actors = [
             a
             for a in scoped_actors
@@ -505,11 +546,13 @@ def lookup_directory_merged(
             if target_group is None
             else []
         )
-        candidates = [
-            *({"kind": "actor", **a} for a in matched_actors),
-            *({"kind": "group", **g} for g in matched_groups),
-        ]
-        if len(candidates) >= 2:
+        # Disambiguate per entity kind (1 actor + 1 group is NOT ambiguous; >=2 actors OR >=2
+        # groups is ambiguous!).
+        if len(matched_actors) >= 2 or len(matched_groups) >= 2:
+            candidates = [
+                *({"kind": "actor", **a} for a in matched_actors),
+                *({"kind": "group", **g} for g in matched_groups),
+            ]
             return {
                 "lookup_status": "ambiguous",
                 "query": rq,

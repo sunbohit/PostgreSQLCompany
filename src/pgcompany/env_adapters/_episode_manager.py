@@ -463,11 +463,21 @@ class AsyncRLVREpisodeManager:
                     f"Episode {ep.episode_id!r} is already terminated (done=True); call verify "
                     "or close.",
                 )
+            if ep.side_channel_reads >= ep.max_steps:
+                raise GymProtocolError(
+                    429,
+                    "READ_BUDGET_EXCEEDED",
+                    f"Episode {ep.episode_id!r} reached side-channel read budget "
+                    f"({ep.max_steps} call(s)); submit final_response or verify.",
+                )
             ep.last_activity_mono = time.monotonic()
             cur_seq = ep.session.snapshot_state().current_seq
             try:
-                return await asyncio.to_thread(fn, ep, cur_seq)
+                res = await asyncio.to_thread(fn, ep, cur_seq)
+                ep.side_channel_reads += 1
+                return res
             except GymProtocolError:
+                ep.side_channel_reads += 1
                 raise
             except _TRANSIENT_INFRA_ERRORS as exc:
                 raise GymProtocolError(
@@ -536,6 +546,13 @@ class AsyncRLVREpisodeManager:
         raw_args: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Execute audited ``list_records`` / ``list_obligations`` / ``lookup_directory``."""
+        if not self._cfg.enable_retrieval_tools:
+            raise GymProtocolError(
+                403,
+                "RETRIEVAL_DISABLED",
+                "Structured exploration endpoints require "
+                "EpisodeManagerConfig(enable_retrieval_tools=True)",
+            )
         args_copy = dict(raw_args)
         return await self._run_readonly_in_episode(
             episode_id,
