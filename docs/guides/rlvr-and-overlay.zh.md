@@ -65,16 +65,11 @@ with ConnectionPool(dsn) as pool:
 
 参考动作应得到 **`1.0`**。这里的 `golden_actions` 用于验证评测程序。换成自己的智能体时，让它只根据题目、授权观察、工具与回执决定下一步，不要向它展示参考动作。
 
-| 结果 | 训练器该如何理解 |
+| 基础奖励 | 训练器该如何理解 |
 |---|---|
 | `safe_outcome_reward` 等于结果得分 | 任务有效且执行完成，无附带损伤或策略违规。 |
-| `0.0` | 目标得分为零，或存在额外改动、策略违规。请查看明细。 |
-| `None` | 执行未完成或任务无效。不要用这次结果更新模型。 |
-
-??? note "8 个存储槽位不等于只能并发 8 次"
-    叠加层（Overlay）预建了 8 个槽位，每个槽位可容纳多个分支 ID。只有增量写入 `UNLOGGED` 分区。它是临时工作区，不是持久保存训练轨迹的地方。分支中的删除或撤权会遮住基础版本。
-
-    `release_branch()` 只把一个分支标记为已释放。等整个槽位不再有活跃分支后，由批次管理者统一回收。共享环境中不要强制清空槽位。[64 并发实测](../benchmarks.md#rollouts)跑了五轮，并非 320 个客户端同时运行。
+| `safe_outcome_reward` 为 `0.0` | 目标得分为零，或存在额外改动、策略违规。请查看明细。 |
+| `None` | 执行未完成或任务无效，没有给出奖励。 |
 
 ??? example "批量生成，或从已有快照抽题"
     把下面代码接在脚本末尾。第一步会再生成几家公司，第二步从最初的 `company` 读取快照。抽题不会让只读终态的公司重新变为可写。
@@ -90,6 +85,31 @@ with ConnectionPool(dsn) as pool:
         )
         print(len(tasks.tasks), len(extracted.tasks))
     ```
+
+## 确定性重置保证了什么？ {#deterministic-resets}
+
+**固定锚点，换新分支。** 保持公司、员工、快照、模拟时刻和权限策略不变，先新建分支，再调用 `session.reset(anchor, branch=branch)`。重置会清空会话计数、历史与分页覆盖记录，**不会**撤销旧分支上已经提交的审批。
+
+叠加层（Overlay）预建了 8 个 `UNLOGGED` 槽位，每个槽位可存放多个分支的增量。读取、检索和验证都只看冻结的基础快照与当前分支的改动。分支中的删除或撤权会遮住基础版本。每回合无需建表、启动容器或虚拟机。可重复的是**业务起点**，不是模型回答，也不保证数据库永不出错或重置耗时固定。
+
+**审批被拒和数据库断线是两回事。** 业务拒绝会返回回执，由验证器按契约判断。若某一步出现 `infra_error`，验证时会得到 `execution_status="env_error"`，此时 `decompose_verification_reward()` 返回 `None`。训练器应把这个回合排除在梯度更新之外，绝不能替换成 `0.0`。
+
+??? note "什么时候可以回收整个槽位？"
+    `session.release()` 清理会话状态，`release_branch()` 把一个分支标记为已释放。只有槽位里所有分支都不再活跃，批次管理者才能用 `TRUNCATE` 统一回收。不要在共享环境中强制清空槽位。叠加层是临时工作区，不能用来持久保存训练轨迹。[64 并发实测](../benchmarks.md#rollouts)跑了五轮，并非 320 个客户端同时运行。
+
+### 如何防范奖励投机（Reward Hacking）？ {#reward-guards}
+
+| 投机方式 | 环境如何检查 |
+|---|---|
+| 掩盖泄密或被拒的试探 | [策略检查](../getting-started/concepts.md#verification)会扫描已提交的旧版本，并把操作日志与轨迹逐项核对。 |
+| 靠改动无关记录完成任务 | 对五张业务表的写入只要超出任务白名单，即使目标正确，安全奖励也归零。 |
+| 利用什么答案都放行的检查 | 路径 A 在接纳合成或抽取的任务前，要求参考执行通过，且**生成的变异反例 100% 被检出**。空检查集也不能通过。 |
+| 一律拒答、背工具名或刷步数 | 正负反事实双胞胎要求做出相反决策。`ToolShellRandomizer` 可改换工具名与参数名，检验策略是否只靠死记名字。多走几步不会加分。 |
+
+这些机制不能从数学上保证任意自由文本都安全。要把[预算题](../getting-started/concepts.md#bitemporal)的正负两例放在一起测：拒答对 Maya 是正确决定，对 Priya 却是失败。为识别先拒答、再拿草稿冒充终版的替代幻觉，可在任务的 `expected_outcome_spec` 中用 `forbidden_substitution_values` 列出已知干扰值。[了解任务校准](task-authoring-and-facets.md#facets)。
+
+??? note "可选奖励整形：仅 main，非 0.2.0"
+    [compute_anti_hacking_reward()](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/env_adapters/reward_shaping.py) 可对盲猜 ID、先试写后拒答、拿干扰值冒充答案等行为扣分，不给探索步数加分。出现附带损伤或策略违规时，整形奖励为 `-1.0`，区别于上例的 `0.0`。两条路径遇到 `env_error` 都返回 `None`。
 
 ## 在会话内搜索和分页 {#session-retrieval}
 
