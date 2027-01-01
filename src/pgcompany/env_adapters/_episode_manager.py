@@ -23,6 +23,7 @@ from pgcompany.contracts.trajectory import InfraErrorInfo
 from pgcompany.contracts.verification import TaskContract, VerificationResult
 from pgcompany.domains import build_default_registry
 from pgcompany.env_adapters import _gym_serializers as _gs
+from pgcompany.env_adapters import _slot_pool as _sp
 from pgcompany.env_adapters._export_validators import QualityFacets, TrajectoryArtifact
 from pgcompany.env_adapters._gym_serializers import (
     TRANSIENT_INFRA_ERRORS as _TRANSIENT_INFRA_ERRORS,
@@ -34,22 +35,7 @@ from pgcompany.env_adapters._gym_serializers import (
     serialize_tool_spec,
 )
 from pgcompany.env_adapters._slot_pool import ManagedEpisode as _ManagedEpisode
-from pgcompany.env_adapters._slot_pool import (
-    OverlaySlotPool,
-    build_episode_artifact,
-    build_manifest_sync,
-    build_pool_conn_factory,
-    build_state_from_episode,
-    build_tombstone_from_episode,
-    list_public_tasks_verified_sync,
-    open_episode_branch_sync,
-    record_pareto_observation,
-    resolve_verify_contract,
-    run_episode_exploration_sync,
-    run_episode_read_page_sync,
-    run_episode_search_sync,
-    verify_batch_db_splits_sync,
-)
+from pgcompany.env_adapters._slot_pool import OverlaySlotPool
 from pgcompany.env_adapters.shell_randomizer import RandomizedShellBundle
 from pgcompany.env_adapters.split_firewall import (
     BoundedParetoTracker,
@@ -96,7 +82,9 @@ class AsyncRLVREpisodeManager:
         self._shell_profile = shell_bundle.profile if shell_bundle is not None else shell_profile
         self._verifier = verifier or SQLTaskVerifier()
         self._retriever = retriever or PgHybridRetriever(allow_cache_write=False)
-        self._owned_pool, self._conn_factory = build_pool_conn_factory(dsn, conn_factory, self._cfg)
+        self._owned_pool, self._conn_factory = _sp.build_pool_conn_factory(
+            dsn, conn_factory, self._cfg
+        )
 
         self._mgr_lock = asyncio.Lock()
         self._episodes: dict[str, _ManagedEpisode] = {}
@@ -148,8 +136,16 @@ class AsyncRLVREpisodeManager:
                 allow_inline_contracts=self._cfg.allow_inline_contracts,
                 allow_reactive_sim=allow_reactive,
             )
+            catalog_entry = self._catalog.get(task_id) if task_id is not None else None
             eff_refresh, preloaded_turns = _gs.parse_reset_runtime_options(
-                payload, default_refresh_on_write=self._cfg.refresh_observation_on_write
+                payload,
+                default_refresh_on_write=self._cfg.refresh_observation_on_write,
+                allow_client_preloaded_context=(
+                    self._cfg.allow_client_preloaded_context or self._cfg.allow_inline_contracts
+                ),
+                catalog_preloaded_context_turns=(
+                    catalog_entry.preloaded_context_turns if catalog_entry is not None else ()
+                ),
             )
             raw_max_steps = payload.get("max_steps", self._cfg.max_steps_per_episode)
             if type(raw_max_steps) is not int or raw_max_steps < 1:
@@ -170,7 +166,7 @@ class AsyncRLVREpisodeManager:
             slot_id = await self._slots.acquire()
             episode_id = f"ep-{uuid.uuid4().hex[:16]}"
             ep, obs = await asyncio.to_thread(
-                open_episode_branch_sync,
+                _sp.open_episode_branch_sync,
                 self._conn_factory,
                 firewall=self._firewall,
                 registry=self._registry,
@@ -239,7 +235,7 @@ class AsyncRLVREpisodeManager:
         # Stage 2: Atomic DB split_tag check across ALL companies in ONE short read-only txn
         try:
             await asyncio.to_thread(
-                verify_batch_db_splits_sync, self._conn_factory, self._firewall, parsed_specs
+                _sp.verify_batch_db_splits_sync, self._conn_factory, self._firewall, parsed_specs
             )
         except (SplitProtectionError, GymProtocolError):
             raise
@@ -300,6 +296,11 @@ class AsyncRLVREpisodeManager:
         """Execute one agent action step on an active episode."""
         ep = await self._require_active_episode(episode_id)
         proposal = parse_action_proposal(raw_action)
+        _gs.validate_client_command_id(
+            proposal.command_id,
+            episode_id=ep.episode_id,
+            allow_client_command_id=self._cfg.allow_client_command_id,
+        )
 
         async with ep.lock:
             if ep.closed:
@@ -377,7 +378,7 @@ class AsyncRLVREpisodeManager:
         payload = _gs.build_env_error_verify_payload(
             episode_id=ep.episode_id, task_id=contract.task_id, infra_error=infra
         )
-        record_pareto_observation(
+        _sp.record_pareto_observation(
             self._pareto_tracker,
             ep,
             contract,
@@ -415,7 +416,7 @@ class AsyncRLVREpisodeManager:
             last_infra_error=ep.last_infra_error,
             expose_check_messages=self._cfg.expose_check_messages,
         )
-        record_pareto_observation(
+        _sp.record_pareto_observation(
             self._pareto_tracker,
             ep,
             contract,
@@ -442,7 +443,7 @@ class AsyncRLVREpisodeManager:
                     f"Episode {ep.episode_id!r} has already been closed.",
                 )
             ep.last_activity_mono = time.monotonic()
-            contract = resolve_verify_contract(
+            contract = _sp.resolve_verify_contract(
                 ep, task_id=task_id, catalog=self._catalog, firewall=self._firewall
             )
             return await self._verify_locked(ep, contract)
@@ -507,7 +508,7 @@ class AsyncRLVREpisodeManager:
         return await self._run_readonly_in_episode(
             episode_id,
             "Search",
-            lambda ep, seq: run_episode_search_sync(
+            lambda ep, seq: _sp.run_episode_search_sync(
                 self._conn_factory,
                 self._retriever,
                 episode_id=ep.episode_id,
@@ -530,7 +531,7 @@ class AsyncRLVREpisodeManager:
         return await self._run_readonly_in_episode(
             episode_id,
             "Read page",
-            lambda ep, seq: run_episode_read_page_sync(
+            lambda ep, seq: _sp.run_episode_read_page_sync(
                 self._conn_factory,
                 episode_id=ep.episode_id,
                 anchor=ep.anchor,
@@ -560,7 +561,7 @@ class AsyncRLVREpisodeManager:
         return await self._run_readonly_in_episode(
             episode_id,
             tool_name,
-            lambda ep, seq: run_episode_exploration_sync(
+            lambda ep, seq: _sp.run_episode_exploration_sync(
                 self._conn_factory,
                 tool_name=tool_name,
                 episode_id=ep.episode_id,
@@ -576,7 +577,7 @@ class AsyncRLVREpisodeManager:
         """List public task descriptors cross-checked live against DB ``split_tag``."""
         try:
             return await asyncio.to_thread(
-                list_public_tasks_verified_sync,
+                _sp.list_public_tasks_verified_sync,
                 self._conn_factory,
                 self._catalog,
                 self._firewall,
@@ -617,7 +618,7 @@ class AsyncRLVREpisodeManager:
                 return dict(tomb)
             raise GymProtocolError(404, "EPISODE_NOT_FOUND", f"Unknown episode_id {eid!r}")
         async with ep.lock:
-            return build_state_from_episode(ep)
+            return _sp.build_state_from_episode(ep)
 
     async def close(
         self,
@@ -640,7 +641,7 @@ class AsyncRLVREpisodeManager:
                     )
                 raise GymProtocolError(404, "EPISODE_NOT_FOUND", f"Unknown episode_id {eid!r}")
             del self._episodes[eid]
-            self._closed_tombstones[eid] = build_tombstone_from_episode(
+            self._closed_tombstones[eid] = _sp.build_tombstone_from_episode(
                 ep, current_seq=ep.anchor.snapshot_seq, reason=reason
             )
             while len(self._closed_tombstones) > _MAX_CLOSED_TOMBSTONES:
@@ -649,7 +650,7 @@ class AsyncRLVREpisodeManager:
         async with ep.lock:
             ep.closed = True
             st = ep.session.snapshot_state()
-            final_tombstone = build_tombstone_from_episode(
+            final_tombstone = _sp.build_tombstone_from_episode(
                 ep, current_seq=st.current_seq, reason=reason
             )
             await asyncio.to_thread(asyncio.run, ep.session.release())
@@ -726,7 +727,7 @@ class AsyncRLVREpisodeManager:
         contracts = _gs.resolve_manifest_contracts(self._catalog, self._firewall, task_ids)
         try:
             return await asyncio.to_thread(
-                build_manifest_sync,
+                _sp.build_manifest_sync,
                 self._conn_factory,
                 contracts=contracts,
                 firewall=self._firewall,
@@ -760,7 +761,7 @@ class AsyncRLVREpisodeManager:
                 raise GymProtocolError(
                     409, "EPISODE_NOT_VERIFIED", f"Call verify() before exporting {episode_id!r}"
                 )
-            return build_episode_artifact(
+            return _sp.build_episode_artifact(
                 session=ep.session,
                 episode_id=ep.episode_id,
                 task_id=ep.task_id,

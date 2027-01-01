@@ -21,10 +21,12 @@ from pgcompany.contracts.evidence import ReadCoverage, RecordPage
 from pgcompany.contracts.kernel import UnsupportedBranchError
 from pgcompany.contracts.observation import MemoryRevocationMode, ObservationEnvelope
 from pgcompany.contracts.reactive import (
+    REACTIVE_COMMAND_ID_PREFIX,
     PreloadedContextTurn,
     ReactiveResponder,
     ReactiveStepContext,
     RecordedReactiveEvent,
+    is_reserved_reactive_command_id,
 )
 from pgcompany.contracts.tools import (
     ActorIdentity,
@@ -484,6 +486,11 @@ class LocalEnvSession:
         if self._done:
             raise SessionStateError(
                 "EnvSession episode has already terminated (done=True); call reset() first"
+            )
+        if proposal.command_id is not None and is_reserved_reactive_command_id(proposal.command_id):
+            raise ValueError(
+                f"Agent command_id {proposal.command_id!r} cannot use reserved prefix "
+                f"{REACTIVE_COMMAND_ID_PREFIX!r}"
             )
         self._step_count += 1
         step_idx = self._step_count

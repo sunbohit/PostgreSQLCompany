@@ -111,8 +111,14 @@ class ActionProposal:
                 raise ValueError(
                     f"wait proposal requires valid wait_reason, got {self.wait_reason!r}"
                 )
-        if self.command_id is not None and not self.command_id.strip():
-            raise ValueError("ActionProposal.command_id must be None or non-empty")
+        if self.command_id is not None:
+            stripped_cid = self.command_id.strip()
+            if not stripped_cid:
+                raise ValueError("ActionProposal.command_id must be None or non-empty")
+            if stripped_cid.lower().startswith("env-react:"):
+                raise ValueError(
+                    "ActionProposal.command_id cannot use reserved reactive prefix 'env-react:'"
+                )
         if (
             self.token_ids is not None
             and self.logprobs is not None

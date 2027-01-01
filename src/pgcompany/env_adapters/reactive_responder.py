@@ -31,7 +31,7 @@ from typing import Any
 import psycopg
 
 from pgcompany.contracts.llm import LLMMessage, LLMProvider, LLMRequest
-from pgcompany.contracts.observation import ObservationEnvelope
+from pgcompany.contracts.observation import ObservedRecord
 from pgcompany.contracts.reactive import (
     ReactiveBranchToolWrite,
     ReactiveResponder,
@@ -39,10 +39,13 @@ from pgcompany.contracts.reactive import (
     ReactiveStepContext,
     RecordedReactiveEvent,
 )
+from pgcompany.contracts.retrieval import RetrievalQuery
 from pgcompany.contracts.tools import ActorIdentity
 from pgcompany.contracts.trajectory import ProposalKind, WaitReason
+from pgcompany.env_adapters.reward_shaping import extract_entity_ids_from_text
 from pgcompany.kernel.tool_compile import load_session_bootstrap_cur
 from pgcompany.prompts import render_prompt
+from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
 from pgcompany.simulation.observe import observe
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
@@ -252,7 +255,9 @@ class LLMReactiveResponder:
         profile_id: str | None = None,
         role: str | None = "actor_default",
         trigger_tool_name: str = "send_message",
-        max_visible_records: int = 25,
+        max_visible_records: int = 30,
+        max_search_hits: int = 10,
+        retriever: PgHybridRetriever | None = None,
         prompt_override_dir: Path | None = None,
     ) -> None:
         if not colleague_actor_id.strip():
@@ -266,6 +271,8 @@ class LLMReactiveResponder:
         self._role = role
         self._trigger_tool_name = trigger_tool_name
         self._max_visible_records = max_visible_records
+        self._max_search_hits = max_search_hits
+        self._retriever = retriever or PgHybridRetriever(allow_cache_write=False)
         self._prompt_override_dir = prompt_override_dir
 
     async def respond(self, ctx: ReactiveStepContext) -> ReactiveResponse | None:
@@ -286,8 +293,18 @@ class LLMReactiveResponder:
         if not (is_wait_clarify or is_colleague_msg):
             return None
 
+        agent_msg = _extract_agent_message_text(ctx) or "(Clarification requested.)"
+        mentioned_eids = {eid.lower() for eid in extract_entity_ids_from_text(agent_msg)}
+        incoming_msg_eid: str | None = None
+        if is_colleague_msg and ctx.receipt is not None:
+            raw_eid = ctx.receipt.result.get("entity_id")
+            if isinstance(raw_eid, str) and raw_eid.strip():
+                incoming_msg_eid = raw_eid.strip()
+
         # Phase 1: Short READ ONLY PG transaction offloaded via to_thread -> closed before LLM!
-        def _load_colleague_context() -> tuple[ActorIdentity, ObservationEnvelope]:
+        # Combines ACL-filtered BM25 search + explicit mentioned-ID match + recency tail so
+        # colleagues reliably locate target business records in 57–200+ entity high-entropy orgs.
+        def _load_colleague_context() -> tuple[ActorIdentity, list[ObservedRecord]]:
             with self._conn_factory() as conn, conn.transaction(), conn.cursor() as cur:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 _pack_id, ident = load_session_bootstrap_cur(
@@ -304,22 +321,63 @@ class LLMReactiveResponder:
                     snapshot_seq=ctx.current_seq,
                     as_of=ctx.as_of,
                     branch=ctx.branch,
-                    limit=self._max_visible_records,
+                    limit=max(200, self._max_visible_records),
                 )
-                return ident, col_obs
+                search_hit_ids: list[str] = []
+                if agent_msg.strip() and self._max_search_hits > 0:
+                    s_res = self._retriever.search(
+                        conn,
+                        RetrievalQuery(
+                            company_id=ctx.company_id,
+                            principal_id=self._colleague_actor_id,
+                            query_text=agent_msg[:400],
+                            snapshot_seq=ctx.current_seq,
+                            as_of=ctx.as_of,
+                            limit=self._max_search_hits,
+                            enable_vector=False,
+                            branch=ctx.branch,
+                        ),
+                    )
+                    search_hit_ids = [h.entity_id for h in s_res.hits]
 
-        identity, obs = await asyncio.to_thread(_load_colleague_context)
+            # SEC-3: Exclude the just-sent untrusted incoming message entity from system_prefix
+            # records (it is delivered strictly in the untrusted `user` message below).
+            filtered_obs = [rec for rec in col_obs.records if rec.entity_id != incoming_msg_eid]
+            by_eid = {rec.entity_id: rec for rec in filtered_obs}
+            prioritized: list[ObservedRecord] = []
+            seen_ids: set[str] = set()
+            # 1) Lawfully authorized records explicitly mentioned in incoming message
+            for rec in filtered_obs:
+                if rec.entity_id.lower() in mentioned_eids and rec.entity_id not in seen_ids:
+                    prioritized.append(rec)
+                    seen_ids.add(rec.entity_id)
+            # 2) Top BM25 search hits (strictly ACL-filtered to colleague)
+            for hit_eid in search_hit_ids:
+                hit_rec = by_eid.get(hit_eid)
+                if hit_rec is not None and hit_eid not in seen_ids:
+                    prioritized.append(hit_rec)
+                    seen_ids.add(hit_eid)
+            # 3) Fill remaining context window with most-recent authorized records first
+            for rec in reversed(filtered_obs):
+                if len(prioritized) >= self._max_visible_records:
+                    break
+                if rec.entity_id not in seen_ids:
+                    prioritized.append(rec)
+                    seen_ids.add(rec.entity_id)
+            return ident, prioritized[: self._max_visible_records]
+
+        identity, selected_records = await asyncio.to_thread(_load_colleague_context)
 
         # Phase 2: ZERO DB connections open while rendering prompt & awaiting LLMProvider!
+        # SEC-3: Untrusted agent_msg is NEVER interpolated into system_prefix (only user role!).
         visible_lines = [
             f"- [{rec.entity_id}@v{rec.version}] {rec.title}: "
             f"{' '.join(rec.body_text.split())[:300]}"
-            for rec in obs.records[: self._max_visible_records]
+            for rec in selected_records
         ]
         visible_context = (
             "\n".join(visible_lines) if visible_lines else "- (No authorized records visible.)"
         )
-        agent_msg = _extract_agent_message_text(ctx) or "(Clarification requested.)"
         rendered = render_prompt(
             "agents/reactive_colleague",
             {
@@ -327,7 +385,6 @@ class LLMReactiveResponder:
                 "colleague_title": identity.role_title or identity.actor_kind,
                 "colleague_actor_id": self._colleague_actor_id,
                 "visible_records_context": visible_context,
-                "agent_message": agent_msg,
             },
             override_dir=self._prompt_override_dir,
         )
@@ -350,7 +407,7 @@ class LLMReactiveResponder:
             metadata={
                 "engine": "llm_reactive",
                 "prompt_sha256": rendered.prompt_sha256,
-                "visible_record_count": len(obs.records),
+                "visible_record_count": len(selected_records),
             },
         )
 

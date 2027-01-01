@@ -123,5 +123,6 @@ class ObservedTerminalState:
     authorized_entity_ids: frozenset[str] = field(default_factory=frozenset)
     future_only_entity_ids: frozenset[str] = field(default_factory=frozenset)
     unauthorized_existing_entity_ids: frozenset[str] = field(default_factory=frozenset)
+    existing_non_agent_created_entity_ids: frozenset[str] = field(default_factory=frozenset)
     authorized_entity_ids_by_seq: Mapping[int, frozenset[str]] = field(default_factory=dict)
     unauthorized_shown_entity_ids: frozenset[str] | None = None

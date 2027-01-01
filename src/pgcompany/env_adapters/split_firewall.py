@@ -27,6 +27,7 @@ import psycopg
 
 from pgcompany.contracts.hashing import canonical_sha256
 from pgcompany.contracts.kernel import CompanyNotWritableError
+from pgcompany.contracts.reactive import PreloadedContextTurn
 from pgcompany.contracts.tools import ToolShellProfile
 from pgcompany.contracts.verification import (
     PairPolarity,
@@ -324,6 +325,7 @@ class RegisteredTaskEntry:
     contract: TaskContract
     domain_pack: str = ""
     failure_focus: str = ""
+    preloaded_context_turns: tuple[PreloadedContextTurn, ...] = ()
 
     def to_public_descriptor(self) -> dict[str, Any]:
         """Serialize ONLY agent-safe metadata (NEVER verifier answers or forbidden_leaks)."""
@@ -355,6 +357,7 @@ class TaskCatalog:
         *,
         domain_pack: str = "",
         failure_focus: str = "",
+        preloaded_context_turns: Sequence[PreloadedContextTurn] = (),
         overwrite: bool = False,
     ) -> None:
         with self._lock:
@@ -364,6 +367,7 @@ class TaskCatalog:
                 contract=contract,
                 domain_pack=domain_pack,
                 failure_focus=failure_focus,
+                preloaded_context_turns=tuple(preloaded_context_turns),
             )
 
     def register_many(
@@ -380,6 +384,7 @@ class TaskCatalog:
                         item.contract,
                         domain_pack=item.domain_pack,
                         failure_focus=item.failure_focus,
+                        preloaded_context_turns=item.preloaded_context_turns,
                         overwrite=overwrite,
                     )
                 else:

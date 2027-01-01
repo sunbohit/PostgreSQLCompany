@@ -25,6 +25,13 @@ from pgcompany.contracts.tools import ToolExecutionReceipt
 from pgcompany.contracts.trajectory import ActionProposal, TurnRecord
 
 REACTIVE_COMMAND_ID_PREFIX = "env-react:"
+MAX_PRELOADED_CONTEXT_TURNS = 16
+MAX_PRELOADED_TURN_CHARS = 4_000
+
+
+def is_reserved_reactive_command_id(command_id: str) -> bool:
+    """Return True if ``command_id`` uses the reserved ``env-react:`` environment namespace."""
+    return command_id.strip().lower().startswith(REACTIVE_COMMAND_ID_PREFIX)
 
 
 def make_reactive_command_id(session_id: str, step_index: int, action_index: int = 0) -> str:
@@ -56,6 +63,17 @@ class PreloadedContextTurn:
             raise ValueError("PreloadedContextTurn.user_message must be non-empty")
         if not self.assistant_reply.strip():
             raise ValueError("PreloadedContextTurn.assistant_reply must be non-empty")
+        if len(self.user_message) > MAX_PRELOADED_TURN_CHARS:
+            raise ValueError(
+                f"PreloadedContextTurn.user_message exceeds max length {MAX_PRELOADED_TURN_CHARS}"
+            )
+        if len(self.assistant_reply) > MAX_PRELOADED_TURN_CHARS:
+            raise ValueError(
+                "PreloadedContextTurn.assistant_reply exceeds max length "
+                f"{MAX_PRELOADED_TURN_CHARS}"
+            )
+        if len(self.turn_label) > 200:
+            raise ValueError("PreloadedContextTurn.turn_label exceeds max length 200")
 
     def format_content(self, index: int) -> str:
         header = self.turn_label.strip() or f"Prior Context Turn {index}"
@@ -202,6 +220,8 @@ class ReactiveResponder(Protocol):
 
 
 __all__ = [
+    "MAX_PRELOADED_CONTEXT_TURNS",
+    "MAX_PRELOADED_TURN_CHARS",
     "REACTIVE_COMMAND_ID_PREFIX",
     "PreloadedContextTurn",
     "ReactiveBranchToolWrite",
@@ -209,5 +229,6 @@ __all__ = [
     "ReactiveResponse",
     "ReactiveStepContext",
     "RecordedReactiveEvent",
+    "is_reserved_reactive_command_id",
     "make_reactive_command_id",
 ]

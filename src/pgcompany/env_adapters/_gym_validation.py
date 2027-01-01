@@ -6,7 +6,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from pgcompany.contracts.reactive import PreloadedContextTurn
+from pgcompany.contracts.reactive import (
+    MAX_PRELOADED_CONTEXT_TURNS,
+    PreloadedContextTurn,
+)
 from pgcompany.contracts.tools import parse_lossless_bool
 from pgcompany.contracts.verification import StepMode, TaskAnchor, TaskContract
 from pgcompany.env_adapters.split_firewall import (
@@ -52,8 +55,18 @@ def parse_reset_runtime_options(
     payload: Mapping[str, Any],
     *,
     default_refresh_on_write: bool,
+    allow_client_preloaded_context: bool = False,
+    catalog_preloaded_context_turns: Sequence[PreloadedContextTurn] = (),
 ) -> tuple[bool, tuple[PreloadedContextTurn, ...]]:
-    """Parse optional per-episode ``refresh_observation_on_write`` & ``preloaded_context_turns``."""
+    """Parse optional per-episode ``refresh_observation_on_write`` & ``preloaded_context_turns``.
+
+    Security (SEC-4):
+    - Hard-caps ``preloaded_context_turns`` at ``MAX_PRELOADED_CONTEXT_TURNS`` (16) and
+      ``MAX_PRELOADED_TURN_CHARS`` (4,000 chars per turn field) to prevent serialization DoS.
+    - When ``allow_client_preloaded_context=False``, rejects untrusted client-supplied
+      ``preloaded_context_turns`` with HTTP 403 while still honoring server-trusted turns
+      registered on ``TaskCatalog``.
+    """
     raw_ref = payload.get("refresh_observation_on_write")
     if raw_ref is None:
         eff_refresh = default_refresh_on_write
@@ -68,27 +81,45 @@ def parse_reset_runtime_options(
         eff_refresh = coerced_b
 
     raw_pre = payload.get("preloaded_context_turns")
+    if raw_pre is None:
+        return eff_refresh, tuple(catalog_preloaded_context_turns)
+    if not isinstance(raw_pre, list):
+        raise _proto_err(
+            400, "INVALID_REQUEST", "preloaded_context_turns must be a list of objects"
+        )
+    if not raw_pre:
+        return eff_refresh, tuple(catalog_preloaded_context_turns)
+    if not allow_client_preloaded_context:
+        raise _proto_err(
+            403,
+            "PRELOADED_CONTEXT_FORBIDDEN",
+            "Client-supplied preloaded_context_turns is disabled on this server "
+            "(register certified context turns server-side in TaskCatalog or enable "
+            "allow_client_preloaded_context=True).",
+        )
+    if len(raw_pre) > MAX_PRELOADED_CONTEXT_TURNS:
+        raise _proto_err(
+            400,
+            "INVALID_REQUEST",
+            f"preloaded_context_turns length ({len(raw_pre)}) exceeds max "
+            f"{MAX_PRELOADED_CONTEXT_TURNS}",
+        )
     preloaded: list[PreloadedContextTurn] = []
-    if raw_pre is not None:
-        if not isinstance(raw_pre, list):
+    for idx, item in enumerate(raw_pre):
+        if not isinstance(item, Mapping):
             raise _proto_err(
-                400, "INVALID_REQUEST", "preloaded_context_turns must be a list of objects"
+                400,
+                "INVALID_REQUEST",
+                f"preloaded_context_turns[{idx}] must be an object",
             )
-        for idx, item in enumerate(raw_pre):
-            if not isinstance(item, Mapping):
-                raise _proto_err(
-                    400,
-                    "INVALID_REQUEST",
-                    f"preloaded_context_turns[{idx}] must be an object",
-                )
-            try:
-                preloaded.append(PreloadedContextTurn.from_dict(item))
-            except (KeyError, ValueError) as exc:
-                raise _proto_err(
-                    400,
-                    "INVALID_REQUEST",
-                    f"Invalid preloaded_context_turns[{idx}]: {exc}",
-                ) from exc
+        try:
+            preloaded.append(PreloadedContextTurn.from_dict(item))
+        except (KeyError, ValueError) as exc:
+            raise _proto_err(
+                400,
+                "INVALID_REQUEST",
+                f"Invalid preloaded_context_turns[{idx}]: {exc}",
+            ) from exc
     return eff_refresh, tuple(preloaded)
 
 
@@ -165,10 +196,8 @@ def resolve_reset_spec(
             firewall=firewall,
             task_id=str(raw_c.get("task_id", "")),
         )
-        patched_c = dict(raw_c)
-        patched_c["anchor"] = anchor.to_dict()
-        contract = TaskContract.from_dict(patched_c)
-        return contract.anchor, contract, "", contract.task_id, auto_verify
+        contract = TaskContract.from_dict(raw_c)
+        return anchor, contract, "", contract.task_id, auto_verify
 
     if "anchor" in payload and payload["anchor"] is not None:
         raw_a = payload["anchor"]
@@ -253,10 +282,36 @@ def resolve_manifest_contracts(
     ]
 
 
+def validate_client_command_id(
+    command_id: str | None,
+    *,
+    episode_id: str,
+    allow_client_command_id: bool,
+) -> None:
+    """Enforce SEC-1 command_id isolation on OpenEnv/MCP ``step`` requests."""
+    if command_id is None:
+        return
+    if not allow_client_command_id:
+        raise _proto_err(
+            400,
+            "INVALID_REQUEST",
+            "Client-supplied command_id is disabled on this server (server owns "
+            "deterministic episode command_id generation).",
+        )
+    if not command_id.startswith(f"{episode_id}:") or command_id.startswith(f"{episode_id}:step-"):
+        raise _proto_err(
+            400,
+            "INVALID_REQUEST",
+            f"Client command_id must use namespace '{episode_id}:<client_key>' "
+            f"(excluding server-reserved '{episode_id}:step-').",
+        )
+
+
 __all__ = [
     "parse_reset_runtime_options",
     "resolve_manifest_contracts",
     "resolve_reset_spec",
     "validate_batch_reset_items",
+    "validate_client_command_id",
     "validate_step_mode",
 ]

@@ -23,7 +23,11 @@ from pgcompany.contracts.observation import (
     MemoryRevocationMode,
     ObservationEnvelope,
 )
-from pgcompany.contracts.reactive import PreloadedContextTurn, ReactiveResponder
+from pgcompany.contracts.reactive import (
+    PreloadedContextTurn,
+    ReactiveResponder,
+    is_reserved_reactive_command_id,
+)
 from pgcompany.contracts.retrieval import RetrievalResult
 from pgcompany.contracts.tools import ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import ActionProposal, InfraErrorInfo, StepOutcome, WaitReason
@@ -33,6 +37,7 @@ from pgcompany.env_adapters._gym_validation import (
     resolve_manifest_contracts,
     resolve_reset_spec,
     validate_batch_reset_items,
+    validate_client_command_id,
     validate_step_mode,
 )
 from pgcompany.env_adapters.split_firewall import (
@@ -93,6 +98,8 @@ class EpisodeManagerConfig:
     access_mode: ServiceAccessMode = "train_only"
     allow_eval_holdout: bool = False
     allow_inline_contracts: bool = False
+    allow_client_preloaded_context: bool = False
+    allow_client_command_id: bool = False
     max_active_episodes: int = 256
     max_steps_per_episode: int = 32
     episode_ttl_seconds: float = 300.0
@@ -273,8 +280,18 @@ def parse_action_proposal(raw: Mapping[str, Any]) -> ActionProposal:
         if not isinstance(args, Mapping):
             raise GymProtocolError(400, "INVALID_REQUEST", "tool_call arguments must be an object")
         cmd_id = raw.get("command_id")
-        if cmd_id is not None and (not isinstance(cmd_id, str) or not cmd_id.strip()):
-            raise GymProtocolError(400, "INVALID_REQUEST", "command_id must be a non-empty string")
+        if cmd_id is not None:
+            if not isinstance(cmd_id, str) or not cmd_id.strip():
+                raise GymProtocolError(
+                    400, "INVALID_REQUEST", "command_id must be a non-empty string"
+                )
+            if is_reserved_reactive_command_id(cmd_id):
+                raise GymProtocolError(
+                    400,
+                    "INVALID_REQUEST",
+                    "command_id cannot use reserved reactive prefix 'env-react:'",
+                )
+            cmd_id = cmd_id.strip()
         return ActionProposal.tool_call(
             tname.strip(),
             dict(args),
@@ -648,5 +665,6 @@ __all__ = [
     "serialize_tool_spec",
     "translate_reset_exception",
     "validate_batch_reset_items",
+    "validate_client_command_id",
     "validate_step_mode",
 ]

@@ -624,6 +624,8 @@ def fetch_branch_observed_terminal_state(
         ):
             future_only.add(eid)
     unauthorized_existing = (all_existing - authorized_eids) - session_written_eids
+    session_created_eids = {w.entity_id for w in committed_entity_writes if w.version == 1}
+    existing_non_agent_created = all_existing - session_created_eids
 
     cur.execute(
         """
@@ -691,6 +693,7 @@ def fetch_branch_observed_terminal_state(
         authorized_entity_ids=frozenset(authorized_eids),
         future_only_entity_ids=frozenset(future_only),
         unauthorized_existing_entity_ids=frozenset(unauthorized_existing),
+        existing_non_agent_created_entity_ids=frozenset(existing_non_agent_created),
         authorized_entity_ids_by_seq=authorized_eids_by_seq,
         unauthorized_shown_entity_ids=unauth_shown,
     )
