@@ -4,6 +4,44 @@ All notable changes to **PostgreSQLCompany** (`pgcompany`) are documented in thi
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2027-01-01
+
+Major RLVR curriculum, high-density world dynamics, multi-turn `reactive_sim`, and security hardening release completing **Phase M6 (5/5)** and closing all six live-benchmark root causes discovered across `v0.2.0` rollouts.
+
+### Added
+- **Multi-Turn Interactive `reactive_sim` Rollouts & Five-Bucket Overlay Breakdown**:
+  - Added pure-contract `ReactiveResponder` protocol, `PreloadedContextTurn` (Backward-Context preloading with hard DoS caps of `16` turns / `4,000` chars per field), `ReactiveBranchToolWrite`, `RecordedReactiveEvent`, `compute_turn_loss_mask()` (marking all system, initial-observation, preloaded, receipt, and colleague/environment turns `loss_mask=False`), and isolated `env-react:<session_id>:t<n>` command namespace in `pgcompany.contracts.reactive`.
+  - Wired thin `R6`-clean hooks in `LocalEnvSession` running responders natively on the main event loop (offloading short blocking PostgreSQL calls via `asyncio.to_thread()` with strict `Zero-DB-During-LLM` enforcement and `LLMError` / `INFRA_EXCEPTIONS` routing to `execution_status="env_error", reward=None`).
+  - Shipped three responders in `pgcompany.env_adapters.reactive_responder`: `$0` deterministic `ScriptedReactiveResponder` (clarification, ACL-gated colleague refusal via live `observe()`, and concurrent branch `v1 -> v2` conflict injection with committed-receipt gating), `LLMReactiveResponder` (high-entropy BM25 + mentioned-ID + recency colleague retrieval over `PgHybridRetriever` and packaged `prompts/agents/reactive_colleague.md`), and deterministic `ReplayReactiveResponder` for exact prefix replay up to `prefix_end_step`.
+  - Separated `SQLTaskVerifier` / `_overlay_verify.py` Leg-1 terminal state (`max(session_seqs, reactive_seqs)`) from Leg-2 Agent-only collateral attribution (`<session_id>:`), and added per-frontier `authorized_entity_ids_by_seq` + `existing_non_agent_created_entity_ids` for exact historical Leg-3c/3d checks across dynamic ACL grants and revocations.
+  - Added opt-in `step_mode="reactive_sim"`, `refresh_observation_on_write=False` fast training mode, and server-trusted `TaskCatalog(..., preloaded_context_turns=...)` across OpenEnv HTTP/WS and MCP (`env_reset`/`env_wait`), plus `benchmarks/bench_overlay_rollout.py --breakdown` five-bucket latency cards with host disclosure.
+- **High-Entropy Path A Synthesis, Anti-Hacking Reward Shaping, Trajectory Sanitization & Zero-DDL Prefix-Replay Step-DPO**:
+  - Added `entropy_profile="rlvr_high_entropy"` to `ProceduralSynthesisConfig` (57–59 entities per company, core evidence placed outside both `observe()[:25]` and `render_observation_prompt(max_records=40)`, unguessable secret IDs, 6-section long documents requiring `read_record_page`, 3-hop cross-carrier chains, and cross-industry cognitive `W-NoClose` write tasks with 100% `TC-21` mutation kill rate).
+  - Added `compute_anti_hacking_reward()` / `audit_trajectory_anti_hacking()` (single-pass $V_i$ visibility tracking including mid-trajectory colleague replies, blind ID enumeration penalties & RFT exclusion, write-before-refusal / substitution-hallucination penalties, zero step-count bonuses, and `-1.0` Leg-2 collateral/policy vetoes), `contracts/sanitization.py` control-character stripping across RFT/DPO/RLVR exports & `release_approval`, and zero-DDL `OverlayStoreAdapter` Prefix-Replay Step-DPO export (`JSONL` + Zstd `Parquet`).
+- **Work-Burst High-Density World Evolution, Five Endogenous Business Shocks, Auto Memory & White-Box HTML Viewer**:
+  - Added `WorkBurstConfig` (duration pricing over real 3-pack text fields, `sim_event_queue` prefix-persisted daily burst caps surviving `resume=True`, `< 10m` `window_exhausted` stop), zero-DDL `+2~6h` `ExternalCallbackConfig` (with display-name & group recipient resolution), post-barrier `$0` `MemoryDistillationConfig`, and `[COOLDOWN NOTE]` delta-compatible hints.
+  - Added 5 `phase=0` kernel-audited `BusinessShockSchedule` scenarios (pre-commit cycle-checked active-internal departure reassignment + atomic ACL stripping & `suppressed_by_departure` queue cleanup, strict `(tighten_tok,)` dynamic group revocation, external scope-reversal `v1->v2->v3`, quota tightening, and 3-pack rich artifacts).
+  - Added zero-build, XSS-escaped, self-contained HTML `story_viewer.py` (`R11`-isolated from `evaluation/` and `task_cases`, displaying clean rejected/failed calls alongside `missed`, pure Layer 1–3 pathology flags including `PATHO-06`, full-set dual-actor ACL diffs, causal timelines, and rollout failure localization).
+
+### Fixed & Hardened
+- **Six Live `v0.2.0` Benchmark Root Causes (`fix(v020-telemetry)`)**:
+  - Dual-layer non-strict tool-schema defense: `llm/drivers/openai_chat.py` projects optional union scalar types (`["integer", "null"]`, etc.) to non-union scalar schemas when `not caps.supports_strict_tool_schema` (DashScope / Qwen / open backends), paired with strict lossless `parse_lossless_int/number/bool` deserialization across all DomainPacks, retrieval tools, OpenEnv, and MCP (still rejecting `"none"` / `"null"` / `"n/a"` / `"nil"`).
+  - Path-4 `evidence_graph` authoring strictly anchors `AskerInfoGapCard` to asker-visible mined subgraph entities instead of falling back to unrelated `observe()[0]`.
+  - Side-channel canary validation in `TC-22` authoring and `_pg_task_extractor.py` now screens full `observe()` payloads including `obligations` and `memories` (plus anti-spoiler checks on `OutcomeBootstrapSpec`).
+  - Refusal and anti-substitution guards (`evaluation/_refusal_guards.py`): strips Markdown (`**`/`*`/`` ` ``), handles `can't`/`couldn't` adverb gaps and natural business-artifact negative-existence refusals, and allows explicit refusals paired with clearly differentiated public contrasts.
+  - `PATHO-04` `true_blockage_rate` denominator now includes all non-routine obligations (`done_witnessed + active`) so healthy companies with completed outcomes are no longer falsely flagged.
+  - `actor_org_rules.md` explicitly forbids unsolicited `send_message` help-seeking in `frozen_company` evaluation mode, and `LocalEnvSession` / `LLMDecisionAdapter` support optional `wrap_up_hint_threshold` (`<= 2` steps).
+- **Red-Team Security Hardening (`SEC-1`–`SEC-5`)**:
+  - `SEC-1`: Three-layer rejection of reserved `env-react:` `command_id` values and default-off client `command_id` overrides (`allow_client_command_id=False`) in OpenEnv/MCP, blocking `CommandConflictError -> env_error / reward=None` reward-hacking.
+  - `SEC-2`: Removed terminal-state short-circuiting in `_is_entity_unauthorized_at_seq()` so dynamic ACL grants cannot launder earlier illegal read probes.
+  - `SEC-3`: Removed `{{agent_message}}` from `reactive_colleague.md` (adding Rule #5 Untrusted Input Isolation) and excluded incoming `send_message` entity IDs from `LLMReactiveResponder` visible records to prevent both direct and second-order prompt injection into `system_prefix` while preserving KV Prefix Cache.
+  - `SEC-4`: Enforced `preloaded_context_turns` caps (`<= 16` turns, `<= 4,000` chars) and default HTTP `403 PRELOADED_CONTEXT_FORBIDDEN` for untrusted client injection (`allow_client_preloaded_context=False`), while preserving inline-contract `content_sha256` validation on `step_mode` overrides.
+  - `SEC-5`: Tightened negative-existence refusal patterns to reject clean-check status reports (`"no errors/exceptions/issues/changes were found"`) and tightened `_POST_VALUE_NON_TARGET_RE` + conclusive-clause (`so`/`therefore`/`thus`/`hence`) blocking against substitution bypasses.
+  - Coalesced consecutive `env_returned` `user` turns during RFT export (`turns_to_openai_messages`) and enforced strict alternating user/assistant sequences for HuggingFace / `ms-swift` / `vLLM` chat templates.
+
+### Packaging & Quality Bar
+- Zero new database migrations (stable at `0001`–`0011`), zero `# type: ignore` across source, scripts, and tests (`R13-NO-TYPE-IGNORE`), `R1`–`R13` architecture checks passing with `0 errors, 0 warnings`, `14` packaged Markdown prompt assets verified in wheel smoke tests, and `584` automated tests (`365` offline unit + `201` live PostgreSQL 17 integration + `18` acceptance).
+
 ## [0.2.0] - 2027-01-01
 
 Major feature and resilience release delivering the complete **Evaluation, Reliability, Health & Enterprise Archive** platform alongside **End-to-End 429 AIMD Resilience**, **Dual-Side Structured Exploration Tools**, **Full Defensive Nullable Tool Schemas**, and **Deliverable Obligation Closures**.
@@ -81,6 +119,7 @@ First public beta release of **PostgreSQLCompany** (`pgcompany[core]`, `pgcompan
 - Strict dependency isolation verified in CI across `pgcompany[core]`, `pgcompany[env]`, and `pgcompany[llm]`; `pgcompany.env_adapters` imports cleanly without optional `pyarrow`.
 - `416` automated tests (`243` offline unit + `155` live PostgreSQL 17 integration + `18` acceptance), `mypy --strict` with `0 # type: ignore` across production/scripts/examples/benchmarks, `ruff` (including `S` security rules), `check_architecture.py` (`0 errors, 0 warnings`), and pinned `gitleaks` scanning.
 
+[0.3.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.3.0
 [0.2.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.2.0
 [0.1.1]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.1
 [0.1.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.0

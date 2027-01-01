@@ -95,8 +95,23 @@ The [benchmark](https://github.com/sunbohit/PostgreSQLCompany/blob/main/benchmar
 
 **Report the host.** Native PostgreSQL 17 on Linux and a client reaching Docker Desktop on Windows or macOS across a VM network boundary can have different round-trip costs. Report the host, client and database placement, pool size, concurrency and cache state before comparing throughput or latency.
 
-!!! note "Planned comparison, not measured here"
-    The script does **not** yet accept `--breakdown`. To compare with container-based environments, the proposed breakdown separates five costs: reset, write without refresh, write with a full observation refresh, BM25 search, and verification plus release.
+### Five-bucket latency breakdown (`--breakdown`) {#rollout-breakdown}
+
+```bash
+uv run python benchmarks/bench_overlay_rollout.py --breakdown --breakdown-iterations 10
+```
+
+Measured at [adf50b4](https://github.com/sunbohit/PostgreSQLCompany/commit/adf50b4) (`v0.3.0` baseline) on **Windows 11 (AMD64, 16 CPUs)** calling **PostgreSQL 17.12 (`17.12-1.pgdg13+1`) in Docker Desktop** over a VM network boundary (pool max `8`, `57` entities in `rlvr_high_entropy`, concurrency `1`):
+
+| Bucket | N | P50 (ms) | P95 (ms) | P99 (ms) | Mean (ms) |
+|---|---:|---:|---:|---:|---:|
+| `reset_branch_ms` | 10 | 33.22 | 55.53 | 55.53 | 35.32 |
+| `step_write_fast_ms` (`refresh=False`) | 10 | 36.27 | 42.82 | 42.82 | 35.94 |
+| `step_write_full_refresh_ms` (`refresh=True`) | 10 | 53.48 | 92.44 | 92.44 | 57.06 |
+| `step_search_bm25_ms` | 10 | 19.26 | 32.19 | 32.19 | 20.55 |
+| `verify_and_release_ms` | 10 | 35.58 | 53.25 | 53.25 | 38.85 |
+
+Integrity checks: `pg_class_delta=0`, `base_company_unchanged=True`, `max_idle_in_txn=0`, `final_overlay_rows=0`, batch slot recycle `truncate_slot_ms=344.94` (one-time batch cleanup, not per step). Disabling post-write observation refresh (`refresh_observation_on_write=False`) cuts single-step write P50 by **32%** on this host while keeping reads and SQL verification exact. Native Linux PostgreSQL 17 hosts without the Windows Docker Desktop VM hop typically show lower round-trip latencies.
 
 ## Company creation and forks {#forks}
 
@@ -131,4 +146,4 @@ The database runs used ParadeDB `0.28.4-pg17` and `pgvector` 0.8.7. Visible-set 
 
 ## Code verification {#test-inventory}
 
-At [01c0f51](https://github.com/sunbohit/PostgreSQLCompany/commit/01c0f51) (`v0.2.0` baseline), **543 tests passed**: [338 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353940) plus [187 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353849). [Run the local checks](reference/cli-and-config.md#local-ci).
+At [adf50b4](https://github.com/sunbohit/PostgreSQLCompany/commit/adf50b4) (`v0.3.0` baseline), **584 tests passed**: [365 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108815) plus [201 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108761). [Run the local checks](reference/cli-and-config.md#local-ci).

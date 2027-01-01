@@ -245,6 +245,7 @@ jobs:
               "agents/barrier_activation_turn",
               "agents/dialog_compaction",
               "agents/external_arrival_author",
+              "agents/reactive_colleague",
               "agents/role_work_profile",
               "evaluation/goal_driven_prompt_author",
               "evaluation/slot_rewrite_selector",

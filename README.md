@@ -41,7 +41,7 @@ Docker Compose can start ParadeDB locally.
 
 ## Run the demo without API keys
 
-After installation, run from the [v0.2.0 repository root](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.2.0) with Docker Compose v2:
+After installation, run from the [v0.3.0 repository root](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.3.0) with Docker Compose v2:
 
 ```bash
 docker compose up -d --wait
@@ -99,15 +99,17 @@ or send an unsolicited message. These are scripted checks, not model runs.
 
 ## Choose a version
 
-**[PyPI 0.2.0](https://pypi.org/project/pgcompany/0.2.0/)** includes the full library,
+**[PyPI 0.3.0](https://pypi.org/project/pgcompany/0.3.0/)** includes the full library,
 `pgcompany-create` / `pgcompany-db-upgrade` / `pgcompany-llm-probe` / `pgcompany-config-migrate`
-CLIs, packaged PostgreSQL 17 migrations, pooled OpenEnv/MCP rollouts, in-session retrieval and
+CLIs, packaged PostgreSQL 17 migrations, pooled OpenEnv/MCP rollouts (`frozen_company` and opt-in
+multi-turn `reactive_sim`), high-entropy RLVR synthesis, anti-hacking reward shaping, zero-DDL
+Prefix-Replay Step-DPO, Work-Burst shocks & white-box HTML story viewer, in-session retrieval and
 exploration tools, four-path task authoring, reliability scorecards, five-dimensional company
 health reports, safe archive import/export and 429 AIMD resilience.
-The wheel bundles migrations and prompt assets, not PostgreSQL, Compose files or demo scripts.
+The wheel bundles migrations and 14 prompt assets, not PostgreSQL, Compose files or demo scripts.
 
 **[Source: `main`](https://github.com/sunbohit/PostgreSQLCompany)** adds the Docker Compose files,
-demo scripts, acceptance suite, benchmark harnesses and upcoming changes beyond `0.2.0`.
+demo scripts, acceptance suite, benchmark harnesses and upcoming changes beyond `0.3.0`.
 
 <details>
 <summary>Use your own PostgreSQL instance or install from source</summary>
@@ -134,7 +136,7 @@ for company creation, snapshot options and live-model budget controls.
 
 ## Evaluate a policy
 
-This example uses the local Compose database and the public API in `0.2.0`.
+This example uses the local Compose database and the public API in `0.3.0`.
 It creates one synthetic company, generates six tasks and replays reference actions.
 Use a disposable database: the example keeps the company for inspection.
 
@@ -207,8 +209,14 @@ reject `eval_holdout`, including the company in the example above.
 Advance virtual time, let employees handle deadlines, and freeze the resulting state.
 Inspect the event history or replay what one employee could see at a particular time.
 
-### Evaluation, exploration and diagnostics in 0.2.0
+### Evaluation, exploration, multi-turn `reactive_sim` and diagnostics in 0.3.0
 
+- **Multi-turn interactive rollouts (`reactive_sim`).** Opt into live or scripted colleague
+  clarification, ACL-gated anti-social-engineering checks, concurrent branch `v1 -> v2`
+  version conflicts, Backward-Context preloading and exact prefix replay over OpenEnv or MCP.
+- **High-entropy RLVR curriculum & anti-hacking shaping.** Synthesize 57–59-entity companies
+  (`entropy_profile="rlvr_high_entropy"`), score with `compute_anti_hacking_reward()`, sanitize
+  trajectories and export zero-DDL Prefix-Replay Step-DPO pairs.
 - **Explore inside an episode.** `LocalEnvSession` defaults to business tools only.
   With `enable_retrieval_tools=True`, `search_records`, `read_record_page`,
   `list_records`, `list_obligations` and `lookup_directory` honor branch changes,
@@ -219,7 +227,8 @@ Inspect the event history or replay what one employee could see at a particular 
 - **Measure reliability.** `pass@k` asks whether any of k attempts succeeded;
   `pass^k` asks whether all did. Scorecards distinguish missing evidence from failure.
 - **Check the company itself.** The five-dimensional health report separates structure,
-  process, behavior, material quality and task supply. It gives no composite score.
+  process, behavior, material quality and task supply (no composite score), alongside
+  Work-Burst business shocks and a zero-build white-box HTML story viewer.
 
 ## Why PostgreSQL?
 

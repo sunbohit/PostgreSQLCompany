@@ -69,6 +69,7 @@ jobs:
               names = zf.namelist()
               assert "pgcompany/py.typed" in names
               assert "pgcompany/_migrations/env.py" in names
+              assert "pgcompany/prompts/agents/reactive_colleague.md" in names
               migs = [n for n in names if n.startswith("pgcompany/_migrations/versions/") and n.endswith(".py")]
               assert len(migs) >= 11
               for n in names:
@@ -100,6 +101,7 @@ jobs:
             "$SMOKE_DIR/venv/bin/pgcompany-config-migrate" --help >/dev/null
             "$SMOKE_DIR/venv/bin/pgcompany-llm-probe" --help >/dev/null
             "$SMOKE_DIR/venv/bin/pgcompany-create" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/python" -c "from pgcompany.prompts import load_prompt_template; tpl = load_prompt_template('agents/reactive_colleague'); assert 'Untrusted Input Isolation' in tpl.raw_markdown"
             printf 'import pgcompany\nfrom pgcompany.evaluation import SQLTaskVerifier\n_v: str = pgcompany.__version__\n' > "$SMOKE_DIR/consumer.py"
             "$SMOKE_DIR/venv/bin/mypy" --strict "$SMOKE_DIR/consumer.py"
           )

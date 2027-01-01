@@ -41,7 +41,7 @@ pip install pgcompany
 
 ## 运行演示，无需 API Key
 
-装好 Python 包后，在 [v0.2.0 仓库根目录](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.2.0)用 Docker Compose v2 运行：
+装好 Python 包后，在 [v0.3.0 仓库根目录](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.3.0)用 Docker Compose v2 运行：
 
 ```bash
 docker compose up -d --wait
@@ -99,14 +99,16 @@ uv run --extra dev pytest -q tests/acceptance/test_golden_tasks.py
 
 ## 选择版本
 
-**[PyPI 0.2.0](https://pypi.org/project/pgcompany/0.2.0/)** 包含完整 Python 库、
+**[PyPI 0.3.0](https://pypi.org/project/pgcompany/0.3.0/)** 包含完整 Python 库、
 `pgcompany-create` / `pgcompany-db-upgrade` / `pgcompany-llm-probe` / `pgcompany-config-migrate`
-命令行工具、随包 PostgreSQL 17 迁移脚本、池化 OpenEnv/MCP 分支回合、会话内检索与探索工具、
-四种评测任务生成路径、可靠性成绩单、五维公司体检、安全归档导入导出及 429 AIMD 韧性。
-wheel 自带迁移脚本与 Prompt 资产，不包含 PostgreSQL、Compose 文件或演示脚本。
+命令行工具、随包 PostgreSQL 17 迁移脚本、池化 OpenEnv/MCP 分支回合（`frozen_company` 及可选多轮
+`reactive_sim`）、高熵 RLVR 合成、反 Reward Hacking 整形、零 DDL Prefix-Replay Step-DPO、
+Work-Burst 业务冲击与零构建白盒 HTML 审阅器、会话内检索与探索工具、四种评测任务生成路径、
+可靠性成绩单、五维公司体检、安全归档导入导出及 429 AIMD 韧性。
+wheel 自带迁移脚本与 14 份 Prompt 资产，不包含 PostgreSQL、Compose 文件或演示脚本。
 
 **[源码版 `main`](https://github.com/sunbohit/PostgreSQLCompany)** 另含 Docker Compose 配置、
-演示脚本、验收套件、基准压测脚本以及 `0.2.0` 之后的最新进展。
+演示脚本、验收套件、基准压测脚本以及 `0.3.0` 之后的最新进展。
 
 <details>
 <summary>使用已有 PostgreSQL 实例，或从源码安装</summary>
@@ -133,7 +135,7 @@ uv run pgcompany-db-upgrade
 
 ## 评测一套策略
 
-下面的示例使用本地 Compose 数据库和 `0.2.0` 公开接口。
+下面的示例使用本地 Compose 数据库和 `0.3.0` 公开接口。
 它合成一家公司，生成六道题，再回放参考动作。
 请使用可丢弃的开发库：示例会保留这家公司，方便后续检查。
 
@@ -206,8 +208,12 @@ python benchmarks/cross_domain_model_diag.py --mode stub-suite
 推进虚拟时间，让员工在截止日期前处理任务，再冻结当前状态。
 既可以查看事件历史，也可以还原一位员工在指定时刻能看到的内容。
 
-### 0.2.0 评测、探索与诊断能力
+### 0.3.0 评测、探索、多轮 `reactive_sim` 与诊断能力
 
+- **多轮交互回合（`reactive_sim`）。** 可按需经 OpenEnv 或 MCP 启用脚本化/活模型同事澄清、
+  受实时 ACL 保护的防社工套话、隔离分支并发 `v1 -> v2` 版本冲突、Backward-Context 上下文预载与精确前缀回放。
+- **高熵 RLVR 合成与反投机整形。** 支持 57–59 实体高熵企业合成（`entropy_profile="rlvr_high_entropy"`）、
+  `compute_anti_hacking_reward()` 奖励整形、轨迹净化与零 DDL Prefix-Replay Step-DPO 导出。
 - **在会话中检索与探索。** `LocalEnvSession` 默认只提供业务工具。
   开启 `enable_retrieval_tools=True` 后，`search_records`、`read_record_page`、
   `list_records`、`list_obligations` 与 `lookup_directory`
@@ -218,7 +224,7 @@ python benchmarks/cross_domain_model_diag.py --mode stub-suite
 - **测量可靠性。** `pass@k` 问的是 k 次中是否至少成功一次；
   `pass^k` 问的是 k 次是否全部成功。成绩单区分证据不足与任务失败。
 - **检查模拟公司本身。** 五维体检分别报告组织结构、
-  过程因果、行为真实性、材料可用性和任务供给，不合成总分。
+  过程因果、行为真实性、材料可用性和任务供给（不合成总分），并内置 Work-Burst 业务冲击剧本与零构建白盒 HTML 故事审阅器。
 
 ## 为什么用 PostgreSQL？
 

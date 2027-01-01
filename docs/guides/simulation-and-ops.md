@@ -9,7 +9,7 @@ Start with a small company and two days of virtual time. Save the state, inspect
 
 ## Create a company {#create-company}
 
-Use [PyPI `0.2.0` or the source setup](../getting-started/quickstart.md#setup) with a local development database. `pgcompany-create` and the five-dimensional company health report are both included in `pgcompany>=0.2.0`.
+Use [PyPI `0.3.0` or the source setup](../getting-started/quickstart.md#setup) with a local development database. `pgcompany-create` and the five-dimensional company health report are included in `pgcompany>=0.2.0`, with Work-Burst shocks, auto memory distillation and the white-box HTML story viewer added in `0.3.0`.
 
 ```bash
 uv run pgcompany-create --mode simulate --actors 4 --days 2 --seed review --freeze-snapshot --json

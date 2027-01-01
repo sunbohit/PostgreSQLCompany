@@ -95,8 +95,23 @@ uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
 
 **复现时注明宿主环境。** Linux 原生 PostgreSQL 17 与 Windows 或 macOS 客户端跨虚拟机网络访问 Docker Desktop，单次往返开销可能不同。比较吞吐与延迟时，请一并报告宿主系统、客户端与数据库的部署位置、连接池上限、并发数和缓存状态。
 
-!!! note "计划中的对照，尚无分项实测"
-    当前脚本**还不支持** `--breakdown`。为便于与容器环境对照，计划分开测量五项：重置、写后不刷新、写后完整刷新观察、BM25 检索，以及验证与释放。
+### 五项延迟分项拆解（`--breakdown`） {#rollout-breakdown}
+
+```bash
+uv run python benchmarks/bench_overlay_rollout.py --breakdown --breakdown-iterations 10
+```
+
+以下数据在 [adf50b4](https://github.com/sunbohit/PostgreSQLCompany/commit/adf50b4)（`v0.3.0` 基线）上实测，宿主为 **Windows 11（AMD64，16 核）** 跨虚拟机网络访问 **Docker Desktop 中的 PostgreSQL 17.12（`17.12-1.pgdg13+1`）**（连接池上限 `8`、`rlvr_high_entropy` 共 `57` 个实体、并发 `1`）：
+
+| 分项 | 样本数 | P50 (ms) | P95 (ms) | P99 (ms) | 均值 (ms) |
+|---|---:|---:|---:|---:|---:|
+| `reset_branch_ms` | 10 | 33.22 | 55.53 | 55.53 | 35.32 |
+| `step_write_fast_ms`（`refresh=False`） | 10 | 36.27 | 42.82 | 42.82 | 35.94 |
+| `step_write_full_refresh_ms`（`refresh=True`） | 10 | 53.48 | 92.44 | 92.44 | 57.06 |
+| `step_search_bm25_ms` | 10 | 19.26 | 32.19 | 32.19 | 20.55 |
+| `verify_and_release_ms` | 10 | 35.58 | 53.25 | 53.25 | 38.85 |
+
+完整性校验：`pg_class_delta=0`、`base_company_unchanged=True`、`max_idle_in_txn=0`、`final_overlay_rows=0`，批次回收 `truncate_slot_ms=344.94`（一次性批量清理，并非单步开销）。关闭写后刷新观察（`refresh_observation_on_write=False`）在该宿主上将单步写入 P50 降低了 **32%**，同时保持后续读取与 SQL 验证完全准确。无虚拟机网络跳数的原生 Linux PostgreSQL 17 宿主通常具有更低的往返延迟。
 
 ## 创建公司与分叉 {#forks}
 
@@ -131,4 +146,4 @@ SQL 验证不需要模型裁判。真实模拟或推理仍可能产生费用。�
 
 ## 代码验证 {#test-inventory}
 
-在 [01c0f51](https://github.com/sunbohit/PostgreSQLCompany/commit/01c0f51)（`v0.2.0` 基线）上，**543 项测试通过**：[338 项离线单测](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353940)，以及 [187 项 PostgreSQL 集成测试和 18 项验收测试](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353849)。[在本地运行检查](reference/cli-and-config.md#local-ci)。
+在 [adf50b4](https://github.com/sunbohit/PostgreSQLCompany/commit/adf50b4)（`v0.3.0` 基线）上，**584 项测试通过**：[365 项离线单测](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108815)，以及 [201 项 PostgreSQL 集成测试和 18 项验收测试](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53123108761)。[在本地运行检查](reference/cli-and-config.md#local-ci)。
