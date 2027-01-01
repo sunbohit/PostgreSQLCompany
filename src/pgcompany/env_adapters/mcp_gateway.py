@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from pgcompany.contracts.tools import parse_lossless_bool, parse_lossless_int
 from pgcompany.env_adapters._episode_manager import (
     AsyncRLVREpisodeManager,
     GymProtocolError,
@@ -384,15 +385,23 @@ class MCPToolGateway:
                 if not isinstance(raw_q, str):
                     raise GymProtocolError(400, "INVALID_REQUEST", "query_text must be a string")
                 raw_limit = raw_args.get("limit")
-                eff_limit = 10 if raw_limit is None else raw_limit
-                if type(eff_limit) is not int:
-                    raise GymProtocolError(400, "INVALID_REQUEST", "limit must be an integer")
+                if raw_limit is None:
+                    eff_limit = 10
+                else:
+                    ok_lim, coerced_lim = parse_lossless_int(raw_limit)
+                    if not ok_lim or coerced_lim is None:
+                        raise GymProtocolError(400, "INVALID_REQUEST", "limit must be an integer")
+                    eff_limit = coerced_lim
                 raw_vec = raw_args.get("enable_vector")
-                eff_vec = False if raw_vec is None else raw_vec
-                if type(eff_vec) is not bool:
-                    raise GymProtocolError(
-                        400, "INVALID_REQUEST", "enable_vector must be a boolean"
-                    )
+                if raw_vec is None:
+                    eff_vec = False
+                else:
+                    ok_vec, coerced_vec = parse_lossless_bool(raw_vec)
+                    if not ok_vec or coerced_vec is None:
+                        raise GymProtocolError(
+                            400, "INVALID_REQUEST", "enable_vector must be a boolean"
+                        )
+                    eff_vec = coerced_vec
                 res = await self._manager.search_episode(
                     eid,
                     query_text=raw_q,

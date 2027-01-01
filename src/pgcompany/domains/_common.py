@@ -20,6 +20,9 @@ from pgcompany.contracts.tools import (
     CompiledToolAction,
     ToolCompileContext,
     ToolShellSpec,
+    parse_lossless_bool,
+    parse_lossless_int,
+    parse_lossless_number,
 )
 
 # Explicit whitelist of optional reference/identifier argument names across all 3 DomainPacks
@@ -144,15 +147,28 @@ def check_literal_null_sentinel(field_name: str, raw_value: Any) -> str | None:
     return None
 
 
+def _extract_schema_scalar_type(prop_schema: Mapping[str, Any]) -> str | None:
+    """Return ``'integer'``, ``'number'``, or ``'boolean'`` when a schema declares that scalar."""
+    raw_t = prop_schema.get("type")
+    if isinstance(raw_t, str) and raw_t in ("integer", "number", "boolean"):
+        return raw_t
+    if isinstance(raw_t, list):
+        non_null = [t for t in raw_t if t != "null"]
+        if len(non_null) == 1 and non_null[0] in ("integer", "number", "boolean"):
+            return str(non_null[0])
+    return None
+
+
 def normalize_optional_arguments(
     args: Mapping[str, Any],
     *,
     required_fields: Sequence[str] | frozenset[str] = (),
     extra_ref_id_fields: Sequence[str] | frozenset[str] = (),
+    parameters_schema: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], CompiledToolAction | None]:
     """Normalize nullable optional arguments & enforce exact optional ref-ID sentinel rules.
 
-    - Required fields are NEVER modified (missing/null/empty required values remain untouched
+    - Required fields are never dropped (missing/null/empty required values remain untouched
       so downstream required-argument checks fail identically).
     - Non-required fields with explicit JSON ``null`` (``None``) are omitted from the returned
       dict so every compiler treats ``{"field": null}`` identically to omitting ``"field"``.
@@ -160,18 +176,57 @@ def normalize_optional_arguments(
       * ``""`` / whitespace-only -> normalized to omitted (``None``);
       * Literal ``"none"`` / ``"null"`` / ``"n/a"`` / ``"nil"`` (case-insensitive) ->
         REJECTED with ``ERR_INVALID_ARGUMENTS`` (never silently swallowed).
+    - When ``parameters_schema`` is supplied, exact numeric strings (``"10"``, ``"12.5"``) and
+      exact boolean strings (``"true"``, ``"false"``) on integer/number/boolean properties are
+      losslessly deserialized to native Python scalars while literal null sentinels
+      (``"none"``/``"null"``/``"n/a"``/``"nil"``) and dirty strings remain strictly rejected.
     - Free-text fields (``title``, ``body``, ``note``, ``reason``, etc.) are NEVER touched by
       the ref-ID empty-string or literal-sentinel rule.
     """
     req_set = set(required_fields)
     ref_set = OPTIONAL_REF_ID_FIELDS | set(extra_ref_id_fields)
+    raw_props = (
+        parameters_schema.get("properties") if isinstance(parameters_schema, Mapping) else None
+    )
+    schema_scalars: dict[str, str] = {}
+    if isinstance(raw_props, Mapping):
+        for pname, pspec in raw_props.items():
+            if isinstance(pspec, Mapping):
+                st = _extract_schema_scalar_type(pspec)
+                if st is not None:
+                    schema_scalars[str(pname)] = st
+
     cleaned: dict[str, Any] = {}
 
     for key, val in args.items():
+        scalar_kind = schema_scalars.get(key)
         if key in req_set:
-            cleaned[key] = val
+            if scalar_kind is not None and isinstance(val, str):
+                ok, coerced = (
+                    parse_lossless_int(val)
+                    if scalar_kind == "integer"
+                    else parse_lossless_number(val)
+                    if scalar_kind == "number"
+                    else parse_lossless_bool(val)
+                )
+                cleaned[key] = coerced if ok else val
+            else:
+                cleaned[key] = val
             continue
         if val is None:
+            continue
+        if scalar_kind is not None and isinstance(val, str):
+            sentinel_err = check_literal_null_sentinel(key, val)
+            if sentinel_err is not None:
+                return {}, CompiledToolAction.reject(ERR_INVALID_ARGUMENTS, sentinel_err)
+            ok, coerced = (
+                parse_lossless_int(val)
+                if scalar_kind == "integer"
+                else parse_lossless_number(val)
+                if scalar_kind == "number"
+                else parse_lossless_bool(val)
+            )
+            cleaned[key] = coerced if ok else val
             continue
         if key in ref_set and isinstance(val, str):
             stripped = val.strip()

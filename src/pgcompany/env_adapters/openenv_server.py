@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from pgcompany.contracts.tools import parse_lossless_bool, parse_lossless_int
 from pgcompany.env_adapters._episode_manager import (
     AsyncRLVREpisodeManager,
     GymProtocolError,
@@ -346,8 +347,24 @@ class OpenEnvServer:
                 if not isinstance(ep_id_raw, str):
                     raise GymProtocolError(400, "INVALID_REQUEST", "search requires 'episode_id'")
                 q_text = body.get("query_text", "")
-                limit = body.get("limit", 10)
-                enable_vec = bool(body.get("enable_vector", False))
+                raw_limit = body.get("limit")
+                if raw_limit is None:
+                    limit = 10
+                else:
+                    ok_lim, coerced_lim = parse_lossless_int(raw_limit)
+                    if not ok_lim or coerced_lim is None:
+                        raise GymProtocolError(400, "INVALID_REQUEST", "limit must be an integer")
+                    limit = coerced_lim
+                raw_vec = body.get("enable_vector")
+                if raw_vec is None:
+                    enable_vec = False
+                else:
+                    ok_vec, coerced_vec = parse_lossless_bool(raw_vec)
+                    if not ok_vec or coerced_vec is None:
+                        raise GymProtocolError(
+                            400, "INVALID_REQUEST", "enable_vector must be a boolean"
+                        )
+                    enable_vec = coerced_vec
                 return HTTPResponse.json(
                     200,
                     await self._manager.search_episode(
@@ -560,21 +577,31 @@ class OpenEnvServer:
                             raise GymProtocolError(
                                 400, "INVALID_REQUEST", "query_text must be a string"
                             )
-                        raw_limit = msg.get("limit", 10)
-                        if type(raw_limit) is not int:
-                            raise GymProtocolError(
-                                400, "INVALID_REQUEST", "limit must be an integer"
-                            )
-                        raw_vec = msg.get("enable_vector", False)
-                        if type(raw_vec) is not bool:
-                            raise GymProtocolError(
-                                400, "INVALID_REQUEST", "enable_vector must be a boolean"
-                            )
+                        raw_limit = msg.get("limit")
+                        if raw_limit is None:
+                            eff_ws_limit = 10
+                        else:
+                            ok_lim, coerced_lim = parse_lossless_int(raw_limit)
+                            if not ok_lim or coerced_lim is None:
+                                raise GymProtocolError(
+                                    400, "INVALID_REQUEST", "limit must be an integer"
+                                )
+                            eff_ws_limit = coerced_lim
+                        raw_vec = msg.get("enable_vector")
+                        if raw_vec is None:
+                            eff_ws_vec = False
+                        else:
+                            ok_vec, coerced_vec = parse_lossless_bool(raw_vec)
+                            if not ok_vec or coerced_vec is None:
+                                raise GymProtocolError(
+                                    400, "INVALID_REQUEST", "enable_vector must be a boolean"
+                                )
+                            eff_ws_vec = coerced_vec
                         data = await self._manager.search_episode(
                             eid_raw,
                             query_text=raw_q,
-                            limit=raw_limit,
-                            enable_vector=raw_vec,
+                            limit=eff_ws_limit,
+                            enable_vector=eff_ws_vec,
                         )
                         await ws.send_json({"type": "search_result", "request_id": req_id, **data})
                     elif msg_type == "read_page":

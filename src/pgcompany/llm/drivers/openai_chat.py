@@ -6,6 +6,8 @@ vLLM, SGLang, Ollama, and LiteLLM Proxy over a single ~190-line ``httpx`` driver
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -32,6 +34,64 @@ _DEFAULT_PATHS: dict[str, str] = {
     "azure_v1": "/openai/v1/chat/completions",
     "azure_deployment": "/openai/deployments/{deployment}/chat/completions",
 }
+_NON_STRICT_SCALAR_UNION_TYPES: frozenset[str] = frozenset({"integer", "number", "boolean"})
+
+
+def _project_non_strict_tool_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Project optional numeric/boolean nullable unions to plain scalar types for non-strict APIs.
+
+    Some OpenAI-compatible backends (notably DashScope / Qwen XML tool-call parsers when
+    ``supports_strict_tool_schema=False``) degrade JSON Schema union arrays such as
+    ``["integer", "null"]`` or ``["boolean", "null"]`` into raw string parameters. Projecting
+    optional numeric/boolean unions to non-union ``{"type": "integer"|"number"|"boolean"}``
+    (while keeping them out of ``required``) restores native typed argument generation without
+    affecting OpenAI/Azure strict-schema paths.
+    """
+    out: dict[str, Any] = copy.deepcopy(dict(schema))
+    props = out.get("properties")
+    if not isinstance(props, dict):
+        return out
+    required = set(out.get("required") or ())
+
+    for prop_name, raw_prop in props.items():
+        if not isinstance(raw_prop, dict):
+            continue
+        if prop_name not in required:
+            prop_type = raw_prop.get("type")
+            if isinstance(prop_type, list) and "null" in prop_type:
+                non_null = [t for t in prop_type if t != "null"]
+                if len(non_null) == 1 and non_null[0] in _NON_STRICT_SCALAR_UNION_TYPES:
+                    raw_prop["type"] = non_null[0]
+                    if isinstance(raw_prop.get("enum"), list):
+                        raw_prop["enum"] = [v for v in raw_prop["enum"] if v is not None]
+            elif isinstance(raw_prop.get("anyOf"), list) and len(raw_prop["anyOf"]) == 2:
+                branches = [b for b in raw_prop["anyOf"] if isinstance(b, dict)]
+                null_branches = [b for b in branches if b.get("type") == "null"]
+                scalar_branches = [
+                    b for b in branches if b.get("type") in _NON_STRICT_SCALAR_UNION_TYPES
+                ]
+                if len(null_branches) == 1 and len(scalar_branches) == 1:
+                    outer_desc = raw_prop.get("description")
+                    projected = copy.deepcopy(scalar_branches[0])
+                    if outer_desc is not None and "description" not in projected:
+                        projected["description"] = outer_desc
+                    raw_prop.clear()
+                    raw_prop.update(projected)
+
+        if isinstance(raw_prop.get("properties"), dict):
+            props[prop_name] = _project_non_strict_tool_schema(raw_prop)
+            continue
+
+        items = raw_prop.get("items")
+        if isinstance(items, dict):
+            if isinstance(items.get("properties"), dict):
+                raw_prop["items"] = _project_non_strict_tool_schema(items)
+            elif isinstance(items.get("anyOf"), list):
+                for idx, branch in enumerate(items["anyOf"]):
+                    if isinstance(branch, dict) and isinstance(branch.get("properties"), dict):
+                        items["anyOf"][idx] = _project_non_strict_tool_schema(branch)
+
+    return out
 
 
 def encode_chat_payload(
@@ -93,10 +153,15 @@ def encode_chat_payload(
     if request.tools:
         tools_payload: list[dict[str, Any]] = []
         for tool in request.tools:
+            params = (
+                tool.parameters_schema
+                if caps.supports_strict_tool_schema
+                else _project_non_strict_tool_schema(tool.parameters_schema)
+            )
             fn: dict[str, Any] = {
                 "name": tool.exposed_name,
                 "description": tool.description,
-                "parameters": tool.parameters_schema,
+                "parameters": params,
             }
             if caps.supports_strict_tool_schema:
                 fn["strict"] = True

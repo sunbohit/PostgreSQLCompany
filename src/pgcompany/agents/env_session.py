@@ -138,9 +138,14 @@ class LocalEnvSession:
             Callable[[int, ActionProposal, ToolCallRequest], ToolExecutionReceipt | None] | None
         ) = None,
         session_id: str | None = None,
+        wrap_up_hint_threshold: int | None = None,
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("LocalEnvSession.max_steps must be an integer >= 1")
+        if wrap_up_hint_threshold is not None and (
+            type(wrap_up_hint_threshold) is not int or wrap_up_hint_threshold < 1
+        ):
+            raise ValueError("LocalEnvSession.wrap_up_hint_threshold must be an integer >= 1")
         self._conn_factory = conn_factory
         self._registry = registry or build_default_registry()
         self._shell_profile = shell_profile
@@ -148,6 +153,7 @@ class LocalEnvSession:
         self._system_instructions = system_instructions
         self._verifier: SessionVerifier = verifier or DefaultSessionVerifier()
         self._max_steps = max_steps
+        self._wrap_up_hint_threshold = wrap_up_hint_threshold
         self._record_shown_receipts = record_shown_receipts
         self._refresh_observation_on_write = refresh_observation_on_write
         self._enable_retrieval_tools = enable_retrieval_tools
@@ -204,6 +210,18 @@ class LocalEnvSession:
     @property
     def done(self) -> bool:
         return self._done
+
+    @property
+    def max_steps(self) -> int:
+        return self._max_steps
+
+    @property
+    def step_count(self) -> int:
+        return self._step_count
+
+    @property
+    def remaining_steps(self) -> int:
+        return max(0, self._max_steps - self._step_count)
 
     def record_infra_error(
         self,
@@ -650,6 +668,19 @@ class LocalEnvSession:
             if self._response_formatter is not None
             else _format_tool_receipt_text(receipt)
         )
+        reached_max = self._step_count >= self._max_steps
+        remaining = max(0, self._max_steps - self._step_count)
+        if (
+            self._wrap_up_hint_threshold is not None
+            and not reached_max
+            and 0 < remaining <= self._wrap_up_hint_threshold
+        ):
+            formatted_text = (
+                f"{formatted_text}\n"
+                f"[STEP BUDGET NOTICE] {remaining} step(s) remaining "
+                f"(step {step_idx}/{self._max_steps}). Finish any final check now and "
+                "provide your concise, grounded final response."
+            )
         env_turn = TurnRecord(
             turn_index=len(self._turns),
             producer="env_returned",
@@ -661,7 +692,6 @@ class LocalEnvSession:
             at_sim_time=anchor.as_of,
         )
         self._turns.append(env_turn)
-        reached_max = self._step_count >= self._max_steps
         if reached_max:
             self._done = True
         return StepOutcome(

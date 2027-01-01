@@ -11,6 +11,7 @@ Enforces:
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -84,6 +85,59 @@ _FORBIDDEN_CRUD_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 _CAMEL_TO_SNAKE_RE = re.compile(r"(?<=[a-z0-9])([A-Z])")
+_STRICT_INT_STR_RE = re.compile(r"^[+-]?[0-9]+$")
+_STRICT_DECIMAL_STR_RE = re.compile(r"^[+-]?(?:[0-9]+\.[0-9]+|\.[0-9]+)$")
+
+
+def parse_lossless_int(raw_value: Any) -> tuple[bool, int | None]:
+    """Losslessly accept native ``int`` (excluding ``bool``) or exact base-10 integer strings.
+
+    Rejects floats (``10.0``, ``"10.0"``), scientific notation, booleans, currency/units,
+    empty strings, and literal null sentinels (``"none"``, ``"null"``, ``"n/a"``, ``"nil"``).
+    """
+    if type(raw_value) is int:
+        return True, raw_value
+    if isinstance(raw_value, str):
+        s = raw_value.strip()
+        if _STRICT_INT_STR_RE.fullmatch(s):
+            return True, int(s)
+    return False, None
+
+
+def parse_lossless_number(raw_value: Any) -> tuple[bool, int | float | None]:
+    """Losslessly accept native finite ``int``/``float`` (excluding ``bool``) or exact decimal str.
+
+    Rejects ``NaN``/``Infinity``, booleans, currency/units, and literal null sentinels.
+    """
+    if type(raw_value) is int:
+        return True, raw_value
+    if type(raw_value) is float:
+        return (True, raw_value) if math.isfinite(raw_value) else (False, None)
+    if isinstance(raw_value, str):
+        s = raw_value.strip()
+        if _STRICT_INT_STR_RE.fullmatch(s):
+            return True, int(s)
+        if _STRICT_DECIMAL_STR_RE.fullmatch(s):
+            parsed = float(s)
+            if math.isfinite(parsed):
+                return True, parsed
+    return False, None
+
+
+def parse_lossless_bool(raw_value: Any) -> tuple[bool, bool | None]:
+    """Losslessly accept native ``bool`` or exact ``"true"``/``"false"`` strings (case-folded).
+
+    Rejects ``"1"``/``"0"``, ``"yes"``/``"no"``, ``"none"``/``"null"``, ints, and dirty text.
+    """
+    if type(raw_value) is bool:
+        return True, raw_value
+    if isinstance(raw_value, str):
+        s = raw_value.strip().lower()
+        if s == "true":
+            return True, True
+        if s == "false":
+            return True, False
+    return False, None
 
 
 def _camel_to_snake(name: str) -> str:

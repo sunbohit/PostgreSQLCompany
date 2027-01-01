@@ -221,6 +221,7 @@ class LiveLLMDiagnosticRunner:
         profile_id: str | None = None,
         role: str | None = None,
         max_steps: int = 8,
+        wrap_up_hint_threshold: int | None = 2,
     ) -> None:
         if not profile_id and not role:
             raise ValueError("LiveLLMDiagnosticRunner requires profile_id or role")
@@ -228,6 +229,7 @@ class LiveLLMDiagnosticRunner:
         self._profile_id = profile_id
         self._role = role
         self._max_steps = max_steps
+        self._wrap_up_hint_threshold = wrap_up_hint_threshold
 
     async def run_episode(
         self,
@@ -251,7 +253,7 @@ class LiveLLMDiagnosticRunner:
         )
         messages: list[LLMMessage] = [LLMMessage(role="user", content=user_turn)]
 
-        for _ in range(self._max_steps):
+        for turn_idx in range(1, self._max_steps + 1):
             resp = await self._provider.complete(
                 LLMRequest(
                     messages=tuple(messages),
@@ -310,6 +312,21 @@ class LiveLLMDiagnosticRunner:
                         if out.receipt is not None
                         else str(out.infra_error)
                     )
+                    if (
+                        self._wrap_up_hint_threshold is not None
+                        and not out.done
+                        and "[STEP BUDGET NOTICE]" not in receipt_text
+                    ):
+                        sess_rem = getattr(session, "remaining_steps", None)
+                        turn_rem = self._max_steps - turn_idx
+                        eff_rem = min(turn_rem, sess_rem) if isinstance(sess_rem, int) else turn_rem
+                        if 0 < eff_rem <= self._wrap_up_hint_threshold:
+                            receipt_text = (
+                                f"{receipt_text}\n"
+                                f"[STEP BUDGET NOTICE] {eff_rem} step(s) remaining. "
+                                "Finish any final check now and provide your concise, "
+                                "grounded final response."
+                            )
                     messages.append(
                         LLMMessage(
                             role="tool",

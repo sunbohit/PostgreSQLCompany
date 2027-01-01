@@ -49,6 +49,9 @@ _TOOL_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
     spec.canonical_name: frozenset(spec.default_shell.parameters_schema.get("required") or ())
     for spec in CANONICAL_TOOLS
 }
+_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    spec.canonical_name: spec.default_shell.parameters_schema for spec in CANONICAL_TOOLS
+}
 
 
 class SupplyChainPack:
@@ -90,6 +93,7 @@ class SupplyChainPack:
         clean_args, norm_err = normalize_optional_arguments(
             canonical_args,
             required_fields=_TOOL_REQUIRED_FIELDS.get(canonical_tool_name, frozenset()),
+            parameters_schema=_TOOL_SCHEMAS.get(canonical_tool_name),
         )
         if norm_err is not None:
             return norm_err

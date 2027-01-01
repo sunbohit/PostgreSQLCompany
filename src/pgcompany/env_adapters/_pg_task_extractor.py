@@ -263,9 +263,27 @@ def extract_rl_tasks_from_company(
             for ob in all_obs
             if ob["state"] in ("open", "waiting") and ob["obligation_kind"] != "routine"
         ]
+        cur.execute(
+            """
+            SELECT actor_id, content_text, observed_at, invalidated_at_seq
+              FROM actor_memories
+             WHERE company_id = %s
+               AND observed_seq <= %s
+            """,
+            (company_id, eff_seq),
+        )
+        all_mems: list[dict[str, Any]] = [
+            {
+                "actor_id": str(r[0]),
+                "content_text": str(r[1] or ""),
+                "observed_at": r[2],
+                "invalidated_at_seq": int(r[3]) if r[3] is not None else None,
+            }
+            for r in cur.fetchall()
+        ]
 
     def _visible_obligation_artifacts(actor_id: str, as_of_cutoff: datetime) -> str:
-        """Collect required_artifact strings visible to ``actor_id`` at ``as_of_cutoff``."""
+        """Collect obligations + memories text visible to ``actor_id`` at ``as_of_cutoff``."""
         parts: list[str] = []
         for ob in all_obs:
             artifact = ob["required_artifact"]
@@ -280,6 +298,14 @@ def extract_rl_tasks_from_company(
                 if by_entity[src_eid][0]["available_at"] > as_of_cutoff:
                     continue
             parts.append(artifact)
+        for mem in all_mems:
+            if mem["actor_id"] != actor_id or not mem["content_text"]:
+                continue
+            inv = mem["invalidated_at_seq"]
+            if inv is not None and inv <= eff_seq:
+                continue
+            if mem["observed_at"] <= as_of_cutoff:
+                parts.append(mem["content_text"])
         return "\n".join(parts)
 
     # Active head per entity at (eff_seq, eff_time)

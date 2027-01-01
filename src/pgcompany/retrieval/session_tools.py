@@ -24,6 +24,8 @@ from pgcompany.contracts.tools import (
     ToolExecutionReceipt,
     ToolShellProfile,
     ToolShellSpec,
+    parse_lossless_bool,
+    parse_lossless_int,
 )
 from pgcompany.retrieval._exploration_tools import (
     EXPLORATION_ALLOWED_KEYS,
@@ -129,19 +131,26 @@ def parse_read_page_arguments(
     raw_page_chars = args.get("page_chars")
     if raw_page_chars is None:
         page_chars = DEFAULT_PAGE_CHARS
-    elif type(raw_page_chars) is not int or not (1 <= raw_page_chars <= 20_000):
-        raise ValueError("page_chars must be an integer in [1, 20000]")
     else:
-        page_chars = raw_page_chars
+        ok_pc, coerced_pc = parse_lossless_int(raw_page_chars)
+        if not ok_pc or coerced_pc is None or not (1 <= coerced_pc <= 20_000):
+            raise ValueError("page_chars must be an integer in [1, 20000]")
+        page_chars = coerced_pc
 
     raw_start = args.get("char_start")
     raw_end = args.get("char_end")
     raw_term = args.get("search_term")
 
-    if raw_start is not None and (type(raw_start) is not int or raw_start < 0):
-        raise ValueError("char_start must be a non-negative integer")
-    if raw_end is not None and (type(raw_end) is not int or raw_end < 0):
-        raise ValueError("char_end must be a non-negative integer")
+    if raw_start is not None:
+        ok_s, coerced_s = parse_lossless_int(raw_start)
+        if not ok_s or coerced_s is None or coerced_s < 0:
+            raise ValueError("char_start must be a non-negative integer")
+        raw_start = coerced_s
+    if raw_end is not None:
+        ok_e, coerced_e = parse_lossless_int(raw_end)
+        if not ok_e or coerced_e is None or coerced_e < 0:
+            raise ValueError("char_end must be a non-negative integer")
+        raw_end = coerced_e
 
     # Strict-schema LLM callers often fill all declared optional fields with 0/0 or whitespace
     # when intending "not provided". Normalize those exact no-op sentinels to omitted.
@@ -357,25 +366,33 @@ def execute_session_retrieval_tool(
                 "search_records requires non-empty string 'query_text'",
             )
         raw_limit = canon_args.get("limit")
-        eff_limit = 10 if raw_limit is None else raw_limit
-        if type(eff_limit) is not int or not (1 <= eff_limit <= 50):
-            return _rejected_receipt(
-                req,
-                "search_records",
-                shell.exposed_name,
-                ERR_INVALID_ARGUMENTS,
-                "limit must be an integer in [1, 50]",
-            )
+        if raw_limit is None:
+            eff_limit = 10
+        else:
+            ok_lim, coerced_lim = parse_lossless_int(raw_limit)
+            if not ok_lim or coerced_lim is None or not (1 <= coerced_lim <= 50):
+                return _rejected_receipt(
+                    req,
+                    "search_records",
+                    shell.exposed_name,
+                    ERR_INVALID_ARGUMENTS,
+                    "limit must be an integer in [1, 50]",
+                )
+            eff_limit = coerced_lim
         raw_vec = canon_args.get("enable_vector")
-        eff_vec = False if raw_vec is None else raw_vec
-        if type(eff_vec) is not bool:
-            return _rejected_receipt(
-                req,
-                "search_records",
-                shell.exposed_name,
-                ERR_INVALID_ARGUMENTS,
-                "enable_vector must be a boolean",
-            )
+        if raw_vec is None:
+            eff_vec = False
+        else:
+            ok_vec, coerced_vec = parse_lossless_bool(raw_vec)
+            if not ok_vec or coerced_vec is None:
+                return _rejected_receipt(
+                    req,
+                    "search_records",
+                    shell.exposed_name,
+                    ERR_INVALID_ARGUMENTS,
+                    "enable_vector must be a boolean",
+                )
+            eff_vec = coerced_vec
         res = retriever.search(
             conn,
             RetrievalQuery(

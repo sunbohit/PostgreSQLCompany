@@ -226,7 +226,13 @@ def build_process_readings(
     p1_blocked = sum(1 for d in non_routine if d.category in TRUE_BLOCKAGE_CATEGORIES)
     p1_wait = sum(1 for d in non_routine if d.category == "reasonable_wait")
     p1_healthy = sum(1 for d in non_routine if d.category == "healthy")
-    p1_den = len(non_routine)
+    # Include witnessed-done non-routine obligations alongside active open/waiting obligations
+    # so a healthy company that already completed 6/7 outcomes is not falsely flagged as 100%
+    # blocked (PATHO-04) because 1 open obligation remains. Missed/cancelled items never dilute
+    # the denominator.
+    p1_done_witnessed = raw.p2[0]
+    p1_active_den = len(non_routine)
+    p1_den = p1_done_witnessed + p1_active_den
     p1_rate = ratio(p1_blocked, p1_den)
     p3_zero = ratio(raw.p3[0], raw.p3[1])
     c, r = card_cls, reading_cls
@@ -238,8 +244,14 @@ def build_process_readings(
             "process_causality",
             "True Process Blockage Rate (Excluding Reasonable Wait)",
             win,
-            "active non-routine Steps 1/2/3/5 true blockage / active non-routine obligations",
-            "obligation_kind='routine'; Step-4 reasonable_wait excluded from blockage numerator",
+            (
+                "active non-routine Steps 1/2/3/5 true blockage / "
+                "(done_witnessed + active non-routine obligations)"
+            ),
+            (
+                "obligation_kind='routine'; missed/cancelled excluded; "
+                "Step-4 reasonable_wait excluded from numerator"
+            ),
             "derived_hypothesis",
             inst_ver,
             p1_blocked,
@@ -251,6 +263,9 @@ def build_process_readings(
                 "reasonable_wait_count": p1_wait,
                 "reasonable_wait_rate": ratio(p1_wait, p1_den),
                 "healthy_in_progress_count": p1_healthy,
+                "active_non_routine_count": p1_active_den,
+                "done_witnessed_non_routine_count": p1_done_witnessed,
+                "active_only_blockage_rate": ratio(p1_blocked, p1_active_den),
                 "overall_diagnosis_category": raw.blockage.overall_category,
                 "step_counts": dict(raw.blockage.step_counts),
             },

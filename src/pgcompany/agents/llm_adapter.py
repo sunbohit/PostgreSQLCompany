@@ -244,11 +244,16 @@ class LLMDecisionAdapter:
         max_turns: int = 12,
         max_parse_retries: int = 2,
         context_builder: ContextBuilder | AsyncContextBuilder | None = None,
+        wrap_up_hint_threshold: int | None = None,
     ) -> None:
         if max_turns < 1:
             raise ValueError("LLMDecisionAdapter.max_turns must be >= 1")
         if max_parse_retries < 0:
             raise ValueError("LLMDecisionAdapter.max_parse_retries must be >= 0")
+        if wrap_up_hint_threshold is not None and (
+            type(wrap_up_hint_threshold) is not int or wrap_up_hint_threshold < 1
+        ):
+            raise ValueError("LLMDecisionAdapter.wrap_up_hint_threshold must be an integer >= 1")
         self._provider = provider
         self._role = role
         self._profile_id = profile_id
@@ -260,6 +265,7 @@ class LLMDecisionAdapter:
         self._max_turns = max_turns
         self._max_parse_retries = max_parse_retries
         self._context_builder: ContextBuilder | AsyncContextBuilder | None = context_builder
+        self._wrap_up_hint_threshold = wrap_up_hint_threshold
 
     async def run_episode(
         self,
@@ -517,6 +523,22 @@ class LLMDecisionAdapter:
                     if outcome.emitted_turns
                     else '{"status":"error","message":"Empty environment response"}'
                 )
+                if (
+                    self._wrap_up_hint_threshold is not None
+                    and not outcome.done
+                    and idx == len(resp.tool_calls) - 1
+                    and "[STEP BUDGET NOTICE]" not in tool_text
+                ):
+                    rem_turns = self._max_turns - turn_num
+                    sess_rem = getattr(session, "remaining_steps", None)
+                    eff_rem = min(rem_turns, sess_rem) if isinstance(sess_rem, int) else rem_turns
+                    if 0 < eff_rem <= self._wrap_up_hint_threshold:
+                        tool_text = (
+                            f"{tool_text}\n"
+                            f"[STEP BUDGET NOTICE] {eff_rem} turn(s) remaining. "
+                            "Finish any final verification now and provide your concise, "
+                            "grounded final response."
+                        )
                 messages.append(
                     LLMMessage(
                         role="tool",

@@ -263,6 +263,25 @@ def hard_validate_and_attach_facets(
             prompt_sha256s=tuple(prompt_sha256s),
         )
 
+    # Fix #3 (obligations + memories side-channel canary guard): reject any contract whose
+    # forbidden_leaks already appear inside the solver's lawful observe() payload (records,
+    # obligations.required_artifact, or memories) so list_obligations never triggers false leaks.
+    if contract.forbidden_leaks:
+        _safe_leaks, collided_leaks = session.solver_lens().filter_observable_forbidden_leaks(
+            contract.forbidden_leaks
+        )
+        if collided_leaks:
+            return AuthoredTaskOutcome(
+                accepted=False,
+                generator_path=generator_path,
+                task_id=contract.task_id,
+                info_gap_card=info_gap_card,
+                slot_rewrite_result=slot_rewrite_result,
+                mined_subgraph=mined_subgraph,
+                drop_reason=f"forbidden_leak_visible_in_solver_observe: {list(collided_leaks)}",
+                prompt_sha256s=tuple(prompt_sha256s),
+            )
+
     mkr: float | None = None
     if golden_state is not None:
         ver = verifier or SQLTaskVerifier()
@@ -513,11 +532,49 @@ def generate_evidence_graph_cases(
                 "Please review the related records and confirm the latest verified status.",
             ),
         )
+        # Anchor AskerInfoGapCard STRICTLY to entities inside the mined subgraph/bundle that are
+        # lawfully visible to asker_id — NEVER fall back to an unrelated observe()[0] record!
+        subgraph_candidate_ids = tuple(
+            dict.fromkeys([*sg.seed_entity_ids, *(r.entity_id for r in bundle.records)])
+        )
         card = session.asker_lens().build_info_gap_card(
             topic=nat_topic,
             intent_summary=nat_intent,
             requested_action_kind="qa_read",
+            preferred_entity_ids=subgraph_candidate_ids,
+            fallback_to_unmatched_observe=False,
         )
+        if not card.visible_entity_ids:
+            dropped.append(
+                AuthoredTaskOutcome(
+                    accepted=False,
+                    generator_path="evidence_graph",
+                    task_id=task_id,
+                    info_gap_card=card,
+                    mined_subgraph=sg,
+                    drop_reason="asker_has_no_visible_subgraph_anchor",
+                )
+            )
+            continue
+        if len(card.visible_titles) >= 2:
+            grounded_intent = (
+                f"{nat_intent} Specifically check how '{card.visible_titles[0]}' relates to "
+                f"'{card.visible_titles[1]}'."
+            )
+            card = AskerInfoGapCard(
+                company_id=card.company_id,
+                asker_id=card.asker_id,
+                asker_name=card.asker_name,
+                asker_title=card.asker_title,
+                snapshot_seq=card.snapshot_seq,
+                as_of=card.as_of,
+                topic=card.topic,
+                intent_summary=grounded_intent,
+                requested_action_kind=card.requested_action_kind,
+                visible_entity_ids=card.visible_entity_ids,
+                visible_titles=card.visible_titles,
+                visible_snippets=card.visible_snippets,
+            )
         prompt_text = draft_goal_prompt_deterministic(card)
 
         seed_set = set(sg.seed_entity_ids)

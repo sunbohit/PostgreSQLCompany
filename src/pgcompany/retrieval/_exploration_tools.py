@@ -24,6 +24,8 @@ from pgcompany.contracts.tools import (
     ToolCallRequest,
     ToolExecutionReceipt,
     ToolShellSpec,
+    parse_lossless_bool,
+    parse_lossless_int,
 )
 from pgcompany.store import _directory_reads, _exploration_reads
 
@@ -165,18 +167,20 @@ def parse_list_records_arguments(
     raw_limit = args.get("limit")
     if raw_limit is None:
         limit = 25
-    elif type(raw_limit) is not int or not (1 <= raw_limit <= 100):
-        raise ValueError("limit must be an integer in [1, 100] or null")
     else:
-        limit = raw_limit
+        ok_lim, coerced_lim = parse_lossless_int(raw_limit)
+        if not ok_lim or coerced_lim is None or not (1 <= coerced_lim <= 100):
+            raise ValueError("limit must be an integer in [1, 100] or null")
+        limit = coerced_lim
 
     raw_offset = args.get("offset")
     if raw_offset is None:
         offset = 0
-    elif type(raw_offset) is not int or raw_offset < 0:
-        raise ValueError("offset must be a non-negative integer or null")
     else:
-        offset = raw_offset
+        ok_off, coerced_off = parse_lossless_int(raw_offset)
+        if not ok_off or coerced_off is None or coerced_off < 0:
+            raise ValueError("offset must be a non-negative integer or null")
+        offset = coerced_off
 
     return entity_type, status, parent_entity_id, limit, offset
 
@@ -198,10 +202,11 @@ def parse_list_obligations_arguments(
     raw_limit = args.get("limit")
     if raw_limit is None:
         limit = 25
-    elif type(raw_limit) is not int or not (1 <= raw_limit <= 100):
-        raise ValueError("limit must be an integer in [1, 100] or null")
     else:
-        limit = raw_limit
+        ok_lim, coerced_lim = parse_lossless_int(raw_limit)
+        if not ok_lim or coerced_lim is None or not (1 <= coerced_lim <= 100):
+            raise ValueError("limit must be an integer in [1, 100] or null")
+        limit = coerced_lim
 
     return state, limit
 
@@ -220,10 +225,11 @@ def parse_lookup_directory_arguments(
     raw_inc = args.get("include_inactive")
     if raw_inc is None:
         include_inactive = False
-    elif type(raw_inc) is not bool:
-        raise ValueError("include_inactive must be a boolean or null")
     else:
-        include_inactive = raw_inc
+        ok_inc, coerced_inc = parse_lossless_bool(raw_inc)
+        if not ok_inc or coerced_inc is None:
+            raise ValueError("include_inactive must be a boolean or null")
+        include_inactive = coerced_inc
 
     return group_id, role_query, include_inactive
 

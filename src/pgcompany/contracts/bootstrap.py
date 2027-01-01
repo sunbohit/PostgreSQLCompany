@@ -180,7 +180,13 @@ class CharterBootstrapSpec(_StrictBootstrapModel):
 
 
 class OutcomeBootstrapSpec(_StrictBootstrapModel):
-    """Layer 3 of 5-layer work supply: one-shot verifiable deliverable with deadline."""
+    """Layer 3 of 5-layer work supply: one-shot verifiable deliverable with deadline.
+
+    **Anti-spoiler invariant**: NEVER embed future ``v2`` confidential figures or post-embargo
+    secret values inside ``t_early`` ``required_artifact`` or ``description`` summaries —
+    obligations are lawfully readable via ``list_obligations`` / ``observe()`` and would create
+    side-channel canary collisions in temporal-boundary tasks.
+    """
 
     obligation_id: str = Field(min_length=2)
     owner_id: str = Field(min_length=2)
