@@ -227,17 +227,14 @@ def score_visible_candidates_bm25(
     if not query_units:
         return {cid: 0.0 for cid, _, _ in candidates}
 
-    doc_title_toks: list[tuple[str, ...]] = []
-    doc_body_toks: list[tuple[str, ...]] = []
     doc_lengths: list[float] = []
     doc_tfs: list[dict[tuple[str, ...], float]] = []
     df_counts: Counter[tuple[str, ...]] = Counter()
+    exact_unit_set = frozenset(parsed.exact_phrase_token_seqs)
 
     for _cid, title_text, chunk_text in candidates:
         t_toks = tokenize_text(title_text)
         b_toks = tokenize_text(chunk_text)
-        doc_title_toks.append(t_toks)
-        doc_body_toks.append(b_toks)
         doc_lengths.append(float(max(1, len(t_toks) + len(b_toks))))
 
         tf_map: dict[tuple[str, ...], float] = {}
@@ -264,7 +261,7 @@ def score_visible_candidates_bm25(
             # Standard non-negative Robertson-Sparck Jones IDF with +1 smoothing
             idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
             # Code/phrase units get a mild boost over single free terms
-            unit_boost = 1.5 if len(unit) > 1 or unit in parsed.exact_phrase_token_seqs else 1.0
+            unit_boost = 1.5 if len(unit) > 1 or unit in exact_unit_set else 1.0
             score += unit_boost * idf * ((tf * (_BM25_K1 + 1.0)) / (tf + norm_denom_base))
         raw_scores[cid] = score
         if score > max_raw:

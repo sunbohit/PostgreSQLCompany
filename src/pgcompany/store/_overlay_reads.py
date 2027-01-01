@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg import sql
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.kernel import (
@@ -91,6 +92,125 @@ def validate_active_branch_registry_row(
             f"Branch {bid!r} in slot {branch.slot_id} is already {reg_status!r}"
         )
     return reg_cur_seq
+
+
+_MERGED_GM_CTE: sql.SQL = sql.SQL("""
+        WITH RECURSIVE merged_gm AS (
+            SELECT bgm.group_id, bgm.member_id, bgm.member_kind, bgm.is_active
+              FROM branch_group_memberships bgm
+             WHERE bgm.slot_id = %s AND bgm.branch_id = %s AND bgm.company_id = %s
+               AND bgm.commit_seq <= %s AND bgm.available_at <= %s
+               AND (
+                   bgm.superseded_seq IS NULL
+                   OR bgm.superseded_seq > %s
+                   OR bgm.superseded_available_at > %s
+               )
+            UNION ALL
+            SELECT gm.group_id, gm.member_id, gm.member_kind, gm.is_active
+              FROM group_memberships gm
+             WHERE gm.company_id = %s
+               AND gm.commit_seq <= %s AND gm.available_at <= %s
+               AND (
+                   gm.superseded_seq IS NULL
+                   OR gm.superseded_seq > %s
+                   OR gm.superseded_available_at > %s
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM branch_group_memberships bgm
+                    WHERE bgm.slot_id = %s AND bgm.branch_id = %s
+                      AND bgm.company_id = gm.company_id
+                      AND bgm.group_id = gm.group_id
+                      AND bgm.member_id = gm.member_id
+                      AND bgm.commit_seq <= %s AND bgm.available_at <= %s
+               )
+        ),""")
+
+_ANCESTOR_GROUPS_SQL: sql.Composed = _MERGED_GM_CTE + sql.SQL("""
+        ancestor_groups(group_id, path) AS (
+            SELECT m.group_id, ARRAY[m.group_id]::text[]
+              FROM merged_gm m
+             WHERE m.member_id = %s
+               AND m.member_kind = 'actor'
+               AND m.is_active = TRUE
+            UNION ALL
+            SELECT pm.group_id, ag.path || pm.group_id
+              FROM ancestor_groups ag
+              JOIN merged_gm pm
+                ON pm.member_id = ag.group_id
+               AND pm.member_kind = 'group'
+               AND pm.is_active = TRUE
+             WHERE NOT (pm.group_id = ANY(ag.path))
+        )
+        SELECT DISTINCT og.acl_token_id
+          FROM ancestor_groups ag
+          JOIN org_groups og
+            ON og.company_id = %s
+           AND og.group_id = ag.group_id
+         WHERE og.acl_token_id IS NOT NULL
+           AND og.group_kind <> 'mail_group'
+        """)
+
+_IS_ACTOR_IN_GROUP_SQL: sql.Composed = _MERGED_GM_CTE + sql.SQL("""
+        member_groups(gid, path) AS (
+            SELECT m.group_id, ARRAY[m.group_id]::text[]
+              FROM merged_gm m
+             WHERE m.member_id = %s AND m.member_kind = 'actor' AND m.is_active = TRUE
+            UNION ALL
+            SELECT pm.group_id, mg.path || pm.group_id
+              FROM member_groups mg
+              JOIN merged_gm pm
+                ON pm.member_id = mg.gid AND pm.member_kind = 'group' AND pm.is_active = TRUE
+             WHERE NOT (pm.group_id = ANY(mg.path))
+        )
+        SELECT 1 FROM member_groups WHERE gid = %s LIMIT 1
+        """)
+
+_GROUP_ACTOR_MEMBERS_SQL: sql.Composed = _MERGED_GM_CTE + sql.SQL("""
+        members(member_id, member_kind, visited_groups) AS (
+            SELECT m.member_id, m.member_kind, ARRAY[m.group_id]::text[]
+              FROM merged_gm m
+             WHERE m.group_id = ANY(%s) AND m.is_active = TRUE
+            UNION ALL
+            SELECT c.member_id, c.member_kind, ms.visited_groups || c.group_id
+              FROM members ms
+              JOIN merged_gm c
+                ON c.group_id = ms.member_id AND c.is_active = TRUE
+             WHERE ms.member_kind = 'group'
+               AND NOT (c.group_id = ANY(ms.visited_groups))
+        )
+        SELECT DISTINCT member_id
+          FROM members
+         WHERE member_kind = 'actor'
+         ORDER BY member_id ASC
+        """)
+
+
+def _merged_gm_params(
+    slot_id: int,
+    bid: str,
+    company_id: UUID,
+    snapshot_seq: int,
+    eff_base_seq: int,
+    as_of: datetime,
+) -> tuple[Any, ...]:
+    return (
+        slot_id,
+        bid,
+        company_id,
+        snapshot_seq,
+        as_of,
+        snapshot_seq,
+        as_of,
+        company_id,
+        eff_base_seq,
+        as_of,
+        eff_base_seq,
+        as_of,
+        slot_id,
+        bid,
+        snapshot_seq,
+        as_of,
+    )
 
 
 def resolve_branch_principal_tokens(
@@ -182,83 +302,9 @@ def resolve_branch_principal_tokens(
     tokens: set[int] = {int(r[0]) for r in cur.fetchall()}
 
     cur.execute(
-        """
-        WITH RECURSIVE merged_gm AS (
-            SELECT bgm.group_id, bgm.member_id, bgm.member_kind, bgm.is_active
-              FROM branch_group_memberships bgm
-             WHERE bgm.slot_id = %s
-               AND bgm.branch_id = %s
-               AND bgm.company_id = %s
-               AND bgm.commit_seq <= %s
-               AND bgm.available_at <= %s
-               AND (
-                   bgm.superseded_seq IS NULL
-                   OR bgm.superseded_seq > %s
-                   OR bgm.superseded_available_at > %s
-               )
-            UNION ALL
-            SELECT gm.group_id, gm.member_id, gm.member_kind, gm.is_active
-              FROM group_memberships gm
-             WHERE gm.company_id = %s
-               AND gm.commit_seq <= %s
-               AND gm.available_at <= %s
-               AND (
-                   gm.superseded_seq IS NULL
-                   OR gm.superseded_seq > %s
-                   OR gm.superseded_available_at > %s
-               )
-               AND NOT EXISTS (
-                   SELECT 1
-                     FROM branch_group_memberships bgm
-                    WHERE bgm.slot_id = %s
-                      AND bgm.branch_id = %s
-                      AND bgm.company_id = gm.company_id
-                      AND bgm.group_id = gm.group_id
-                      AND bgm.member_id = gm.member_id
-                      AND bgm.commit_seq <= %s
-                      AND bgm.available_at <= %s
-               )
-        ),
-        ancestor_groups(group_id, path) AS (
-            SELECT m.group_id, ARRAY[m.group_id]::text[]
-              FROM merged_gm m
-             WHERE m.member_id = %s
-               AND m.member_kind = 'actor'
-               AND m.is_active = TRUE
-            UNION ALL
-            SELECT pm.group_id, ag.path || pm.group_id
-              FROM ancestor_groups ag
-              JOIN merged_gm pm
-                ON pm.member_id = ag.group_id
-               AND pm.member_kind = 'group'
-               AND pm.is_active = TRUE
-             WHERE NOT (pm.group_id = ANY(ag.path))
-        )
-        SELECT DISTINCT og.acl_token_id
-          FROM ancestor_groups ag
-          JOIN org_groups og
-            ON og.company_id = %s
-           AND og.group_id = ag.group_id
-         WHERE og.acl_token_id IS NOT NULL
-           AND og.group_kind <> 'mail_group'
-        """,
+        _ANCESTOR_GROUPS_SQL,
         (
-            slot_id,
-            bid,
-            company_id,
-            snapshot_seq,
-            as_of,
-            snapshot_seq,
-            as_of,
-            company_id,
-            eff_base_seq,
-            as_of,
-            eff_base_seq,
-            as_of,
-            slot_id,
-            bid,
-            snapshot_seq,
-            as_of,
+            *_merged_gm_params(slot_id, bid, company_id, snapshot_seq, eff_base_seq, as_of),
             principal_id,
             company_id,
         ),
@@ -291,66 +337,9 @@ def is_actor_in_group_merged(
     slot_id, bid, base_seq = _branch_key(iso)
     eff_base_seq = min(snapshot_seq, base_seq)
     cur.execute(
-        """
-        WITH RECURSIVE merged_gm AS (
-            SELECT bgm.group_id, bgm.member_id, bgm.member_kind, bgm.is_active
-              FROM branch_group_memberships bgm
-             WHERE bgm.slot_id = %s AND bgm.branch_id = %s AND bgm.company_id = %s
-               AND bgm.commit_seq <= %s AND bgm.available_at <= %s
-               AND (
-                   bgm.superseded_seq IS NULL
-                   OR bgm.superseded_seq > %s
-                   OR bgm.superseded_available_at > %s
-               )
-            UNION ALL
-            SELECT gm.group_id, gm.member_id, gm.member_kind, gm.is_active
-              FROM group_memberships gm
-             WHERE gm.company_id = %s
-               AND gm.commit_seq <= %s AND gm.available_at <= %s
-               AND (
-                   gm.superseded_seq IS NULL
-                   OR gm.superseded_seq > %s
-                   OR gm.superseded_available_at > %s
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM branch_group_memberships bgm
-                    WHERE bgm.slot_id = %s AND bgm.branch_id = %s
-                      AND bgm.company_id = gm.company_id
-                      AND bgm.group_id = gm.group_id
-                      AND bgm.member_id = gm.member_id
-                      AND bgm.commit_seq <= %s AND bgm.available_at <= %s
-               )
-        ),
-        member_groups(gid, path) AS (
-            SELECT m.group_id, ARRAY[m.group_id]::text[]
-              FROM merged_gm m
-             WHERE m.member_id = %s AND m.member_kind = 'actor' AND m.is_active = TRUE
-            UNION ALL
-            SELECT pm.group_id, mg.path || pm.group_id
-              FROM member_groups mg
-              JOIN merged_gm pm
-                ON pm.member_id = mg.gid AND pm.member_kind = 'group' AND pm.is_active = TRUE
-             WHERE NOT (pm.group_id = ANY(mg.path))
-        )
-        SELECT 1 FROM member_groups WHERE gid = %s LIMIT 1
-        """,
+        _IS_ACTOR_IN_GROUP_SQL,
         (
-            slot_id,
-            bid,
-            company_id,
-            snapshot_seq,
-            as_of,
-            snapshot_seq,
-            as_of,
-            company_id,
-            eff_base_seq,
-            as_of,
-            eff_base_seq,
-            as_of,
-            slot_id,
-            bid,
-            snapshot_seq,
-            as_of,
+            *_merged_gm_params(slot_id, bid, company_id, snapshot_seq, eff_base_seq, as_of),
             actor_id,
             group_id,
         ),
@@ -381,97 +370,16 @@ def fetch_group_actor_members_merged(
     slot_id, bid, base_seq = _branch_key(iso)
     eff_base_seq = min(snapshot_seq, base_seq)
     cur.execute(
-        """
-        WITH RECURSIVE merged_gm AS (
-            SELECT bgm.group_id, bgm.member_id, bgm.member_kind, bgm.is_active
-              FROM branch_group_memberships bgm
-             WHERE bgm.slot_id = %s AND bgm.branch_id = %s AND bgm.company_id = %s
-               AND bgm.commit_seq <= %s AND bgm.available_at <= %s
-               AND (
-                   bgm.superseded_seq IS NULL
-                   OR bgm.superseded_seq > %s
-                   OR bgm.superseded_available_at > %s
-               )
-            UNION ALL
-            SELECT gm.group_id, gm.member_id, gm.member_kind, gm.is_active
-              FROM group_memberships gm
-             WHERE gm.company_id = %s
-               AND gm.commit_seq <= %s AND gm.available_at <= %s
-               AND (
-                   gm.superseded_seq IS NULL
-                   OR gm.superseded_seq > %s
-                   OR gm.superseded_available_at > %s
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM branch_group_memberships bgm
-                    WHERE bgm.slot_id = %s AND bgm.branch_id = %s
-                      AND bgm.company_id = gm.company_id
-                      AND bgm.group_id = gm.group_id
-                      AND bgm.member_id = gm.member_id
-                      AND bgm.commit_seq <= %s AND bgm.available_at <= %s
-               )
-        ),
-        members(member_id, member_kind, visited_groups) AS (
-            SELECT m.member_id, m.member_kind, ARRAY[m.group_id]::text[]
-              FROM merged_gm m
-             WHERE m.group_id = ANY(%s) AND m.is_active = TRUE
-            UNION ALL
-            SELECT c.member_id, c.member_kind, ms.visited_groups || c.group_id
-              FROM members ms
-              JOIN merged_gm c
-                ON c.group_id = ms.member_id AND c.is_active = TRUE
-             WHERE ms.member_kind = 'group'
-               AND NOT (c.group_id = ANY(ms.visited_groups))
-        )
-        SELECT DISTINCT member_id
-          FROM members
-         WHERE member_kind = 'actor'
-         ORDER BY member_id ASC
-        """,
+        _GROUP_ACTOR_MEMBERS_SQL,
         (
-            slot_id,
-            bid,
-            company_id,
-            snapshot_seq,
-            as_of,
-            snapshot_seq,
-            as_of,
-            company_id,
-            eff_base_seq,
-            as_of,
-            eff_base_seq,
-            as_of,
-            slot_id,
-            bid,
-            snapshot_seq,
-            as_of,
+            *_merged_gm_params(slot_id, bid, company_id, snapshot_seq, eff_base_seq, as_of),
             list(group_ids),
         ),
     )
     return tuple(str(r[0]) for r in cur.fetchall())
 
 
-def query_visible_entity_rows_branch(
-    cur: psycopg.Cursor[Any],
-    *,
-    company_id: UUID,
-    principal_tokens: Sequence[int],
-    snapshot_seq: int,
-    as_of: datetime,
-    limit: int,
-    entity_types: Sequence[str] | None,
-    branch: BranchScope,
-) -> list[tuple[Any, ...]]:
-    """Return authorized ``entity_versions`` rows over ``base(base_seq) ⊕ branch_delta``."""
-    if not principal_tokens or limit <= 0:
-        return []
-    slot_id, bid, base_seq = _branch_key(branch)
-    eff_base_seq = min(snapshot_seq, base_seq)
-    tok_list = list(principal_tokens)
-    type_list = list(entity_types) if entity_types else None
-
-    cur.execute(
-        """
+_VISIBLE_ENTITIES_BRANCH_TEMPLATE: sql.SQL = sql.SQL("""
         WITH branch_overridden AS (
             SELECT DISTINCT bev.entity_id
               FROM branch_entity_versions bev
@@ -482,9 +390,7 @@ def query_visible_entity_rows_branch(
                AND bev.available_at <= %s
         ),
         merged AS (
-            SELECT bev.entity_id, bev.version, bev.entity_type, bev.parent_entity_id,
-                   bev.commit_seq, bev.occurred_at, bev.available_at, bev.effective_time,
-                   bev.actor_id, bev.title, bev.body_text, bev.metadata_json, bev.binary_sha256
+            SELECT {bev_cols}
               FROM branch_entity_versions bev
              WHERE bev.slot_id = %s
                AND bev.branch_id = %s
@@ -500,9 +406,7 @@ def query_visible_entity_rows_branch(
                AND bev.acl_tokens && %s::int4[]
                AND (%s::text[] IS NULL OR bev.entity_type = ANY(%s::text[]))
             UNION ALL
-            SELECT ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id,
-                   ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time,
-                   ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256
+            SELECT {ev_cols}
               FROM entity_versions ev
              WHERE ev.company_id = %s
                AND ev.commit_seq <= %s
@@ -519,39 +423,140 @@ def query_visible_entity_rows_branch(
                    SELECT 1 FROM branch_overridden bo WHERE bo.entity_id = ev.entity_id
                )
         )
-        SELECT *
+        SELECT {outer_cols}
           FROM merged
          ORDER BY available_at ASC, commit_seq ASC, entity_id ASC
          LIMIT %s
-        """,
-        (
-            slot_id,
-            bid,
-            company_id,
-            snapshot_seq,
-            as_of,
-            slot_id,
-            bid,
-            company_id,
-            snapshot_seq,
-            as_of,
-            snapshot_seq,
-            as_of,
-            tok_list,
-            type_list,
-            type_list,
-            company_id,
-            eff_base_seq,
-            as_of,
-            eff_base_seq,
-            as_of,
-            tok_list,
-            type_list,
-            type_list,
-            limit,
+        """)
+
+
+def _build_visible_entities_branch_sql(*, id_only: bool) -> sql.Composed:
+    """Single-source-of-truth bitemporal + Overlay visibility SQL (full vs ID-only)."""
+    if id_only:
+        bev_cols = sql.SQL("bev.entity_id, bev.commit_seq, bev.available_at")
+        ev_cols = sql.SQL("ev.entity_id, ev.commit_seq, ev.available_at")
+        outer_cols = sql.SQL("entity_id")
+    else:
+        bev_cols = sql.SQL(
+            "bev.entity_id, bev.version, bev.entity_type, bev.parent_entity_id, "
+            "bev.commit_seq, bev.occurred_at, bev.available_at, bev.effective_time, "
+            "bev.actor_id, bev.title, bev.body_text, bev.metadata_json, bev.binary_sha256"
+        )
+        ev_cols = sql.SQL(
+            "ev.entity_id, ev.version, ev.entity_type, ev.parent_entity_id, "
+            "ev.commit_seq, ev.occurred_at, ev.available_at, ev.effective_time, "
+            "ev.actor_id, ev.title, ev.body_text, ev.metadata_json, ev.binary_sha256"
+        )
+        outer_cols = sql.SQL("*")
+    return _VISIBLE_ENTITIES_BRANCH_TEMPLATE.format(
+        bev_cols=bev_cols,
+        ev_cols=ev_cols,
+        outer_cols=outer_cols,
+    )
+
+
+_VISIBLE_ENTITY_ROWS_BRANCH_SQL: sql.Composed = _build_visible_entities_branch_sql(id_only=False)
+_VISIBLE_ENTITY_IDS_BRANCH_SQL: sql.Composed = _build_visible_entities_branch_sql(id_only=True)
+
+
+def _visible_entities_branch_params(
+    *,
+    company_id: UUID,
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    limit: int,
+    entity_types: Sequence[str] | None,
+    branch: BranchScope,
+) -> tuple[Any, ...]:
+    slot_id, bid, base_seq = _branch_key(branch)
+    eff_base_seq = min(snapshot_seq, base_seq)
+    tok_list = list(principal_tokens)
+    type_list = list(entity_types) if entity_types else None
+    return (
+        slot_id,
+        bid,
+        company_id,
+        snapshot_seq,
+        as_of,
+        slot_id,
+        bid,
+        company_id,
+        snapshot_seq,
+        as_of,
+        snapshot_seq,
+        as_of,
+        tok_list,
+        type_list,
+        type_list,
+        company_id,
+        eff_base_seq,
+        as_of,
+        eff_base_seq,
+        as_of,
+        tok_list,
+        type_list,
+        type_list,
+        limit,
+    )
+
+
+def query_visible_entity_rows_branch(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    limit: int,
+    entity_types: Sequence[str] | None,
+    branch: BranchScope,
+) -> list[tuple[Any, ...]]:
+    """Return authorized ``entity_versions`` rows over ``base(base_seq) ⊕ branch_delta``."""
+    if not principal_tokens or limit <= 0:
+        return []
+    cur.execute(
+        _VISIBLE_ENTITY_ROWS_BRANCH_SQL,
+        _visible_entities_branch_params(
+            company_id=company_id,
+            principal_tokens=principal_tokens,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            limit=limit,
+            entity_types=entity_types,
+            branch=branch,
         ),
     )
     return list(cur.fetchall())
+
+
+def query_visible_entity_ids_branch(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    principal_tokens: Sequence[int],
+    snapshot_seq: int,
+    as_of: datetime,
+    limit: int,
+    entity_types: Sequence[str] | None,
+    branch: BranchScope,
+) -> tuple[str, ...]:
+    """Return authorized ``entity_id`` values over ``base(base_seq) ⊕ branch_delta`` (ID-only)."""
+    if not principal_tokens or limit <= 0:
+        return ()
+    cur.execute(
+        _VISIBLE_ENTITY_IDS_BRANCH_SQL,
+        _visible_entities_branch_params(
+            company_id=company_id,
+            principal_tokens=principal_tokens,
+            snapshot_seq=snapshot_seq,
+            as_of=as_of,
+            limit=limit,
+            entity_types=entity_types,
+            branch=branch,
+        ),
+    )
+    return tuple(str(r[0]) for r in cur.fetchall())
 
 
 def query_single_visible_entity_row_branch(

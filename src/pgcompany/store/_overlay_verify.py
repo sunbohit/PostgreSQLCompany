@@ -563,7 +563,7 @@ def fetch_branch_observed_terminal_state(
         )
         if not toks:
             return frozenset()
-        vis_rows = _overlay_reads.query_visible_entity_rows_branch(
+        vis_ids = _overlay_reads.query_visible_entity_ids_branch(
             cur,
             company_id=company_id,
             principal_tokens=toks,
@@ -573,7 +573,7 @@ def fetch_branch_observed_terminal_state(
             entity_types=None,
             branch=iso,
         )
-        return frozenset(str(r[0]) for r in vis_rows)
+        return frozenset(vis_ids)
 
     authorized_eids = set(_fetch_authorized_eids_at(leg1_max_seq))
     authorized_eids_by_seq: dict[int, frozenset[str]] = {}

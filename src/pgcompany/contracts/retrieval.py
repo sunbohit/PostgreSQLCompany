@@ -216,7 +216,12 @@ class SearchHit:
 
 @dataclass(frozen=True)
 class SearchTimings:
-    """Per-stage wall-clock latency breakdown (milliseconds) for profiling and benchmarks."""
+    """Per-stage wall-clock latency breakdown (milliseconds) for profiling and benchmarks.
+
+    ``sql_ms`` retains backward-compatible Stage-2 total latency (``db_fetch_ms + python_fuse_ms``),
+    while ``db_fetch_ms`` (pure PostgreSQL recall + branch merge) and ``python_fuse_ms`` (Python
+    tokenization, principal-scoped BM25 rescoring, fusion, and deduplication) break it apart.
+    """
 
     embed_ms: float
     sql_ms: float
@@ -224,6 +229,8 @@ class SearchTimings:
     render_ms: float
     total_ms: float
     query_cache_layer: QueryCacheLayer
+    db_fetch_ms: float = 0.0
+    python_fuse_ms: float = 0.0
 
 
 @dataclass(frozen=True)

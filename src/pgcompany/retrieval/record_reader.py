@@ -229,11 +229,16 @@ def _build_record_page(
     span: CharSpan,
     short_threshold: int,
     page_chars: int,
+    outline: tuple[OutlineSection, ...] | None = None,
 ) -> RecordPage:
     total = len(rec.body_text)
     cov = ReadCoverage(total_chars=total, spans=(span,))
     is_long = total > short_threshold
-    outline = extract_document_outline(rec.body_text, fallback_window_chars=page_chars)
+    resolved_outline = (
+        outline
+        if outline is not None
+        else extract_document_outline(rec.body_text, fallback_window_chars=page_chars)
+    )
     has_more = span.char_end < total
     return RecordPage(
         company_id=company_id,
@@ -257,7 +262,7 @@ def _build_record_page(
         total_chars=total,
         returned_span=span,
         text=rec.body_text[span.char_start : span.char_end],
-        outline=outline,
+        outline=resolved_outline,
         read_scope=cov.read_scope,
         has_more=has_more,
         next_char_start=span.char_end if has_more else None,
@@ -369,6 +374,7 @@ def read_record_spans(
                 version=rec.version,
                 branch=branch,
             )
+        shared_outline = extract_document_outline(rec.body_text, fallback_window_chars=page_chars)
         pages: list[RecordPage] = []
         resolved_spans: list[CharSpan] = []
         for raw_sp in spans:
@@ -391,6 +397,7 @@ def read_record_spans(
                     span=sp,
                     short_threshold=short_threshold,
                     page_chars=page_chars,
+                    outline=shared_outline,
                 )
             )
         coverage = ReadCoverage(total_chars=len(rec.body_text), spans=tuple(resolved_spans))

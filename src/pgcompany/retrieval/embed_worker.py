@@ -351,58 +351,107 @@ class EmbedWorker:
 
                 for item in claimed:
                     touched_companies.add(item.company_id)
-                    # Only mark outbox row done once ALL chunks of (entity_id, version) are filled
+
+                check_keys = list(
+                    dict.fromkeys(
+                        (item.company_id, item.entity_id, item.version)
+                        for item in claimed
+                        if item.entity_id and item.version > 0
+                    )
+                )
+                still_missing_keys: set[tuple[UUID, str, int]] = set()
+                if check_keys:
                     cur.execute(
                         """
-                        SELECT EXISTS (
-                            SELECT 1
-                              FROM search_chunks
-                             WHERE company_id = %s
-                               AND entity_id = %s
-                               AND version = %s
-                               AND embedding IS NULL
-                        )
+                        SELECT DISTINCT sc.company_id, sc.entity_id, sc.version
+                          FROM unnest(%s::uuid[], %s::text[], %s::int4[])
+                               AS k(company_id, entity_id, version)
+                          JOIN search_chunks sc
+                            ON sc.company_id = k.company_id
+                           AND sc.entity_id = k.entity_id
+                           AND sc.version = k.version
+                         WHERE sc.embedding IS NULL
                         """,
-                        (item.company_id, item.entity_id, item.version),
+                        (
+                            [k[0] for k in check_keys],
+                            [k[1] for k in check_keys],
+                            [k[2] for k in check_keys],
+                        ),
                     )
-                    still_missing = cur.fetchone()
-                    if still_missing is not None and bool(still_missing[0]):
-                        made_progress = (
-                            embedded_by_item.get((item.company_id, item.entity_id, item.version), 0)
-                            > 0
-                        )
-                        # Release lease immediately for the next micro-batch; refund the lease
-                        # attempt increment whenever forward progress was made so long multi-batch
-                        # documents never falsely exhaust max_attempts.
+                    still_missing_keys = {(r[0], str(r[1]), int(r[2])) for r in cur.fetchall()}
+
+                outbox_created_ats: list[datetime] = []
+                outbox_ids: list[int] = []
+                outbox_statuses: list[str] = []
+                outbox_backoffs: list[int | None] = []
+                outbox_refunds: list[bool] = []
+
+                for item in claimed:
+                    key = (item.company_id, item.entity_id, item.version)
+                    outbox_created_ats.append(item.created_at)
+                    outbox_ids.append(item.outbox_id)
+                    if key in still_missing_keys:
+                        made_progress = embedded_by_item.get(key, 0) > 0
                         if made_progress:
-                            cur.execute(
-                                """
-                                UPDATE outbox
-                                   SET available_after = now(),
-                                       attempts = GREATEST(0, attempts - 1)
-                                 WHERE created_at = %s AND outbox_id = %s
-                                """,
-                                (item.created_at, item.outbox_id),
-                            )
+                            # Release lease immediately for the next micro-batch; refund the lease
+                            # attempt increment whenever forward progress was made so long
+                            # multi-batch documents never falsely exhaust max_attempts.
+                            outbox_statuses.append("pending")
+                            outbox_backoffs.append(0)
+                            outbox_refunds.append(True)
                         else:
-                            cur.execute(
-                                """
-                                UPDATE outbox
-                                   SET available_after = now()
-                                 WHERE created_at = %s AND outbox_id = %s
-                                """,
-                                (item.created_at, item.outbox_id),
+                            next_status = (
+                                "dead" if item.attempts >= self._max_attempts else "pending"
                             )
+                            backoff = min(60, 2 ** min(item.attempts, 6))
+                            outbox_statuses.append(next_status)
+                            outbox_backoffs.append(backoff)
+                            outbox_refunds.append(False)
+                            if next_status == "dead":
+                                total_failed += 1
                     else:
-                        cur.execute(
-                            """
-                            UPDATE outbox
-                               SET status = 'done'
-                             WHERE created_at = %s AND outbox_id = %s
-                            """,
-                            (item.created_at, item.outbox_id),
-                        )
+                        outbox_statuses.append("done")
+                        outbox_backoffs.append(None)
+                        outbox_refunds.append(False)
                         total_done += 1
+
+                if outbox_ids:
+                    cur.execute(
+                        """
+                        UPDATE outbox ob
+                           SET status = v.new_status,
+                               available_after = CASE
+                                   WHEN v.backoff_secs IS NULL THEN ob.available_after
+                                   ELSE now() + make_interval(secs => v.backoff_secs)
+                               END,
+                               attempts = CASE
+                                   WHEN v.refund_attempt THEN GREATEST(0, ob.attempts - 1)::int2
+                                   ELSE ob.attempts
+                               END
+                          FROM unnest(
+                                   %s::timestamptz[],
+                                   %s::bigint[],
+                                   %s::text[],
+                                   %s::int4[],
+                                   %s::boolean[]
+                               ) AS v(
+                                   created_at,
+                                   outbox_id,
+                                   new_status,
+                                   backoff_secs,
+                                   refund_attempt
+                               )
+                         WHERE ob.created_at = v.created_at
+                           AND ob.outbox_id = v.outbox_id
+                        """,
+                        (
+                            outbox_created_ats,
+                            outbox_ids,
+                            outbox_statuses,
+                            outbox_backoffs,
+                            outbox_refunds,
+                        ),
+                    )
 
                 _refresh_company_embed_watermarks(cur, list(touched_companies))
             batches += 1

@@ -683,12 +683,16 @@ class PgHybridRetriever:
                 cur.execute("SET LOCAL TRANSACTION READ ONLY")
                 _execute_stage2(cur, query_vec_lit)
 
+        t_fuse_start = time.perf_counter()
+        db_fetch_ms = (t_fuse_start - t_sql_start) * 1000.0
         ranked = self._fuse_and_deduplicate(
             parsed=parsed,
             candidates=candidates,
             vec_scores=vec_scores,
         )
-        sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
+        t_fuse_end = time.perf_counter()
+        python_fuse_ms = (t_fuse_end - t_fuse_start) * 1000.0
+        sql_ms = (t_fuse_end - t_sql_start) * 1000.0
 
         # ---- Stage 3: Optional Cross-Encoder reranking on concise Top-30 ----
         t_rerank_start = time.perf_counter()
@@ -786,5 +790,7 @@ class PgHybridRetriever:
                 render_ms=render_ms,
                 total_ms=total_ms,
                 query_cache_layer=cache_layer,
+                db_fetch_ms=db_fetch_ms,
+                python_fuse_ms=python_fuse_ms,
             ),
         )
