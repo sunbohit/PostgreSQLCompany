@@ -2,3 +2,6 @@
 532916c5f31e99c9a81045382248a3dcb74b6ca4f3964ac225361f99bb3f7d09:tests/integration/test_log_segments_audit_pg.py:generic-api-key:65
 # Synthetic mock-transport test canary in PR-Facade (not a real credential)
 342f03fca9b130d39c2d15931487d10a18ce205d19188bbedd3260ece36664a6:tests/integration/test_company_facade_e2e_pg.py:generic-api-key:204
+# Synthetic renamed-tool argument placeholder in TC-29 unit test (not a real credential)
+6424f68b6fee9a4a59b86052f8e719d8b8eb6cfab1faccc1fa5655cd8c901296:tests/unit/test_tc29_reward_shaping_sanitizer_and_hygiene_unit.py:generic-api-key:1115
+6424f68b6fee9a4a59b86052f8e719d8b8eb6cfab1faccc1fa5655cd8c901296:tests/unit/test_tc29_reward_shaping_sanitizer_and_hygiene_unit.py:generic-api-key:1151

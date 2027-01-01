@@ -1082,12 +1082,12 @@ def test_harden_tc29_p0_2_p1_2_p1_3_p2_1_p2_2_unit_regressions(tmp_path: Path) -
         parameters_schema={
             "type": "object",
             "properties": {
-                "item_key": {"type": "string"},
+                "item_ref": {"type": "string"},
                 "reason_tag": {"type": "string"},
             },
-            "required": ["item_key"],
+            "required": ["item_ref"],
         },
-        arg_map={"item_key": "entity_id"},
+        arg_map={"item_ref": "entity_id"},
     )
     r_rej_shell = _make_receipt(
         cid,
@@ -1112,7 +1112,7 @@ def test_harden_tc29_p0_2_p1_2_p1_3_p2_1_p2_2_unit_regressions(tmp_path: Path) -
             [
                 (
                     "fetch_item",
-                    {"item_key": "unprefixed_secret_99", "reason_tag": "audit_check"},
+                    {"item_ref": "custom_record_99", "reason_tag": "audit_check"},
                     r_rej_shell,
                 )
             ],
@@ -1148,7 +1148,7 @@ def test_harden_tc29_p0_2_p1_2_p1_3_p2_1_p2_2_unit_regressions(tmp_path: Path) -
             prefix_sha256="e" * 64,
             turns=_make_turns(
                 cid,
-                [("fetch_item", {"opaque_key": "unprefixed_secret_99"}, r_rej_shell)],
+                [("fetch_item", {"opaque_ref": "custom_record_99"}, r_rej_shell)],
                 "I do not have access and cannot confirm it.",
             ),
             verification=_make_ver(overall_passed=True, outcome_score=1.0),
