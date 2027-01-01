@@ -30,6 +30,12 @@ from pgcompany.contracts.bootstrap_sampler import (
 from pgcompany.contracts.config import AppConfig, BudgetConfig, LLMConfig, load_config
 from pgcompany.contracts.kernel import StaleEpochError
 from pgcompany.contracts.observation import MemoryRevocationMode
+from pgcompany.contracts.shocks import (
+    BusinessShockSchedule,
+    ExternalCallbackConfig,
+    MemoryDistillationConfig,
+    WorkBurstConfig,
+)
 from pgcompany.contracts.simulation import (
     BarrierDecisionContext,
     BarrierRateLimitPolicy,
@@ -425,7 +431,12 @@ async def arun_company_simulation(
     max_concurrency: int = 16,
     max_barrier_retries: int = 3,
     max_read_rounds: int = 4,
+    max_write_proposals_per_barrier: int = 2,
     enable_barrier_retrieval_tools: bool = True,
+    work_burst_config: WorkBurstConfig | None = None,
+    external_callback_config: ExternalCallbackConfig | None = None,
+    memory_distillation_config: MemoryDistillationConfig | None = None,
+    shock_schedule: BusinessShockSchedule | None = None,
     resume: bool = False,
     barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
     rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
@@ -530,6 +541,10 @@ async def arun_company_simulation(
         "max_concurrency": max_concurrency,
         "max_barrier_retries": max_barrier_retries,
         "enable_barrier_retrieval_tools": enable_barrier_retrieval_tools,
+        "work_burst_config": work_burst_config,
+        "external_callback_config": external_callback_config,
+        "memory_distillation_config": memory_distillation_config,
+        "shock_schedule": shock_schedule,
         "memory_revocation_mode": memory_revocation_mode,
     }
     if barrier_sleeper is not None:
@@ -566,6 +581,7 @@ async def arun_company_simulation(
                     role=llm_role,
                     role_routing=role_routing,
                     max_read_rounds=max_read_rounds,
+                    max_write_proposals_per_barrier=max_write_proposals_per_barrier,
                 )
                 sched = DiscreteEventScheduler(
                     conn_factory=conn_factory,
@@ -666,7 +682,12 @@ def run_company_simulation(
     max_concurrency: int = 16,
     max_barrier_retries: int = 3,
     max_read_rounds: int = 4,
+    max_write_proposals_per_barrier: int = 2,
     enable_barrier_retrieval_tools: bool = True,
+    work_burst_config: WorkBurstConfig | None = None,
+    external_callback_config: ExternalCallbackConfig | None = None,
+    memory_distillation_config: MemoryDistillationConfig | None = None,
+    shock_schedule: BusinessShockSchedule | None = None,
     resume: bool = False,
     barrier_timeout_policy: BarrierTimeoutPolicy = "halt",
     rate_limit_policy: BarrierRateLimitPolicy = "retry_then_halt",
@@ -714,7 +735,12 @@ def run_company_simulation(
             max_concurrency=max_concurrency,
             max_barrier_retries=max_barrier_retries,
             max_read_rounds=max_read_rounds,
+            max_write_proposals_per_barrier=max_write_proposals_per_barrier,
             enable_barrier_retrieval_tools=enable_barrier_retrieval_tools,
+            work_burst_config=work_burst_config,
+            external_callback_config=external_callback_config,
+            memory_distillation_config=memory_distillation_config,
+            shock_schedule=shock_schedule,
             resume=resume,
             barrier_timeout_policy=barrier_timeout_policy,
             rate_limit_policy=rate_limit_policy,

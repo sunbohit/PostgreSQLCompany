@@ -23,6 +23,12 @@ from typing import Any
 from uuid import UUID
 
 from pgcompany.contracts.observation import MemoryRevocationMode
+from pgcompany.contracts.shocks import (
+    BusinessShockSchedule,
+    ExternalCallbackConfig,
+    MemoryDistillationConfig,
+    WorkBurstConfig,
+)
 from pgcompany.contracts.simulation import (
     PHASE_DECISION,
     PHASE_DELIVERY,
@@ -45,7 +51,12 @@ from pgcompany.simulation._network_backoff import (
     network_backoff_sleep,
     network_jitter_uniform,
 )
+from pgcompany.simulation._work_burst import PostBarrierEvolutionController
 from pgcompany.simulation.barrier import BarrierDecider, ConnFactory, DecisionBarrier
+from pgcompany.simulation.shocks import (
+    build_business_shock_phase0_handlers,
+    schedule_business_shocks,
+)
 from pgcompany.store import sim_queue_repo
 
 PhaseEventHandler = Callable[
@@ -85,6 +96,11 @@ class DiscreteEventScheduler:
         shell_profile: ToolShellProfile | None = None,
         prompt_override_dir: str | Path | None = None,
         enable_barrier_retrieval_tools: bool = True,
+        work_burst_config: WorkBurstConfig | None = None,
+        external_callback_config: ExternalCallbackConfig | None = None,
+        memory_distillation_config: MemoryDistillationConfig | None = None,
+        shock_schedule: BusinessShockSchedule | None = None,
+        root_seed: str = "pgcompany",
         allowed_lifecycle_states: Sequence[str] = sim_queue_repo.DEFAULT_SCHEDULER_WRITABLE_STATES,
         _on_proposals_gathering: Callable[[datetime, tuple[SimEvent, ...]], Awaitable[None] | None]
         | None = None,
@@ -102,7 +118,17 @@ class DiscreteEventScheduler:
         self._conn_factory = conn_factory
         self._company_id = company_id
         self._worker_epoch = worker_epoch
-        self._phase0_handlers: dict[str, PhaseEventHandler] = dict(phase0_handlers or {})
+        merged_phase0: dict[str, PhaseEventHandler] = {}
+        if shock_schedule is not None and shock_schedule.total_count > 0:
+            merged_phase0.update(
+                build_business_shock_phase0_handlers(
+                    memory_revocation_mode=memory_revocation_mode,
+                    allowed_lifecycle_states=allowed_lifecycle_states,
+                )
+            )
+        if phase0_handlers:
+            merged_phase0.update(phase0_handlers)
+        self._phase0_handlers: dict[str, PhaseEventHandler] = merged_phase0
         self._phase2_handlers: dict[str, PhaseEventHandler] = dict(phase2_handlers or {})
         self._allowed_states = tuple(allowed_lifecycle_states)
         self._max_barrier_retries = max_barrier_retries
@@ -110,6 +136,34 @@ class DiscreteEventScheduler:
         self._barrier_retry_max_delay = float(barrier_retry_max_delay_seconds)
         self._barrier_sleeper = barrier_sleeper
         self._barrier_retries: int = 0
+        self._post_barrier_controller: PostBarrierEvolutionController | None = (
+            PostBarrierEvolutionController(
+                conn_factory=conn_factory,
+                company_id=company_id,
+                worker_epoch=worker_epoch,
+                root_seed=root_seed,
+                work_burst_config=work_burst_config,
+                external_callback_config=external_callback_config,
+                memory_distillation_config=memory_distillation_config,
+                memory_revocation_mode=memory_revocation_mode,
+                allowed_lifecycle_states=self._allowed_states,
+            )
+            if (
+                work_burst_config is not None
+                or external_callback_config is not None
+                or memory_distillation_config is not None
+            )
+            else None
+        )
+        if shock_schedule is not None and shock_schedule.total_count > 0:
+            with self._conn_factory() as sconn:
+                schedule_business_shocks(
+                    sconn,
+                    company_id=self._company_id,
+                    worker_epoch=self._worker_epoch,
+                    schedule=shock_schedule,
+                    allowed_lifecycle_states=self._allowed_states,
+                )
         self._barrier = DecisionBarrier(
             conn_factory=conn_factory,
             company_id=company_id,
@@ -127,6 +181,7 @@ class DiscreteEventScheduler:
             shell_profile=shell_profile,
             prompt_override_dir=prompt_override_dir,
             enable_barrier_retrieval_tools=enable_barrier_retrieval_tools,
+            post_barrier_controller=self._post_barrier_controller,
             allowed_lifecycle_states=self._allowed_states,
             _on_proposals_gathering=_on_proposals_gathering,
         )
@@ -397,6 +452,7 @@ class DiscreteEventScheduler:
             stop_reason = "max_timestamps_reached"
 
         end_clock, _ = self.current_clock_and_horizon()
+        pbc = self._post_barrier_controller
         return SchedulerRunResult(
             company_id=self._company_id,
             start_clock=start_clock,
@@ -409,6 +465,10 @@ class DiscreteEventScheduler:
             stop_reason=stop_reason,
             steps=tuple(steps),
             barrier_retries=self._barrier_retries,
+            work_bursts_enqueued=pbc.work_bursts_enqueued if pbc is not None else 0,
+            window_exhausted_stops=len(pbc.window_exhausted_records) if pbc is not None else 0,
+            external_callbacks_enqueued=(pbc.external_callbacks_enqueued if pbc is not None else 0),
+            memories_distilled=pbc.memories_distilled if pbc is not None else 0,
         )
 
 

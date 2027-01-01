@@ -51,14 +51,26 @@ from pgcompany.simulation.local_clock import ActorLocalClock
 
 _MAX_RECEIPT_CONTENT_CHARS: int = 4_000
 
+_CREATION_TOOLS_FOR_COOLDOWN: frozenset[str] = frozenset(
+    {
+        "create_issue",
+        "publish_document",
+        "issue_rfq",
+        "send_message",
+        "schedule_meeting",
+        "create_approval_request",
+    }
+)
+
 _WAIT_MARKER_RE = re.compile(
-    r"^\s*WAIT:(waiting_dependency|need_clarification|no_actionable_work)\b",
+    r"^\s*WAIT:(waiting_dependency|need_clarification|window_exhausted|no_actionable_work)\b",
     flags=re.IGNORECASE,
 )
 
 _WAIT_OPTIONS_BULLETS = (
     "- `WAIT:waiting_dependency — <reason>` (blocked on an external or colleague deliverable)\n"
     "     - `WAIT:need_clarification — <reason>` (missing required decision input)\n"
+    "     - `WAIT:window_exhausted — <reason>` (insufficient remaining shift time today)\n"
     "     - `WAIT:no_actionable_work — <reason>` (no open work requires action now)"
 )
 
@@ -136,9 +148,59 @@ def parse_structured_wait_marker(text: str) -> WaitReason | None:
                 return "waiting_dependency"
             if raw == "need_clarification":
                 return "need_clarification"
+            if raw == "window_exhausted":
+                return "window_exhausted"
             return "no_actionable_work"
         break
     return None
+
+
+def build_adjacent_action_cooldown_hint(
+    recent_tools: Sequence[str],
+    ctx: BarrierDecisionContext,
+) -> str | None:
+    """Return a gentle dynamic-tail cooldown hint if actor repeated a creation tool 2x in a row
+    while unhandled obligations, pending approvals, open PRs, or incoming messages remain.
+
+    Never forces ``tool_choice`` and never injects artificial output quotas.
+    """
+    if len(recent_tools) < 2:
+        return None
+    last_tool = recent_tools[-1]
+    if last_tool not in _CREATION_TOOLS_FOR_COOLDOWN or recent_tools[-2] != last_tool:
+        return None
+
+    pending_items: list[str] = [
+        f"obligation {ob.obligation_id} ({ob.state}, source={ob.source_entity_id})"
+        for ob in ctx.active_obligations
+        if ob.owner_id == ctx.actor_id and ob.state in ("open", "waiting")
+    ]
+    for rec in ctx.observation.records:
+        st = str(rec.metadata.get("status") or "").lower()
+        if rec.entity_type == "pull_request" and st == "open" and rec.actor_id != ctx.actor_id:
+            pending_items.append(f"open PR {rec.entity_id} ({rec.title})")
+        elif (
+            rec.entity_type == "approval_request"
+            and st == "pending"
+            and rec.actor_id != ctx.actor_id
+        ):
+            pending_items.append(f"pending approval {rec.entity_id} ({rec.title})")
+        elif (
+            rec.entity_type in ("message", "system_notice")
+            and rec.actor_id != ctx.actor_id
+            and ctx.actor_id in (rec.metadata.get("recipients") or ())
+        ):
+            pending_items.append(f"incoming message {rec.entity_id} ({rec.title})")
+
+    if not pending_items:
+        return None
+    shown = "; ".join(pending_items[:5])
+    extra = f" (+{len(pending_items) - 5} more)" if len(pending_items) > 5 else ""
+    return (
+        f"[COOLDOWN NOTE] You called `{last_tool}` in your previous two consecutive turns while "
+        f"existing actionable items await attention: {shown}{extra}. Consider reviewing or "
+        f"advancing these existing items instead of mechanically creating duplicate records."
+    )
 
 
 def _format_receipt_for_history(receipt: ToolExecutionReceipt) -> str:
@@ -219,10 +281,13 @@ class LLMBarrierDecider:
         async_compactor: LLMBackedCompactor | None = None,
         max_dialog_chars: int = 16_000,
         max_read_rounds: int = 4,
+        max_write_proposals_per_barrier: int = 2,
         role_routing: Sequence[RoleRoutingRule] = (),
     ) -> None:
         if max_read_rounds < 0:
             raise ValueError("LLMBarrierDecider.max_read_rounds must be >= 0")
+        if type(max_write_proposals_per_barrier) is not int or max_write_proposals_per_barrier < 1:
+            raise ValueError("LLMBarrierDecider.max_write_proposals_per_barrier must be >= 1")
         self._provider = provider
         self._role = role
         self._profile_id = profile_id
@@ -236,9 +301,11 @@ class LLMBarrierDecider:
         self._async_compactor = async_compactor
         self._max_dialog_chars = max_dialog_chars
         self._max_read_rounds = max_read_rounds
+        self._max_write_proposals = max_write_proposals_per_barrier
         self._builders: dict[tuple[UUID, str], HierarchicalContextBuilder] = {}
         self._histories: dict[tuple[UUID, str], list[LLMMessage]] = {}
         self._turn_counts: dict[tuple[UUID, str], int] = {}
+        self._recent_committed_tools: dict[tuple[UUID, str], list[str]] = {}
         self._pending_turns: dict[str, _PendingActorTurn] = {}
 
     def resolve_role_for_actor(self, actor: ActorIdentity | None) -> str | None:
@@ -327,6 +394,14 @@ class LLMBarrierDecider:
 
         self._histories[pending.actor_key] = new_history
         self._turn_counts[pending.actor_key] = self._turn_counts.get(pending.actor_key, 0) + 1
+        committed_names = [
+            r.canonical_tool_name for r in receipts if r.status in ("committed", "scheduled")
+        ]
+        if committed_names:
+            trail = self._recent_committed_tools.setdefault(pending.actor_key, [])
+            trail.append(committed_names[0])
+            if len(trail) > 4:
+                del trail[:-4]
 
     async def propose(self, ctx: BarrierDecisionContext) -> BarrierProposal:
         builder = self._get_builder(ctx)
@@ -348,6 +423,11 @@ class LLMBarrierDecider:
                 except ValueError:
                     work_window = None
 
+        cooldown_hint = build_adjacent_action_cooldown_hint(
+            self._recent_committed_tools.get(key, ()), ctx
+        )
+
+        phase2_reads: list[tuple[str, int, str]] = []
         try:
             assembled = await builder.aassemble(
                 obs=ctx.observation,
@@ -366,6 +446,11 @@ class LLMBarrierDecider:
             )
 
             turn_messages: list[LLMMessage] = list(assembled.messages)
+            if cooldown_hint and turn_messages and turn_messages[-1].role == "user":
+                turn_messages[-1] = LLMMessage(
+                    role="user",
+                    content=f"{turn_messages[-1].content}\n\n{cooldown_hint}",
+                )
             total_model_calls = 0
             resp = None
             valid_calls: tuple[LLMToolCall, ...] = ()
@@ -406,6 +491,18 @@ class LLMBarrierDecider:
                     for tc in valid_calls:
                         args = tc.arguments if tc.arguments is not None else {}
                         rcpt = await asyncio.to_thread(ctx.read_tool_runner, tc.name, args)
+                        if rcpt.status == "committed" and isinstance(
+                            rcpt.result.get("entity_id"), str
+                        ):
+                            raw_ver = rcpt.result.get("version")
+                            ver_int = int(raw_ver) if isinstance(raw_ver, int) else 1
+                            phase2_reads.append(
+                                (
+                                    str(rcpt.result["entity_id"]),
+                                    max(1, ver_int),
+                                    str(rcpt.result.get("title") or rcpt.result["entity_id"]),
+                                )
+                            )
                         turn_messages.append(
                             LLMMessage(
                                 role="tool",
@@ -419,6 +516,17 @@ class LLMBarrierDecider:
 
             if resp is None:  # pragma: no cover - loop always executes at least once
                 raise RuntimeError("LLMBarrierDecider produced no response")
+
+            # Enforce restrained max_write_proposals_per_barrier (default 2: e.g. write + notify)
+            capped_calls: list[LLMToolCall] = []
+            write_calls_kept = 0
+            for tc in valid_calls:
+                if tc.name in ctx.read_only_tool_names:
+                    capped_calls.append(tc)
+                elif write_calls_kept < self._max_write_proposals:
+                    capped_calls.append(tc)
+                    write_calls_kept += 1
+            valid_calls = tuple(capped_calls)
 
             # Stash tentative turn ONLY; never mutate _histories until Phase 3 commits!
             self._pending_turns[ctx.event.dedup_token] = _PendingActorTurn(
@@ -471,6 +579,7 @@ class LLMBarrierDecider:
                 prompt_sha256=combined_prompt_sha,
                 model_calls=total_model_calls,
                 raw_text=resp.text,
+                phase2_read_entities=tuple(phase2_reads),
             )
 
         wait_reason = parse_structured_wait_marker(resp.text)
@@ -488,6 +597,7 @@ class LLMBarrierDecider:
                 prompt_sha256=combined_prompt_sha,
                 model_calls=total_model_calls,
                 raw_text=resp.text,
+                phase2_read_entities=tuple(phase2_reads),
             )
         return BarrierProposal(
             event=ctx.event,
@@ -501,6 +611,7 @@ class LLMBarrierDecider:
             prompt_sha256=combined_prompt_sha,
             model_calls=total_model_calls,
             raw_text=resp.text,
+            phase2_read_entities=tuple(phase2_reads),
         )
 
 
@@ -509,6 +620,7 @@ __all__ = [
     "LLMBarrierDecider",
     "StubBarrierDecider",
     "StubHandler",
+    "build_adjacent_action_cooldown_hint",
     "format_reservation_guidance",
     "parse_structured_wait_marker",
     "render_barrier_activation_prompt",

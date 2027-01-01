@@ -70,6 +70,10 @@ from pgcompany.simulation._barrier_deciders import (
     parse_structured_wait_marker,
     render_barrier_activation_prompt,
 )
+from pgcompany.simulation._work_burst import (
+    BarrierPostActionBundle,
+    PostBarrierEvolutionController,
+)
 from pgcompany.simulation.observe import observe, observe_actor_obligations
 from pgcompany.store import bootstrap_repo, sim_queue_repo
 
@@ -111,6 +115,7 @@ class DecisionBarrier:
         prompt_override_dir: str | Path | None = None,
         enable_barrier_retrieval_tools: bool = True,
         retriever: PgHybridRetriever | None = None,
+        post_barrier_controller: PostBarrierEvolutionController | None = None,
         allowed_lifecycle_states: Sequence[str] = sim_queue_repo.DEFAULT_SCHEDULER_WRITABLE_STATES,
         _on_proposals_gathering: Callable[[datetime, tuple[SimEvent, ...]], Awaitable[None] | None]
         | None = None,
@@ -151,6 +156,7 @@ class DecisionBarrier:
         self._prompt_override_dir = prompt_override_dir
         self._enable_barrier_retrieval_tools = enable_barrier_retrieval_tools
         self._retriever: PgHybridRetriever | None = retriever
+        self._post_barrier_controller = post_barrier_controller
         self._allowed_states = tuple(allowed_lifecycle_states)
         self._on_proposals_gathering = _on_proposals_gathering
 
@@ -383,6 +389,7 @@ class DecisionBarrier:
         """Phase 3 (short PG transactions): apply proposals strictly by ``reserved_seq ASC``."""
         ordered_proposals = sorted(proposals, key=lambda p: p.event.reserved_seq)
         records: list[BarrierCommitRecord] = []
+        bundles: list[BarrierPostActionBundle] = []
         latest_commit_seq = observed_seq
 
         with self._conn_factory() as conn:
@@ -532,6 +539,22 @@ class DecisionBarrier:
                 on_committed = getattr(self._decider, "on_barrier_committed", None)
                 if callable(on_committed):
                     on_committed(event=ev, records=tuple(ev_records), receipts=tuple(ev_receipts))
+                bundles.append(
+                    BarrierPostActionBundle(
+                        event=ev,
+                        proposal=bp,
+                        records=tuple(ev_records),
+                        receipts=tuple(ev_receipts),
+                    )
+                )
+
+        if self._post_barrier_controller is not None and bundles:
+            self._post_barrier_controller.on_barrier_completed(
+                barrier_time=barrier_time,
+                observed_seq=observed_seq,
+                latest_commit_seq=latest_commit_seq,
+                bundles=tuple(bundles),
+            )
 
         return tuple(records), latest_commit_seq
 

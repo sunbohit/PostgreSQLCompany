@@ -188,6 +188,7 @@ class BarrierProposal:
     model_calls: int = 0
     raw_text: str = ""
     notes: str = ""
+    phase2_read_entities: tuple[tuple[str, int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -303,6 +304,10 @@ class SchedulerRunResult:
     stop_reason: SchedulerStopReason
     steps: tuple[StepTimestampResult, ...] = field(default_factory=tuple)
     barrier_retries: int = 0
+    work_bursts_enqueued: int = 0
+    window_exhausted_stops: int = 0
+    external_callbacks_enqueued: int = 0
+    memories_distilled: int = 0
 
 
 __all__ = [

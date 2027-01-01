@@ -14,10 +14,13 @@ from pgcompany.operations.inspector import (
     inspect_real_artifact_slice,
     list_control_interventions,
 )
+from pgcompany.operations.story_viewer import StoryViewerResult, export_company_story_html
 
 __all__ = [
     "Director",
+    "StoryViewerResult",
     "explain_visibility_gap",
+    "export_company_story_html",
     "export_downstream_adapter_package",
     "export_enterprise_archive",
     "export_enterprise_archive_batch",

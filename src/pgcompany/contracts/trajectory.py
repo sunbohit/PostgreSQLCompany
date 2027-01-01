@@ -30,12 +30,22 @@ from pgcompany.contracts.verification import (
 MessageProducer = Literal["system_prompt", "agent_generated", "env_returned"]
 TurnRole = Literal["system", "assistant", "tool", "user"]
 ProposalKind = Literal["tool_call", "final_response", "wait"]
-WaitReason = Literal["waiting_dependency", "no_actionable_work", "need_clarification"]
+WaitReason = Literal[
+    "waiting_dependency",
+    "need_clarification",
+    "window_exhausted",
+    "no_actionable_work",
+]
 
 _VALID_PRODUCERS: frozenset[str] = frozenset({"system_prompt", "agent_generated", "env_returned"})
 _VALID_PROPOSAL_KINDS: frozenset[str] = frozenset({"tool_call", "final_response", "wait"})
 _VALID_WAIT_REASONS: frozenset[str] = frozenset(
-    {"waiting_dependency", "no_actionable_work", "need_clarification"}
+    {
+        "waiting_dependency",
+        "need_clarification",
+        "window_exhausted",
+        "no_actionable_work",
+    }
 )
 
 
