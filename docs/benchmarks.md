@@ -75,15 +75,28 @@ uv run python scripts/bench_retrieval.py --docs 10000
 uv run python benchmarks/bench_overlay_rollout.py --rounds 5 --concurrency 64
 ```
 
-Five rounds of 64 concurrent branches reused the same frozen company across eight storage slots. **320 of 320** scripted rollouts passed verification. Each exercised observation, search, a write, a reservation conflict and cleanup.
+Five rounds of 64 concurrent branches reused the same frozen company. Each round placed all its branches in one of eight preallocated slots, rotating slots between rounds. **320 of 320** scripted rollouts passed verification. Each branch approved the same request, edited the same document and reserved the same room and time without affecting the others.
 
-| Measurement | Result | Interpretation |
+| Metric | Result | Scope |
 |---|---:|---|
-| Uncontended step, median | 23.05 ms | Latency of a single hot step |
-| Burst throughput | 110.4 steps/s | Combined work across all clients without model inference |
-| Slowest observed slot recycle | 44.24 ms | Batch cleanup, not a per-step cost |
+| Warm step (p50) | 23.05 ms | Uncontended, minus pool wait |
+| Burst rate | 110.4 steps/s | All clients, no inference |
+| Max slot recycle | 44.24 ms | Batch cleanup, not per step |
 
 **9.05 ms per step is the reciprocal of throughput**, not the time a client waits. The harness uses a client pool of up to 24 connections; simultaneous requests may queue. The run left the base unchanged, no new catalog objects, no residual overlay rows and no idle transactions.
+
+### What counts as a step? {#rollout-timing}
+
+The [benchmark](https://github.com/sunbohit/PostgreSQLCompany/blob/main/benchmarks/bench_overlay_rollout.py) times `read_record`, `approve_request`, `publish_document`, `schedule_meeting` and a separate lexical search (`enable_vector=False`). The median comes from these five operations in one warm, uncontended run. It is **neither reset latency nor a write-only median**.
+
+**Throughput** divides the number of timed operations by the elapsed time across all rounds. Unlike the step timers, the round clock includes branch allocation, `reset()`, the final response, `verify()`, `release()` and batch cleanup.
+
+**Which write path?** `LocalEnvSession` defaults to `refresh_observation_on_write=True`: after a committed or scheduled action with a commit sequence, it reruns `observe()`. The benchmark sets `refresh_observation_on_write=False`. The write still runs and returns a receipt, but the step reuses the previous observation. Verification still checks the resulting state.
+
+**Report the host.** Native PostgreSQL 17 on Linux and a client reaching Docker Desktop on Windows or macOS across a VM network boundary can have different round-trip costs. Report the host, client and database placement, pool size, concurrency and cache state before comparing throughput or latency.
+
+!!! note "Planned comparison, not measured here"
+    The script does **not** yet accept `--breakdown`. To compare with container-based environments, the proposed breakdown separates five costs: reset, write without refresh, write with a full observation refresh, BM25 search, and verification plus release.
 
 ## Company creation and forks {#forks}
 

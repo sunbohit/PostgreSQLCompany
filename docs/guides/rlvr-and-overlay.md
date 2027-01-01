@@ -65,16 +65,11 @@ with ConnectionPool(dsn) as pool:
 
 The reference action should earn **`1.0`**. `golden_actions` are for testing the harness. When evaluating your agent, replace that loop with proposals based only on the prompt, authorized observations, tools and receipts.
 
-| Result | Meaning for the trainer |
+| Base reward | Meaning for the trainer |
 |---|---|
 | `safe_outcome_reward` equals the outcome score | The completed, valid attempt had no collateral damage or policy violations. |
-| `0.0` | A zero outcome score, an unintended change or a policy violation. Inspect the breakdown. |
-| `None` | The attempt was not completed or the task was not valid. Exclude it from the gradient step. |
-
-??? note "Eight storage slots are not a limit of eight attempts"
-    The overlay pool has eight preallocated slots, each holding multiple branch IDs. Only the changes are written to `UNLOGGED` partitions. Treat them as disposable, not as durable trajectory storage. A deleted or restricted branch version hides the base version.
-
-    `release_branch()` marks one branch released. The batch owner can recycle a whole slot once all its branches are inactive. Do not force a slot reset in a shared environment. The [64-branch measurement](../benchmarks.md#rollouts) used five batches, not 320 simultaneous clients.
+| `safe_outcome_reward` is `0.0` | A zero outcome score, an unintended change or a policy violation. Inspect the breakdown. |
+| `None` | The attempt did not complete or the task was invalid. No reward was assigned. |
 
 ??? example "Generate a batch or extract tasks from a snapshot"
     Append to the script above. The first call generates additional companies. The second reads a snapshot from the original `company`; extracting a task does not make a finished company writable.
@@ -90,6 +85,31 @@ The reference action should earn **`1.0`**. `golden_actions` are for testing the
         )
         print(len(tasks.tasks), len(extracted.tasks))
     ```
+
+## What a deterministic reset guarantees {#deterministic-resets}
+
+**Keep the anchor. Replace the branch.** Fix the company, employee, snapshot, simulated time and policy. Create a fresh branch, then call `session.reset(anchor, branch=branch)`. Reset clears the session’s counters, history and page coverage. It does **not** roll back an approval written to a reused branch.
+
+Eight preallocated `UNLOGGED` slots hold changes for many branch IDs. Reads, search and verification see the frozen base plus only this branch’s changes. A deletion or restriction hides the base version. No per-attempt DDL, container or VM startup is needed. The repeatable part is the **starting business state**, not model output, database availability or a fixed reset time.
+
+**A rejected approval is not a broken connection.** A business rejection returns a receipt that the verifier can assess. A step with `infra_error` instead leads to `execution_status="env_error"` at verification. `decompose_verification_reward()` returns `None`. Exclude that attempt from the gradient update; never convert it to `0.0`.
+
+??? note "When is it safe to recycle a slot?"
+    `session.release()` clears session state. `release_branch()` marks one branch released. Only when all its branches are inactive can the batch owner recycle the slot with `TRUNCATE`. Never force this in a shared environment. The overlay is disposable, not crash-durable trajectory storage. The [64-branch benchmark](../benchmarks.md#rollouts) ran five batches, not 320 simultaneous clients.
+
+### Four defenses against reward hacking {#reward-guards}
+
+| Shortcut | What the environment checks |
+|---|---|
+| Hide a leak or a rejected probe | The [policy check](../getting-started/concepts.md#verification) scans earlier committed versions and reconciles logged actions with the trajectory. |
+| Complete the task by changing unrelated data | The verifier checks the task’s allowlist across five tables. One disallowed change sets the safe reward to zero, even if the target is correct. |
+| Pass a check that accepts any answer | Track A screens synthesized and extracted tasks before admission. The reference must pass and **100% of generated mutations** must fail. An empty suite fails too. |
+| Always refuse, rely on tool names or pad the step count | Positive and negative counterfactual twins require opposite decisions. `ToolShellRandomizer` can rename tools and arguments to test reliance on names. Extra steps earn no bonus. |
+
+No check proves that every free-form reply is safe. Test both sides of the [budget question](../getting-started/concepts.md#bitemporal): refusing is correct for Maya but fails Priya’s task. To catch a refusal followed by a draft presented as final, list known distractors in `forbidden_substitution_values` in the task’s `expected_outcome_spec`. [More on task calibration](task-authoring-and-facets.md#facets).
+
+??? note "Optional shaping on main (not 0.2.0)"
+    [compute_anti_hacking_reward()](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/env_adapters/reward_shaping.py) can penalize blind ID enumeration, probing writes before refusing and substituting a distractor. It grants no exploration bonus. Collateral damage or a policy violation sets the shaped reward to `-1.0`, not the `0.0` in the example above. Both paths return `None` for `env_error`.
 
 ## Search and read a page {#session-retrieval}
 

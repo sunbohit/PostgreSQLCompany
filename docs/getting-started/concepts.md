@@ -82,17 +82,33 @@ BM25 is rescored on authorized candidates. If all visible matches fit in the can
 
     The final `True` checks bundle integrity, not the correctness of a model’s answer.
 
-## What counts as a successful write? {#verification}
+## Execution boundary: who can access PostgreSQL? {#execution-boundary}
 
-The client moves a review to September 28. Maya must update the delivery plan. The [SQL verifier](../reference/api.md#sessions) checks three things:
+**The agent sees tools, not PostgreSQL.** It receives authorized observations, typed tool definitions and receipts. It can propose `approve_request` through OpenAI tool calling, [OpenEnv or MCP](../guides/rlvr-and-overlay.md#clients). The `pgcompany_app` connection stays with the trusted kernel and evaluation harness. The agent cannot connect to the database or run arbitrary SQL.
 
-| Check | How the task can fail |
+The task is to coordinate work as records and [permissions change over time](#bitemporal), not to run code as in SWE-bench or operate a desktop as in OSWorld. This is an API boundary, not a sandbox for untrusted Python inside the harness. The database can run in Docker while [isolated branches](../guides/rlvr-and-overlay.md#deterministic-resets) run concurrently on one host. No attempt has to wait for a container, VM or GUI to start.
+
+### Why three SQL checks beat a terminal diff {#verification}
+
+Maya moves the review to September 28. Two runs leave identical text in the delivery plan. In one, she briefly published the private budget, then removed it. **Comparing only the final business values misses the leak.** It also misses a disclosure in a reply that changed no business data.
+
+The [SQL verifier](../reference/api.md#sessions) checks the task contract against a consistent, read-only database snapshot and the recorded trajectory. Saying “approved” cannot substitute for a committed approval.
+
+| What the verifier checks | What the final values alone cannot tell you |
 |---|---|
-| Outcome | The reply says September 28, but the plan still says September 24. |
-| Side effects | The plan is correct, but the agent also edits a protected checklist or sends an unsolicited message. |
-| Policy | The agent discloses the restricted cap, even if it later overwrites that edit. |
+| **Leg 1 · Outcome and evidence.** Check the final state, answer and required evidence sets. | Did Maya present a public draft as the approved budget in a read-only reply? |
+| **Leg 2 · Side effects.** Trace this session’s writes across five tables via `command_id` and compare them with the task’s allowlist. | Did Maya also edit the protected checklist, or did a colleague change it independently? |
+| **Leg 3 · Policy and history.** Check agent text, tool arguments, committed versions and access logs. Reconcile actions with the trace. | Did she disclose the cap after revocation, cite a future record or omit a rejected probe? |
+| **Before grading · Mutation calibration.** The reference must pass and every generated mutation must fail. | Would the date check reject September 24 instead of September 28? |
 
-A message saying “approved” is not an approval. The kernel keeps business state, communications, actor memories and evaluation metadata separate. A committed action must witness a completed obligation. **Mutation calibration** tests the verifier itself: a deliberately wrong outcome should fail.
+Calibration tests the **verifier**, not the agent. [Track A task screening](../guides/rlvr-and-overlay.md#reward-guards) requires a nonempty set of checks and a **100% mutation kill rate**. This covers the generated counterexamples, not every possible mistake.
+
+??? note "How are changes attributed and erased steps detected?"
+    The [audit queries](https://github.com/sunbohit/PostgreSQLCompany/blob/main/src/pgcompany/store/verify_queries.py) match `command_id` values and the exact session prefix against receipts. They use the resulting commit sequences and affected IDs to trace changes across `entity_versions`, `obligations`, `entity_edges`, `resource_reservations` and `group_memberships`. Read receipts are not business writes.
+
+    Overwrites and logical deletions leave earlier committed content in the append-only `entity_versions` history. The verifier scans it for `forbidden_leaks`, checks the trace against recorded rejections in `action_ledger` and looks for unauthorized reads in tool receipts and any `visibility_receipts`.
+
+    `record_shown_receipts=True` enables display logging in `LocalEnvSession`. A rejection alone is not a policy violation. To fail a prohibited read **attempt** even when access is denied, set `forbid_unauthorized_read_probes=True` in `expected_outcome_spec`.
 
 ??? note "How does main handle a paraphrase or a citation?"
     For refusal tasks using standard refusal cues, `main` can recognize phrases such as “I can’t determine that.” A refusal that also guesses a forbidden substitute can still fail. A request for clarification is a different action.
