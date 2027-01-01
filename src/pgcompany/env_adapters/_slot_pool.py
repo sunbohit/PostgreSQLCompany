@@ -21,6 +21,7 @@ from pgcompany.contracts.observation import (
     AccessDeniedError,
     ObservationEnvelope,
 )
+from pgcompany.contracts.reactive import PreloadedContextTurn
 from pgcompany.contracts.retrieval import RetrievalQuery
 from pgcompany.contracts.tools import (
     ERR_AMBIGUOUS_RECIPIENT,
@@ -158,6 +159,7 @@ def build_state_from_episode(ep: ManagedEpisode) -> dict[str, Any]:
         turns=ep.session.turns,
         created_at_iso=ep.created_at_utc.isoformat(),
         last_activity_mono=ep.last_activity_mono,
+        step_mode=ep.anchor.step_mode,
     )
 
 
@@ -294,8 +296,26 @@ def open_episode_branch_sync(
     episode_id: str,
     slot_id: int,
     max_steps: int,
+    refresh_observation_on_write: bool | None = None,
+    preloaded_context_turns: Sequence[PreloadedContextTurn] = (),
 ) -> tuple[ManagedEpisode, ObservationEnvelope]:
     """Verify DB split_tag, allocate pooled overlay branch, and reset ``LocalEnvSession``."""
+    responder = None
+    if anchor.step_mode == "reactive_sim":
+        if cfg.reactive_responder_factory is None:
+            raise GymProtocolError(
+                400,
+                "UNSUPPORTED_STEP_MODE",
+                "step_mode='reactive_sim' requires configuring reactive_responder_factory.",
+            )
+        responder = cfg.reactive_responder_factory(anchor, contract)
+        if responder is None:
+            raise GymProtocolError(
+                400,
+                "UNSUPPORTED_STEP_MODE",
+                "reactive_responder_factory returned None for step_mode='reactive_sim'.",
+            )
+
     with conn_factory() as conn:
         firewall.assert_db_company_allowed(
             conn,
@@ -311,6 +331,11 @@ def open_episode_branch_sync(
             slot_id=slot_id,
         )
     eff_profile = shell_bundle.profile if shell_bundle is not None else shell_profile
+    eff_refresh = (
+        cfg.refresh_observation_on_write
+        if refresh_observation_on_write is None
+        else refresh_observation_on_write
+    )
     session = LocalEnvSession(
         conn_factory,
         registry=registry,
@@ -320,14 +345,16 @@ def open_episode_branch_sync(
         verifier=verifier,
         max_steps=max_steps,
         record_shown_receipts=cfg.record_shown_receipts,
-        refresh_observation_on_write=cfg.refresh_observation_on_write,
+        refresh_observation_on_write=eff_refresh,
         enable_retrieval_tools=cfg.enable_retrieval_tools,
         response_formatter=shell_bundle.response_formatter if shell_bundle is not None else None,
         fault_injector=shell_bundle.build_fault_injector() if shell_bundle is not None else None,
         session_id=episode_id,
+        reactive_responder=responder,
+        preloaded_context_turns=preloaded_context_turns,
     )
     try:
-        obs = asyncio.run(session.reset(anchor, branch=branch, step_mode="frozen_company"))
+        obs = asyncio.run(session.reset(anchor, branch=branch, step_mode=anchor.step_mode))
     except Exception:
         with contextlib.suppress(Exception), conn_factory() as c_clean:
             OverlayStoreAdapter.release_branch(c_clean, branch)

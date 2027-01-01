@@ -631,7 +631,7 @@ def run_overlay_rollout_benchmark(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="TC-P1 Pooled UNLOGGED Overlay Rollout Benchmark")
+    parser = argparse.ArgumentParser(description="TC-P1/TC-31 UNLOGGED Overlay Rollout Benchmark")
     parser.add_argument("--dsn", default=os.environ.get("PGCOMPANY_POOLED_DSN", DEFAULT_DSN))
     parser.add_argument(
         "--admin-dsn", default=os.environ.get("PGCOMPANY_DIRECT_DSN", DEFAULT_ADMIN_DSN)
@@ -639,8 +639,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--concurrency", type=int, default=64)
     parser.add_argument("--pool-max-size", type=int, default=24)
+    parser.add_argument("--breakdown", action="store_true", help="Run 5-bucket latency profiler")
+    parser.add_argument("--breakdown-iterations", type=int, default=12)
     parser.add_argument("--json-out", type=Path, default=None)
+    parser.add_argument("--md-out", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    if args.breakdown:
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from benchmarks._overlay_breakdown import run_overlay_breakdown_benchmark
+
+        bd = run_overlay_breakdown_benchmark(
+            args.dsn,
+            admin_dsn=args.admin_dsn,
+            iterations=args.breakdown_iterations,
+            pool_max_size=min(args.pool_max_size, 8),
+        )
+        md = bd.render_markdown()
+        print(md)
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(bd.to_dict(), indent=2), encoding="utf-8")
+        if args.md_out is not None:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md, encoding="utf-8")
+        ok_bd = (
+            bd.pg_class_delta == 0
+            and bd.base_company_unchanged
+            and bd.max_idle_in_txn == 0
+            and bd.final_overlay_rows == 0
+        )
+        return 0 if ok_bd else 1
 
     rep = run_overlay_rollout_benchmark(
         args.dsn,

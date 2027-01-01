@@ -35,6 +35,7 @@ from pgcompany.env_adapters._gym_serializers import (
     build_step_response_payload,
     build_verify_response_payload,
     parse_action_proposal,
+    parse_reset_runtime_options,
     resolve_manifest_contracts,
     resolve_reset_spec,
     serialize_tool_spec,
@@ -149,11 +150,16 @@ class AsyncRLVREpisodeManager:
         committed = False
         slot_id: int | None = None
         try:
+            allow_reactive = self._cfg.reactive_responder_factory is not None
             anchor, contract, _hint_pack, task_id, auto_verify = resolve_reset_spec(
                 payload,
                 catalog=self._catalog,
                 firewall=self._firewall,
                 allow_inline_contracts=self._cfg.allow_inline_contracts,
+                allow_reactive_sim=allow_reactive,
+            )
+            eff_refresh, preloaded_turns = parse_reset_runtime_options(
+                payload, default_refresh_on_write=self._cfg.refresh_observation_on_write
             )
             raw_max_steps = payload.get("max_steps", self._cfg.max_steps_per_episode)
             if type(raw_max_steps) is not int or raw_max_steps < 1:
@@ -189,6 +195,8 @@ class AsyncRLVREpisodeManager:
                 episode_id=episode_id,
                 slot_id=slot_id,
                 max_steps=max_steps,
+                refresh_observation_on_write=eff_refresh,
+                preloaded_context_turns=preloaded_turns,
             )
             async with self._mgr_lock:
                 self._episodes[episode_id] = ep
@@ -233,6 +241,7 @@ class AsyncRLVREpisodeManager:
             catalog=self._catalog,
             firewall=self._firewall,
             allow_inline_contracts=self._cfg.allow_inline_contracts,
+            allow_reactive_sim=self._cfg.reactive_responder_factory is not None,
         )
 
         # Stage 2: Atomic DB split_tag check across ALL companies in ONE short read-only txn

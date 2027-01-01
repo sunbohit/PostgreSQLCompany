@@ -16,6 +16,7 @@ import psycopg
 
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.kernel import UnsupportedBranchError
+from pgcompany.contracts.reactive import REACTIVE_COMMAND_ID_PREFIX
 from pgcompany.store import _overlay_reads
 from pgcompany.store._verify_models import (
     CommittedEntityWriteRow,
@@ -247,12 +248,34 @@ def fetch_branch_observed_terminal_state(
             mutated_groups.append(MutatedGroupRef(str(r[0]), str(r[1]), str(r[2]), bool(r[3])))
 
     # 5. Terminal entity states over base(eff_base_seq) ⊕ branch_entity_versions:
-    #    Only session-written commits bypass available_at <= as_of (matching verify_queries.py);
-    #    pre-existing future-effective branch versions never leak into an earlier as_of slice!
+    #    In reactive_sim (TC-31), environment/colleague branch writes use command_id prefix
+    #    'env-react:<session_id>:' (strictly excluded from Agent Leg-2 collateral sets above)
+    #    while advancing Leg-1 terminal state & Leg-3 visibility to max(session, reactive) seqs.
+    #    Non-session/non-reactive future branch versions still never leak into earlier slices!
+    reactive_seqs: tuple[int, ...] = ()
+    if sess_prefix:
+        react_prefix = f"{REACTIVE_COMMAND_ID_PREFIX}{sess_prefix}"
+        cur.execute(
+            """
+            SELECT commit_seq
+              FROM branch_command_receipts
+             WHERE slot_id = %s
+               AND branch_id = %s
+               AND company_id = %s
+               AND status IN ('committed', 'scheduled')
+               AND LEFT(command_id, length(%s)) = %s
+               AND commit_seq IS NOT NULL
+             ORDER BY commit_seq ASC
+            """,
+            (slot_id, bid, company_id, react_prefix, react_prefix),
+        )
+        reactive_seqs = tuple(sorted({int(r[0]) for r in cur.fetchall() if r[0] is not None}))
+    leg1_seq_set = session_seq_set | set(reactive_seqs)
+    leg1_seq_list = sorted(leg1_seq_set)
+    leg1_max_seq = max((snapshot_seq, *leg1_seq_list)) if leg1_seq_list else snapshot_seq
+
     terminal_entities: dict[str, TerminalEntityRow] = {}
     unique_targets = sorted(set(target_entity_ids))
-    max_sess_seq = max(session_seqs) if session_seqs else snapshot_seq
-    sess_seq_list = list(session_seqs)
     if unique_targets:
         cur.execute(
             """
@@ -268,7 +291,7 @@ def fetch_branch_observed_terminal_state(
                AND (commit_seq = ANY(%s::bigint[]) OR available_at <= %s)
              ORDER BY entity_id ASC, version DESC
             """,
-            (slot_id, bid, company_id, unique_targets, max_sess_seq, sess_seq_list, as_of),
+            (slot_id, bid, company_id, unique_targets, leg1_max_seq, leg1_seq_list, as_of),
         )
         for r in cur.fetchall():
             terminal_entities[str(r[0])] = TerminalEntityRow(
@@ -316,7 +339,7 @@ def fetch_branch_observed_terminal_state(
                     available_at=r[8],
                 )
 
-    # 6. Terminal obligations, edges, and reservations (base ⊕ branch, bounded by max_sess_seq)
+    # 6. Terminal obligations, edges, and reservations (base ⊕ branch, bounded by leg1_max_seq)
     terminal_obligations: dict[str, TerminalObligationRow] = {}
     if target_obligation_ids:
         target_ob_list = sorted(set(target_obligation_ids))
@@ -329,12 +352,12 @@ def fetch_branch_observed_terminal_state(
                AND obligation_id = ANY(%s::text[])
                AND updated_commit_seq <= %s
             """,
-            (slot_id, bid, company_id, target_ob_list, max_sess_seq),
+            (slot_id, bid, company_id, target_ob_list, leg1_max_seq),
         )
         for r in cur.fetchall():
             raw_state = str(r[5])
             raw_wit = int(r[6]) if r[6] is not None else None
-            if raw_wit is not None and raw_wit > max_sess_seq:
+            if raw_wit is not None and raw_wit > leg1_max_seq:
                 eff_state = "open" if raw_state in ("done", "cancelled", "missed") else raw_state
                 eff_wit_b: int | None = None
             else:
@@ -417,7 +440,7 @@ def fetch_branch_observed_terminal_state(
                AND (commit_seq = ANY(%s::bigint[]) OR available_at <= %s)
              ORDER BY src_entity_id ASC, edge_kind ASC, dst_entity_id ASC, commit_seq DESC
             """,
-            (slot_id, bid, company_id, srcs, kinds, dsts, max_sess_seq, sess_seq_list, as_of),
+            (slot_id, bid, company_id, srcs, kinds, dsts, leg1_max_seq, leg1_seq_list, as_of),
         )
         for r in cur.fetchall():
             ek = (str(r[0]), str(r[1]), str(r[2]))
@@ -425,8 +448,8 @@ def fetch_branch_observed_terminal_state(
             sup_seq = int(r[6]) if r[6] is not None else None
             sup_av = r[7]
             is_sup = sup_seq is not None and (
-                sup_seq in session_seq_set
-                or (sup_seq <= max_sess_seq and (sup_av is None or sup_av <= as_of))
+                sup_seq in leg1_seq_set
+                or (sup_seq <= leg1_max_seq and (sup_av is None or sup_av <= as_of))
             )
             terminal_edges.append(
                 TerminalEdgeRow(ek[0], ek[1], ek[2], int(r[3]), r[4], bool(r[5]) and not is_sup)
@@ -476,13 +499,13 @@ def fetch_branch_observed_terminal_state(
                AND created_commit_seq <= %s
              ORDER BY resource_id ASC, created_commit_seq ASC, reservation_id ASC
             """,
-            (slot_id, bid, company_id, res_list, max_sess_seq),
+            (slot_id, bid, company_id, res_list, leg1_max_seq),
         )
         for r in cur.fetchall():
             branch_res_ids.add(r[0])
             cseq_b = int(r[6]) if r[6] is not None else None
-            eff_act_b = True if (cseq_b is not None and cseq_b > max_sess_seq) else bool(r[4])
-            eff_cseq_b = None if (cseq_b is not None and cseq_b > max_sess_seq) else cseq_b
+            eff_act_b = True if (cseq_b is not None and cseq_b > leg1_max_seq) else bool(r[4])
+            eff_cseq_b = None if (cseq_b is not None and cseq_b > leg1_max_seq) else cseq_b
             terminal_reservations.append(
                 TerminalReservationRow(
                     reservation_id=r[0],
@@ -525,13 +548,13 @@ def fetch_branch_observed_terminal_state(
             )
 
     # 7. Process compliance ground truth over merged branch tokens & branch overrides
-    #    Evaluate visibility at max_sess_seq so branch deletions / ACL downgrades / group
-    #    revocations take immediate effect in Leg 3 verification!
+    #    Evaluate visibility at leg1_max_seq so branch deletions / ACL downgrades / group
+    #    revocations and reactive colleague replies take immediate effect in Leg 3 verification!
     tokens = _overlay_reads.resolve_branch_principal_tokens(
         cur,
         company_id=company_id,
         principal_id=principal_id,
-        snapshot_seq=max_sess_seq,
+        snapshot_seq=leg1_max_seq,
         as_of=as_of,
         branch=iso,
     )
@@ -541,7 +564,7 @@ def fetch_branch_observed_terminal_state(
             cur,
             company_id=company_id,
             principal_tokens=tokens,
-            snapshot_seq=max_sess_seq,
+            snapshot_seq=leg1_max_seq,
             as_of=as_of,
             limit=100_000,
             entity_types=None,
@@ -584,7 +607,7 @@ def fetch_branch_observed_terminal_state(
         if (
             not was_in_base
             and eid not in session_written_eids
-            and (int(b_first_seq) > max_sess_seq or b_first_avail > as_of)
+            and (int(b_first_seq) > leg1_max_seq or b_first_avail > as_of)
         ):
             future_only.add(eid)
     unauthorized_existing = (all_existing - authorized_eids) - session_written_eids
@@ -611,7 +634,7 @@ def fetch_branch_observed_terminal_state(
             company_id,
             principal_id,
             as_of,
-            list(session_seqs),
+            leg1_seq_list,
             company_id,
             principal_id,
             eff_base_seq,

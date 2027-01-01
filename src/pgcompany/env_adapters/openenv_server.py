@@ -67,14 +67,25 @@ class OpenEnvServerConfig:
     shutdown_manager_on_stop: bool = False
 
 
-def build_openenv_schema(access_mode: str) -> dict[str, Any]:
+def build_openenv_schema(
+    access_mode: str,
+    *,
+    allow_reactive_sim: bool = False,
+) -> dict[str, Any]:
     """Return OpenEnv ``GET /schema`` contract metadata and action/observation JSON Schemas."""
+    supported_modes = (
+        ["frozen_company", "reactive_sim"] if allow_reactive_sim else ["frozen_company"]
+    )
     return {
         "protocol": "openenv",
         "protocol_version": OPENENV_PROTOCOL_VERSION,
         "server": "pgcompany-openenv-gym",
         "access_mode": access_mode,
-        "supported_step_modes": ["frozen_company"],
+        "supported_step_modes": supported_modes,
+        "reset_options": {
+            "refresh_observation_on_write": {"type": ["boolean", "null"], "default": True},
+            "preloaded_context_turns": {"type": ["array", "null"]},
+        },
         "endpoints": {
             "health": "GET /health",
             "schema": "GET /schema",
@@ -280,7 +291,13 @@ class OpenEnvServer:
 
             if req.method == "GET" and req.path == "/schema":
                 return HTTPResponse.json(
-                    200, build_openenv_schema(self._manager.firewall.access_mode)
+                    200,
+                    build_openenv_schema(
+                        self._manager.firewall.access_mode,
+                        allow_reactive_sim=(
+                            self._manager.config.reactive_responder_factory is not None
+                        ),
+                    ),
                 )
 
             if req.method == "GET" and req.path == "/tasks":

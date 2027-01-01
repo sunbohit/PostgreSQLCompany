@@ -25,6 +25,8 @@ LIFECYCLE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 },
                 "max_steps": {"type": ["integer", "null"], "minimum": 1},
                 "auto_verify_on_done": {"type": ["boolean", "null"]},
+                "refresh_observation_on_write": {"type": ["boolean", "null"]},
+                "preloaded_context_turns": {"type": ["array", "null"]},
                 "split_tag": {"type": ["string", "null"]},
                 "anchor": {"type": ["object", "null"]},
                 "contract": {"type": ["object", "null"]},

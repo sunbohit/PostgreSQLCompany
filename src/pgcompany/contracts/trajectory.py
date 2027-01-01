@@ -282,6 +282,7 @@ class SessionStateSnapshot:
     last_infra_error: InfraErrorInfo | None
     canonical_tool_calls: tuple[tuple[str, dict[str, Any]], ...] = ()
     observed_inline_entity_ids: tuple[str, ...] = ()
+    reactive_events: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,7 @@ class TrajectoryRecord:
     prefix_sha256: str
     turns: tuple[TurnRecord, ...]
     verification: VerificationResult
+    reactive_events: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.trajectory_id.strip():
@@ -324,6 +326,15 @@ class TrajectoryRecord:
                     f"TrajectoryRecord.turns[{expected_idx}] has non-sequential "
                     f"turn_index={turn.turn_index}"
                 )
+
+
+def compute_turn_loss_mask(turns: Sequence[TurnRecord]) -> tuple[bool, ...]:
+    """Derive exact turn-level RL/SFT loss mask (``True`` ONLY for ``agent_generated`` turns).
+
+    Guarantees that ``system_prompt``, initial observations, Backward-Context preloaded turns,
+    tool receipts, and reactive colleague/environment replies all receive ``loss_mask == False``.
+    """
+    return tuple(turn.producer == "agent_generated" for turn in turns)
 
 
 def assert_training_export_allowed(

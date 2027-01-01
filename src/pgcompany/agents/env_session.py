@@ -8,45 +8,22 @@ byte-stable ``prefix_sha256``, exact ``producer`` tagging, and strict ``infra_er
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any, Protocol
 
 import psycopg
 
-from pgcompany.agents._session_helpers import (
-    DEFAULT_SYSTEM_INSTRUCTIONS as _DEFAULT_SYSTEM_INSTRUCTIONS,
-)
-from pgcompany.agents._session_helpers import (
-    INFRA_EXCEPTIONS as _INFRA_EXCEPTIONS,
-)
-from pgcompany.agents._session_helpers import (
-    build_audited_read_turns as _build_audited_read_turns,
-)
-from pgcompany.agents._session_helpers import (
-    build_parse_error_turns as _build_parse_error_turns,
-)
-from pgcompany.agents._session_helpers import (
-    build_terminate_without_response_turns as _build_terminate_without_response_turns,
-)
-from pgcompany.agents._session_helpers import (
-    env_error_verification as _env_error_verification,
-)
-from pgcompany.agents._session_helpers import (
-    extract_written_entity_ids as _extract_written_entity_ids,
-)
-from pgcompany.agents._session_helpers import (
-    format_static_prefix as _format_static_prefix,
-)
-from pgcompany.agents._session_helpers import (
-    format_tool_receipt_text as _format_tool_receipt_text,
-)
+from pgcompany.agents import _session_helpers as _sh
 from pgcompany.contracts.branch import BranchScope
 from pgcompany.contracts.evidence import ReadCoverage, RecordPage
 from pgcompany.contracts.kernel import UnsupportedBranchError
-from pgcompany.contracts.observation import (
-    MemoryRevocationMode,
-    ObservationEnvelope,
+from pgcompany.contracts.observation import MemoryRevocationMode, ObservationEnvelope
+from pgcompany.contracts.reactive import (
+    PreloadedContextTurn,
+    ReactiveResponder,
+    ReactiveStepContext,
+    RecordedReactiveEvent,
 )
 from pgcompany.contracts.tools import (
     ActorIdentity,
@@ -71,28 +48,11 @@ from pgcompany.contracts.verification import (
 )
 from pgcompany.domains import build_default_registry
 from pgcompany.evaluation.contract import DefaultSessionVerifier, SessionVerifier
-from pgcompany.kernel.acl import record_shown_visibility_receipt
 from pgcompany.kernel.domain_pack import DomainPackRegistry
-from pgcompany.kernel.tool_compile import execute_tool, load_session_bootstrap_cur
 from pgcompany.retrieval.pg_hybrid import PgHybridRetriever
-from pgcompany.retrieval.session_tools import (
-    execute_session_retrieval_tool,
-    list_session_retrieval_tools,
-    update_cumulative_read_coverage,
-)
-from pgcompany.simulation.observe import observe
+from pgcompany.retrieval.session_tools import update_cumulative_read_coverage
 
 ConnFactory = Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
-
-
-def _extract_full_inline_entity_ids(obs: ObservationEnvelope) -> set[str]:
-    """Return entity IDs whose complete text fits untruncated inside ``summary_snippet``."""
-    out: set[str] = set()
-    for rec in obs.records:
-        collapsed = " ".join(rec.body_text.split())
-        if collapsed and collapsed == rec.summary_snippet:
-            out.add(rec.entity_id)
-    return out
 
 
 class SessionStateError(RuntimeError):
@@ -117,7 +77,7 @@ class EnvSession(Protocol):
 
 
 class LocalEnvSession:
-    """Single-machine ``EnvSession`` supporting ``frozen_company`` mode on PostgreSQL 17."""
+    """Single-machine ``EnvSession`` supporting ``frozen_company`` & ``reactive_sim`` on PG 17."""
 
     def __init__(
         self,
@@ -126,7 +86,7 @@ class LocalEnvSession:
         registry: DomainPackRegistry | None = None,
         shell_profile: ToolShellProfile | None = None,
         memory_revocation_mode: MemoryRevocationMode = "strict_revoke",
-        system_instructions: str = _DEFAULT_SYSTEM_INSTRUCTIONS,
+        system_instructions: str = _sh.DEFAULT_SYSTEM_INSTRUCTIONS,
         verifier: SessionVerifier | None = None,
         max_steps: int = 32,
         record_shown_receipts: bool = False,
@@ -139,6 +99,8 @@ class LocalEnvSession:
         ) = None,
         session_id: str | None = None,
         wrap_up_hint_threshold: int | None = None,
+        reactive_responder: ReactiveResponder | None = None,
+        preloaded_context_turns: Sequence[PreloadedContextTurn] = (),
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("LocalEnvSession.max_steps must be an integer >= 1")
@@ -154,6 +116,11 @@ class LocalEnvSession:
         self._verifier: SessionVerifier = verifier or DefaultSessionVerifier()
         self._max_steps = max_steps
         self._wrap_up_hint_threshold = wrap_up_hint_threshold
+        self._reactive_responder: ReactiveResponder | None = reactive_responder
+        self._preloaded_context_turns: tuple[PreloadedContextTurn, ...] = tuple(
+            preloaded_context_turns
+        )
+        self._step_mode: StepMode = "frozen_company"
         self._record_shown_receipts = record_shown_receipts
         self._refresh_observation_on_write = refresh_observation_on_write
         self._enable_retrieval_tools = enable_retrieval_tools
@@ -182,6 +149,7 @@ class LocalEnvSession:
         self._canonical_tool_calls: list[tuple[str, dict[str, Any]]] = []
         self._observed_inline_entity_ids: set[str] = set()
         self._read_coverage: dict[tuple[str, int], ReadCoverage] = {}
+        self._reactive_events: list[RecordedReactiveEvent] = []
         self._final_response: str | None = None
         self._final_wait_reason: str | None = None
         self._had_infra_error: bool = False
@@ -263,7 +231,7 @@ class LocalEnvSession:
         Model formatting errors never set ``_had_infra_error`` (attributed to model, not env).
         """
         anchor = self._require_active()
-        agent_turn, env_turn = _build_parse_error_turns(
+        agent_turn, env_turn = _sh.build_parse_error_turns(
             len(self._turns),
             raw_text=raw_text,
             tool_name=tool_name,
@@ -289,7 +257,7 @@ class LocalEnvSession:
         a synthetic ``final_response`` (e.g. ``parse_error_exhausted`` or ``output_truncated``).
         """
         anchor = self._require_active()
-        emitted = _build_terminate_without_response_turns(
+        emitted = _sh.build_terminate_without_response_turns(
             len(self._turns),
             reason=reason,
             snapshot_seq=self._current_seq,
@@ -306,31 +274,6 @@ class LocalEnvSession:
         """Merge a returned ``RecordPage`` into this episode's cumulative ``ReadCoverage``."""
         self._require_active()
         return update_cumulative_read_coverage(self._read_coverage, page)
-
-    def _maybe_record_shown_receipt(
-        self,
-        conn: psycopg.Connection[Any],
-        anchor: TaskAnchor,
-        receipt: ToolExecutionReceipt,
-    ) -> None:
-        if (
-            self._record_shown_receipts
-            and receipt.canonical_tool_name in ("read_record", "read_record_page")
-            and receipt.status == "committed"
-            and isinstance(receipt.result.get("entity_id"), str)
-            and isinstance(receipt.result.get("version"), int)
-            and isinstance(receipt.result.get("commit_seq"), int)
-        ):
-            record_shown_visibility_receipt(
-                conn,
-                company_id=anchor.company_id,
-                principal_id=anchor.principal_id,
-                entity_id=receipt.result["entity_id"],
-                version=receipt.result["version"],
-                at_sim_time=anchor.as_of,
-                commit_seq=receipt.result["commit_seq"],
-                branch=self._branch,
-            )
 
     def record_audited_read_tool_call(
         self,
@@ -351,8 +294,14 @@ class LocalEnvSession:
         args_dict = dict(canonical_arguments)
         self._canonical_tool_calls.append((canonical_tool_name, args_dict))
         if conn is not None:
-            self._maybe_record_shown_receipt(conn, anchor, receipt)
-        agent_turn, env_turn = _build_audited_read_turns(
+            _sh.maybe_record_shown_receipt(
+                conn,
+                enabled=self._record_shown_receipts,
+                anchor=anchor,
+                receipt=receipt,
+                branch=self._branch,
+            )
+        agent_turn, env_turn = _sh.build_audited_read_turns(
             len(self._turns),
             args_dict=args_dict,
             receipt=receipt,
@@ -390,11 +339,14 @@ class LocalEnvSession:
                 f"anchor.step_mode={anchor.step_mode!r} conflicts with "
                 f"reset(..., step_mode={step_mode!r})"
             )
-        if effective_mode != "frozen_company":
-            raise NotImplementedError(
-                f"step_mode={effective_mode!r} requires the M3 discrete-event scheduler (TC-14); "
-                "Phase 1 LocalEnvSession supports step_mode='frozen_company'."
-            )
+        if effective_mode == "reactive_sim":
+            if self._reactive_responder is None:
+                raise NotImplementedError(
+                    "step_mode='reactive_sim' requires an explicit reactive_responder "
+                    "(e.g. ScriptedReactiveResponder or LLMReactiveResponder)."
+                )
+        elif effective_mode != "frozen_company":
+            raise NotImplementedError(f"Unsupported step_mode={effective_mode!r}")
         if (
             branch is not None
             and branch.is_isolated
@@ -406,47 +358,17 @@ class LocalEnvSession:
             )
 
         # Short-lived connection: single READ ONLY transaction for bootstrap + observe()
-        with self._conn_factory() as conn:
-            with conn.transaction(), conn.cursor() as cur:
-                cur.execute("SET LOCAL TRANSACTION READ ONLY")
-                domain_pack_id, actor = load_session_bootstrap_cur(
-                    cur,
-                    company_id=anchor.company_id,
-                    principal_id=anchor.principal_id,
-                    branch=branch,
-                    snapshot_seq=anchor.snapshot_seq,
-                )
-                visible_tools = self._registry.list_visible_tools(
-                    domain_pack_id, actor, shell_profile=self._shell_profile
-                )
-                if self._enable_retrieval_tools:
-                    visible_tools = (
-                        *visible_tools,
-                        *list_session_retrieval_tools(self._shell_profile),
-                    )
-                obs = observe(
-                    conn,
-                    company_id=anchor.company_id,
-                    principal_id=anchor.principal_id,
-                    snapshot_seq=anchor.snapshot_seq,
-                    as_of=anchor.as_of,
-                    policy_version=anchor.policy_version,
-                    branch=branch,
-                )
-            if self._record_shown_receipts:
-                for rec in obs.records:
-                    record_shown_visibility_receipt(
-                        conn,
-                        company_id=anchor.company_id,
-                        principal_id=anchor.principal_id,
-                        entity_id=rec.entity_id,
-                        version=rec.version,
-                        at_sim_time=anchor.as_of,
-                        commit_seq=rec.commit_seq,
-                        branch=branch,
-                    )
+        domain_pack_id, actor, visible_tools, obs = _sh.bootstrap_session_sync(
+            self._conn_factory,
+            anchor=anchor,
+            branch=branch,
+            registry=self._registry,
+            shell_profile=self._shell_profile,
+            enable_retrieval_tools=self._enable_retrieval_tools,
+            record_shown_receipts=self._record_shown_receipts,
+        )
 
-        prefix_text, prefix_digest = _format_static_prefix(
+        prefix_text, prefix_digest = _sh.format_static_prefix(
             self._system_instructions, actor, visible_tools
         )
 
@@ -465,6 +387,7 @@ class LocalEnvSession:
         self._anchor = anchor
         self._branch = branch
         self._domain_pack = domain_pack_id
+        self._step_mode = effective_mode
         self._actor = actor
         self._visible_tools = visible_tools
         self._prefix_sha256 = prefix_digest
@@ -475,36 +398,71 @@ class LocalEnvSession:
         self._committed_write_tools = []
         self._written_entity_ids = set()
         self._canonical_tool_calls = []
-        self._observed_inline_entity_ids = _extract_full_inline_entity_ids(obs)
+        self._observed_inline_entity_ids = _sh.extract_full_inline_entity_ids(obs)
         self._read_coverage = {}
-        reset_fn = getattr(self._fault_injector, "reset", None)
-        if callable(reset_fn):
-            reset_fn()
+        self._reactive_events = []
+        for hook in (self._fault_injector, self._reactive_responder):
+            reset_fn = getattr(hook, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
         self._final_response = None
         self._final_wait_reason = None
         self._had_infra_error = False
         self._last_infra_error = None
-        self._turns = [
-            TurnRecord(
-                turn_index=0,
-                producer="system_prompt",
-                role="system",
-                content_text=prefix_text,
-            ),
-            TurnRecord(
-                turn_index=1,
-                producer="env_returned",
-                role="user",
-                content_text=(
-                    f"Initial observation at seq={anchor.snapshot_seq}, "
-                    f"as_of={anchor.as_of.isoformat()}: "
-                    f"{len(obs.records)} visible record(s), {len(obs.memories)} memory item(s)."
-                ),
-                snapshot_seq=anchor.snapshot_seq,
-                at_sim_time=anchor.as_of,
-            ),
-        ]
+        self._turns = _sh.build_initial_turns(
+            prefix_text, obs, anchor, self._preloaded_context_turns
+        )
         return obs
+
+    async def _run_reactive_hook(
+        self,
+        *,
+        anchor: TaskAnchor,
+        step_idx: int,
+        proposal: ActionProposal,
+        receipt: ToolExecutionReceipt | None,
+    ) -> tuple[TurnRecord | None, ObservationEnvelope | None]:
+        if self._step_mode != "reactive_sim" or self._reactive_responder is None:
+            return None, self._last_observation
+        ctx = ReactiveStepContext(
+            session_id=self._session_id,
+            company_id=anchor.company_id,
+            principal_id=anchor.principal_id,
+            domain_pack=self._domain_pack,
+            step_index=step_idx,
+            current_seq=self._current_seq,
+            as_of=anchor.as_of,
+            proposal=proposal,
+            receipt=receipt,
+            branch=self._branch,
+            turns=tuple(self._turns),
+        )
+        # Strict Zero-DB-During-LLM: Agent PG txn is already closed before respond() runs!
+        resp = await self._reactive_responder.respond(ctx)
+        if resp is None:
+            return None, self._last_observation
+        new_seq, new_obs, reply_turn, recorded = _sh.apply_reactive_response_sync(
+            self._conn_factory,
+            session_id=self._session_id,
+            anchor=anchor,
+            step_index=step_idx,
+            current_seq=self._current_seq,
+            last_observation=self._last_observation,
+            response=resp,
+            next_turn_index=len(self._turns),
+            branch=self._branch,
+            registry=self._registry,
+            memory_revocation_mode=self._memory_revocation_mode,
+            refresh_observation_on_write=self._refresh_observation_on_write,
+        )
+        self._current_seq = new_seq
+        self._last_observation = new_obs
+        if new_obs is not None:
+            self._observed_inline_entity_ids.update(_sh.extract_full_inline_entity_ids(new_obs))
+        if reply_turn is not None:
+            self._turns.append(reply_turn)
+        self._reactive_events.append(recorded)
+        return reply_turn, new_obs
 
     async def step(self, proposal: ActionProposal) -> StepOutcome:
         anchor = self._require_active()
@@ -544,6 +502,26 @@ class LocalEnvSession:
             )
 
         if proposal.proposal_kind == "wait":
+            if (
+                self._step_mode == "reactive_sim"
+                and proposal.wait_reason == "need_clarification"
+                and self._reactive_responder is not None
+            ):
+                reply_turn, new_obs = await self._run_reactive_hook(
+                    anchor=anchor, step_idx=step_idx, proposal=proposal, receipt=None
+                )
+                if reply_turn is not None:
+                    reached_max = self._step_count >= self._max_steps
+                    if reached_max:
+                        self._done = True
+                    return StepOutcome(
+                        step_index=step_idx,
+                        receipt=None,
+                        observation=new_obs,
+                        done=reached_max,
+                        infra_error=None,
+                        emitted_turns=(agent_turn, reply_turn),
+                    )
             self._final_wait_reason = proposal.wait_reason
             self._done = True
             return StepOutcome(
@@ -589,62 +567,27 @@ class LocalEnvSession:
                 receipt = injected
                 obs = self._last_observation
             else:
-                with self._conn_factory() as conn:
-                    ret_receipt: ToolExecutionReceipt | None = None
-                    if self._enable_retrieval_tools:
-                        if self._retriever is None:
-                            self._retriever = PgHybridRetriever(allow_cache_write=False)
-                        ret_receipt = execute_session_retrieval_tool(
-                            conn,
-                            req,
-                            retriever=self._retriever,
-                            shell_profile=self._shell_profile,
-                            branch=self._branch,
-                            coverage_tracker=self._read_coverage,
-                        )
-                    receipt = (
-                        ret_receipt
-                        if ret_receipt is not None
-                        else execute_tool(
-                            conn,
-                            req,
-                            registry=self._registry,
-                            shell_profile=self._shell_profile,
-                            branch=self._branch,
-                            memory_revocation_mode=self._memory_revocation_mode,
-                        )
-                    )
-                    if receipt.commit_seq is not None and receipt.status in (
-                        "committed",
-                        "scheduled",
-                    ):
-                        self._committed_command_ids.append(receipt.command_id)
-                        self._committed_write_tools.append(receipt.canonical_tool_name)
-                        self._written_entity_ids.update(_extract_written_entity_ids(receipt))
-                        if receipt.commit_seq == self._current_seq + 1:
-                            self._current_seq = receipt.commit_seq
-
-                    self._maybe_record_shown_receipt(conn, anchor, receipt)
-
-                    if (
-                        self._refresh_observation_on_write
-                        and receipt.commit_seq is not None
-                        and receipt.status in ("committed", "scheduled")
-                    ):
-                        with conn.transaction():
-                            conn.execute("SET LOCAL TRANSACTION READ ONLY")
-                            obs = observe(
-                                conn,
-                                company_id=anchor.company_id,
-                                principal_id=anchor.principal_id,
-                                snapshot_seq=self._current_seq,
-                                as_of=anchor.as_of,
-                                policy_version=anchor.policy_version,
-                                branch=self._branch,
-                            )
-                    else:
-                        obs = self._last_observation
-        except _INFRA_EXCEPTIONS as exc:
+                receipt, self._current_seq, obs, self._retriever = _sh.execute_agent_tool_sync(
+                    self._conn_factory,
+                    req=req,
+                    anchor=anchor,
+                    current_seq=self._current_seq,
+                    last_observation=self._last_observation,
+                    enable_retrieval_tools=self._enable_retrieval_tools,
+                    retriever=self._retriever,
+                    registry=self._registry,
+                    shell_profile=self._shell_profile,
+                    branch=self._branch,
+                    memory_revocation_mode=self._memory_revocation_mode,
+                    read_coverage=self._read_coverage,
+                    record_shown_receipts=self._record_shown_receipts,
+                    refresh_observation_on_write=self._refresh_observation_on_write,
+                )
+                if receipt.commit_seq is not None and receipt.status in ("committed", "scheduled"):
+                    self._committed_command_ids.append(receipt.command_id)
+                    self._committed_write_tools.append(receipt.canonical_tool_name)
+                    self._written_entity_ids.update(_sh.extract_written_entity_ids(receipt))
+        except _sh.INFRA_EXCEPTIONS as exc:
             infra = InfraErrorInfo(
                 error_type=type(exc).__name__,
                 message=str(exc),
@@ -662,11 +605,11 @@ class LocalEnvSession:
 
         self._last_observation = obs
         if obs is not None:
-            self._observed_inline_entity_ids.update(_extract_full_inline_entity_ids(obs))
+            self._observed_inline_entity_ids.update(_sh.extract_full_inline_entity_ids(obs))
         formatted_text = (
             self._response_formatter(receipt)
             if self._response_formatter is not None
-            else _format_tool_receipt_text(receipt)
+            else _sh.format_tool_receipt_text(receipt)
         )
         reached_max = self._step_count >= self._max_steps
         remaining = max(0, self._max_steps - self._step_count)
@@ -692,6 +635,13 @@ class LocalEnvSession:
             at_sim_time=anchor.as_of,
         )
         self._turns.append(env_turn)
+        emitted_list: list[TurnRecord] = [agent_turn, env_turn]
+        if not reached_max and self._step_mode == "reactive_sim":
+            reply_turn, obs = await self._run_reactive_hook(
+                anchor=anchor, step_idx=step_idx, proposal=proposal, receipt=receipt
+            )
+            if reply_turn is not None:
+                emitted_list.append(reply_turn)
         if reached_max:
             self._done = True
         return StepOutcome(
@@ -700,7 +650,7 @@ class LocalEnvSession:
             observation=obs,
             done=reached_max,
             infra_error=None,
-            emitted_turns=(agent_turn, env_turn),
+            emitted_turns=tuple(emitted_list),
         )
 
     def snapshot_state(self) -> SessionStateSnapshot:
@@ -721,6 +671,7 @@ class LocalEnvSession:
             last_infra_error=self._last_infra_error,
             canonical_tool_calls=tuple(self._canonical_tool_calls),
             observed_inline_entity_ids=tuple(sorted(self._observed_inline_entity_ids)),
+            reactive_events=tuple(ev.to_dict() for ev in self._reactive_events),
         )
 
     async def verify(self, contract: TaskContract) -> VerificationResult:
@@ -742,12 +693,14 @@ class LocalEnvSession:
                 if state.last_infra_error is not None
                 else "Infrastructure failure during episode"
             )
-            return _env_error_verification("infra_health", f"Episode aborted by infra_error: {msg}")
+            return _sh.env_error_verification(
+                "infra_health", f"Episode aborted by infra_error: {msg}"
+            )
         try:
             with self._conn_factory() as conn:
                 return self._verifier.verify(conn, contract, state, branch=self._branch)
         except (psycopg.Error, OSError, TimeoutError) as exc:
-            return _env_error_verification(
+            return _sh.env_error_verification(
                 "verifier_infra_error", f"Verifier failed with {type(exc).__name__}: {exc}"
             )
 
@@ -773,6 +726,7 @@ class LocalEnvSession:
             prefix_sha256=self._prefix_sha256,
             turns=tuple(self._turns),
             verification=verification,
+            reactive_events=tuple(ev.to_dict() for ev in self._reactive_events),
         )
 
     async def release(self) -> None:
@@ -786,3 +740,4 @@ class LocalEnvSession:
         self._written_entity_ids = set()
         self._canonical_tool_calls = []
         self._observed_inline_entity_ids = set()
+        self._reactive_events = []

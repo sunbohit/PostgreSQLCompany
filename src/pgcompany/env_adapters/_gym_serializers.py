@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,18 +23,22 @@ from pgcompany.contracts.observation import (
     MemoryRevocationMode,
     ObservationEnvelope,
 )
+from pgcompany.contracts.reactive import ReactiveResponder
 from pgcompany.contracts.retrieval import RetrievalResult
 from pgcompany.contracts.tools import ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import ActionProposal, InfraErrorInfo, StepOutcome, WaitReason
 from pgcompany.contracts.verification import StepMode, TaskAnchor, TaskContract, VerificationResult
+from pgcompany.env_adapters._gym_validation import (
+    parse_reset_runtime_options,
+    resolve_manifest_contracts,
+    resolve_reset_spec,
+    validate_batch_reset_items,
+    validate_step_mode,
+)
 from pgcompany.env_adapters.split_firewall import (
     CompanyNotFoundError,
     DecomposedRLVRReward,
     ServiceAccessMode,
-    SplitProtectionError,
-    SplitTagFirewall,
-    TaskCatalog,
-    parse_untrusted_anchor_payload,
 )
 from pgcompany.prompts import load_prompt_template
 
@@ -105,6 +109,9 @@ class EpisodeManagerConfig:
     mcp_session_ttl_seconds: float = 600.0
     memory_revocation_mode: MemoryRevocationMode = "strict_revoke"
     system_instructions: str = _DEFAULT_SYSTEM_INSTRUCTIONS
+    reactive_responder_factory: (
+        Callable[[TaskAnchor, TaskContract | None], ReactiveResponder | None] | None
+    ) = None
 
     def __post_init__(self) -> None:
         if self.max_active_episodes < 1:
@@ -284,7 +291,12 @@ def parse_action_proposal(raw: Mapping[str, Any]) -> ActionProposal:
         )
     if raw_kind == "wait":
         w_reason = raw.get("wait_reason")
-        if w_reason not in ("waiting_dependency", "no_actionable_work", "need_clarification"):
+        if w_reason not in (
+            "waiting_dependency",
+            "no_actionable_work",
+            "need_clarification",
+            "window_exhausted",
+        ):
             raise GymProtocolError(
                 400,
                 "INVALID_REQUEST",
@@ -342,13 +354,14 @@ def build_episode_state_payload(
     turns: tuple[Any, ...],
     created_at_iso: str,
     last_activity_mono: float,
+    step_mode: StepMode = "frozen_company",
 ) -> dict[str, Any]:
     return {
         "episode_id": episode_id,
         "task_id": task_id,
         "domain_pack": domain_pack,
         "split_tag": split_tag,
-        "step_mode": "frozen_company",
+        "step_mode": step_mode,
         "step_count": step_count,
         "current_seq": current_seq,
         "done": done,
@@ -373,99 +386,6 @@ def build_episode_state_payload(
         "created_at": created_at_iso,
         "idle_seconds": round(time.monotonic() - last_activity_mono, 3),
     }
-
-
-def validate_step_mode(raw_mode: object) -> StepMode:
-    if raw_mode == "reactive_sim":
-        raise GymProtocolError(
-            400,
-            "UNSUPPORTED_STEP_MODE",
-            "step_mode='reactive_sim' is not implemented in Path A RLVR Gym; "
-            "only deterministic 'frozen_company' is supported (silent downgrade forbidden).",
-        )
-    if raw_mode != "frozen_company":
-        raise GymProtocolError(
-            400,
-            "INVALID_REQUEST",
-            f"Unsupported step_mode={raw_mode!r}; expected 'frozen_company'",
-        )
-    return "frozen_company"
-
-
-def resolve_reset_spec(
-    payload: Mapping[str, Any],
-    *,
-    catalog: TaskCatalog,
-    firewall: SplitTagFirewall,
-    allow_inline_contracts: bool,
-) -> tuple[TaskAnchor, TaskContract | None, str, str | None, bool]:
-    """Validate reset payload, step_mode, TaskCatalog lookup, and request-level split_tag."""
-    if "step_mode" in payload and payload["step_mode"] is not None:
-        validate_step_mode(payload["step_mode"])
-
-    auto_verify = bool(payload.get("auto_verify_on_done", False))
-    task_id_raw = payload.get("task_id")
-    if task_id_raw is not None:
-        if not isinstance(task_id_raw, str) or not task_id_raw.strip():
-            raise GymProtocolError(400, "INVALID_REQUEST", "task_id must be a non-empty string")
-        entry = catalog.get(task_id_raw.strip())
-        if entry is None:
-            raise GymProtocolError(
-                404,
-                "TASK_NOT_FOUND",
-                f"Task {task_id_raw!r} is not registered in server TaskCatalog",
-            )
-        contract = entry.contract
-        validate_step_mode(contract.anchor.step_mode)
-        if "split_tag" in payload and payload["split_tag"] is not None:
-            firewall.assert_split_allowed(
-                payload["split_tag"],
-                task_id=contract.task_id,
-                company_id=contract.anchor.company_id,
-            )
-        firewall.assert_split_allowed(
-            contract.anchor.split_tag,
-            task_id=contract.task_id,
-            company_id=contract.anchor.company_id,
-        )
-        return contract.anchor, contract, entry.domain_pack, contract.task_id, auto_verify
-
-    if "contract" in payload and payload["contract"] is not None:
-        if not allow_inline_contracts:
-            raise GymProtocolError(
-                403,
-                "INLINE_CONTRACT_FORBIDDEN",
-                "Inline TaskContract submission is disabled on this server; "
-                "register tasks server-side in TaskCatalog and reference by task_id.",
-            )
-        raw_c = payload["contract"]
-        if not isinstance(raw_c, Mapping):
-            raise GymProtocolError(400, "INVALID_REQUEST", "contract must be a JSON object")
-        raw_a = raw_c.get("anchor")
-        if not isinstance(raw_a, Mapping):
-            raise GymProtocolError(400, "INVALID_REQUEST", "contract.anchor must be an object")
-        validate_step_mode(raw_a.get("step_mode", "frozen_company"))
-        anchor = parse_untrusted_anchor_payload(
-            raw_a, firewall=firewall, task_id=str(raw_c.get("task_id", ""))
-        )
-        patched_c = dict(raw_c)
-        patched_c["anchor"] = anchor.to_dict()
-        contract = TaskContract.from_dict(patched_c)
-        return contract.anchor, contract, "", contract.task_id, auto_verify
-
-    if "anchor" in payload and payload["anchor"] is not None:
-        raw_a = payload["anchor"]
-        if not isinstance(raw_a, Mapping):
-            raise GymProtocolError(400, "INVALID_REQUEST", "anchor must be a JSON object")
-        validate_step_mode(raw_a.get("step_mode", "frozen_company"))
-        anchor = parse_untrusted_anchor_payload(raw_a, firewall=firewall)
-        return anchor, None, "", None, auto_verify
-
-    raise GymProtocolError(
-        400,
-        "INVALID_REQUEST",
-        "reset requires 'task_id' (or 'anchor'/'contract' when enabled)",
-    )
 
 
 def build_reset_response_payload(
@@ -574,6 +494,19 @@ def build_step_response_payload(
     turn_count: int,
     token_ids_recorded: int,
 ) -> dict[str, Any]:
+    reactive_replies = [
+        t.content_text
+        for t in outcome.emitted_turns
+        if t.producer == "env_returned" and t.role == "user"
+    ]
+    meta: dict[str, Any] = {
+        "current_seq": current_seq,
+        "prefix_sha256": prefix_sha256,
+        "turn_count": turn_count,
+        "token_ids_recorded": token_ids_recorded,
+    }
+    if reactive_replies:
+        meta["reactive_replies"] = reactive_replies
     return {
         "episode_id": episode_id,
         "step_index": outcome.step_index,
@@ -583,12 +516,7 @@ def build_step_response_payload(
         "done": outcome.done,
         "execution_status": exec_status,
         "infra_error": serialize_infra_error(outcome.infra_error),
-        "metadata": {
-            "current_seq": current_seq,
-            "prefix_sha256": prefix_sha256,
-            "turn_count": turn_count,
-            "token_ids_recorded": token_ids_recorded,
-        },
+        "metadata": meta,
     }
 
 
@@ -650,69 +578,6 @@ def build_closed_tombstone(
     }
 
 
-def validate_batch_reset_items(
-    items: Sequence[Mapping[str, Any]],
-    *,
-    catalog: TaskCatalog,
-    firewall: SplitTagFirewall,
-    allow_inline_contracts: bool,
-) -> list[tuple[TaskAnchor, TaskContract | None, str | None]]:
-    """Atomically validate step_mode & request-level split_tag for every item in a batch."""
-    parsed_specs: list[tuple[TaskAnchor, TaskContract | None, str | None]] = []
-    violations: list[dict[str, Any]] = []
-    for idx, item in enumerate(items):
-        if not isinstance(item, Mapping):
-            raise GymProtocolError(400, "INVALID_REQUEST", f"items[{idx}] must be an object")
-        try:
-            anchor, contract, _pack, tid, _av = resolve_reset_spec(
-                item,
-                catalog=catalog,
-                firewall=firewall,
-                allow_inline_contracts=allow_inline_contracts,
-            )
-            parsed_specs.append((anchor, contract, tid))
-        except SplitProtectionError as exc:
-            violations.append(
-                {
-                    "index": idx,
-                    "task_id": exc.task_id or item.get("task_id"),
-                    "requested_split": exc.requested_split,
-                    "authoritative_split": exc.authoritative_split,
-                    "reason": str(exc),
-                }
-            )
-    if violations:
-        raise SplitProtectionError(
-            f"Batch reset rejected atomically: {len(violations)} of {len(items)} item(s) "
-            f"violated split_tag firewall under mode={firewall.access_mode!r}",
-            access_mode=firewall.access_mode,
-            blocked_items=tuple(violations),
-        )
-    return parsed_specs
-
-
-def resolve_manifest_contracts(
-    catalog: TaskCatalog,
-    firewall: SplitTagFirewall,
-    task_ids: Sequence[str] | None,
-) -> list[TaskContract]:
-    """Select contracts for manifest export (raising 404 on unknown explicit task_id)."""
-    if task_ids is not None:
-        contracts: list[TaskContract] = []
-        for tid in task_ids:
-            entry = catalog.get(tid)
-            if entry is None:
-                raise GymProtocolError(404, "TASK_NOT_FOUND", f"Unknown task_id {tid!r}")
-            contracts.append(entry.contract)
-        return contracts
-    return [
-        e.contract
-        for e in catalog.all_entries()
-        if e.contract.anchor.split_tag in firewall.allowed_splits
-        and e.contract.anchor.split_tag != "eval_holdout"
-    ]
-
-
 def translate_reset_exception(exc: Exception, *, stage: str = "reset") -> GymProtocolError | None:
     """Map DB/company exceptions during reset into typed HTTP status codes."""
     if isinstance(exc, CompanyNotFoundError):
@@ -770,6 +635,7 @@ __all__ = [
     "build_step_response_payload",
     "build_verify_response_payload",
     "parse_action_proposal",
+    "parse_reset_runtime_options",
     "resolve_manifest_contracts",
     "resolve_reset_spec",
     "serialize_infra_error",
