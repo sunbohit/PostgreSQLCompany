@@ -11,20 +11,20 @@ description: 核对发布版和源码版差异，使用四个命令行工具，�
 
 | 任务 | 可用版本 |
 |---|---|
-| 迁移数据库、生成公司、[验证一个回合](../getting-started/quickstart.md#python) | [PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/) 和 `main` |
-| 运行隔离分支、接入 [OpenEnv 或 MCP](../guides/rlvr-and-overlay.md#clients)、导出训练数据 | 0.1.1 和 `main` |
-| 运行演示、验收用例或基准脚本 | 需要对应版本的源码目录，wheel 不包含脚本 |
-| 使用 `pgcompany-create`、模拟高层接口或[公司体检报告](../guides/simulation-and-ops.md#health) | `main` |
-| [在会话内检索和分页](../guides/rlvr-and-overlay.md#session-retrieval)，读取分支上的改动 | `main` |
-| [生成评测任务](../guides/task-authoring-and-facets.md)、衡量可靠性、校准离线裁判 | `main` |
-| [导入文档或恢复公司归档](../guides/import-and-restore.md) | `main` |
+| 迁移数据库、生成公司、[验证一个回合](../getting-started/quickstart.md#python) | [PyPI 0.2.0](https://pypi.org/project/pgcompany/0.2.0/) 和 `main` |
+| 运行隔离分支、接入 [OpenEnv 或 MCP](../guides/rlvr-and-overlay.md#clients)、导出训练数据 | 0.2.0 和 `main` |
+| 使用 `pgcompany-create`、模拟高层接口、429 AIMD 韧性或[公司体检报告](../guides/simulation-and-ops.md#health) | 0.2.0 和 `main` |
+| [在会话内检索、探索和分页](../guides/rlvr-and-overlay.md#session-retrieval)，读取分支上的改动 | 0.2.0 和 `main` |
+| [生成评测任务](../guides/task-authoring-and-facets.md)、衡量可靠性、校准离线裁判 | 0.2.0 和 `main` |
+| [导入文档、导出或恢复公司归档](../guides/import-and-restore.md) | 0.2.0 和 `main` |
+| 运行演示、验收用例或基准脚本 | 需要对应版本的源码目录（`v0.2.0` / `main`），wheel 不包含脚本 |
 
 两个版本都提供 Python 接口，不含网页控制台。发布记录见[更新日志](https://github.com/sunbohit/PostgreSQLCompany/blob/main/CHANGELOG.md)。本站 API 参考跟随 `main`。
 
 ??? note "如何选装依赖"
-    - **基础库：** `pip install pgcompany==0.1.1`。`core` 不增加依赖。
-    - **Parquet：** `pip install "pgcompany[env]==0.1.1"` 加装 `pyarrow`。基础库也能运行基于标准库的 OpenEnv 和 MCP 服务。
-    - **模型：** `pip install "pgcompany[llm]==0.1.1"` 加装 `httpx`。使用 Entra ID 时另加 `azure-auth`。
+    - **基础库：** `pip install pgcompany==0.2.0`。`core` 不增加依赖。
+    - **Parquet：** `pip install "pgcompany[env]==0.2.0"` 加装 `pyarrow`。基础库也能运行基于标准库的 OpenEnv 和 MCP 服务。
+    - **模型：** `pip install "pgcompany[llm]==0.2.0"` 加装 `httpx`。使用 Entra ID 时另加 `azure-auth`。
     - **平台：** `platform` 加装 `httpx`、FastAPI 和 Uvicorn，不包含 `env` 的依赖。
     - **源码开发：** 使用 `uv sync --extra dev`。构建本站用 `uv sync --extra docs --extra llm`。
 
@@ -49,7 +49,7 @@ pgcompany-db-upgrade current
 
 ## 创建公司 {#pgcompany-create}
 
-**仅限 `main`。** 以下三种模式任选其一。每条命令都会新建公司，不是对同一家公司依次执行三个步骤。默认分组都是 `eval_holdout`。
+**`0.2.0` 与 `main` 均可用。** 以下三种模式任选其一（也可配合 `--resume --company-id` 断点续跑）。每条命令都会新建公司，不是对同一家公司依次执行三个步骤。默认分组都是 `eval_holdout`。
 
 === "快速合成"
 

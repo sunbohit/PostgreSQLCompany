@@ -5,7 +5,7 @@ description: Find the Python interface for a verified episode, branch, export, s
 
 # Python API
 
-Signatures follow the [source on `main`](https://github.com/sunbohit/PostgreSQLCompany/tree/main/src/pgcompany), including parameters not in the [0.1.1 wheel](cli-and-config.md#roadmap). For a complete example, start with [six tasks](../getting-started/quickstart.md#python) or [a single branch](../guides/rlvr-and-overlay.md#branches).
+Signatures match the [0.2.0 release](cli-and-config.md#roadmap) and [source on `main`](https://github.com/sunbohit/PostgreSQLCompany/tree/main/src/pgcompany). For a complete example, start with [six tasks](../getting-started/quickstart.md#python) or [a single branch](../guides/rlvr-and-overlay.md#branches).
 
 ## Sessions and verification {#sessions}
 

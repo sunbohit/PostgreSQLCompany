@@ -31,26 +31,26 @@ Use **Python 3.12+** and a disposable development database. If you don’t alrea
     To reproduce the release demo, activate a fresh Python environment and use the **matching checkout and wheel**.
 
     ```bash
-    git clone --branch v0.1.1 https://github.com/sunbohit/PostgreSQLCompany.git
+    git clone --branch v0.2.0 https://github.com/sunbohit/PostgreSQLCompany.git
     cd PostgreSQLCompany
-    pip install pgcompany==0.1.1
+    pip install pgcompany==0.2.0
     docker compose up -d --wait
     pgcompany-db-upgrade
     python examples/quickstart_2min.py
     ```
 
-    For current `main` instead, clone without `--branch v0.1.1` and replace the install command with `pip install -e ".[dev]"`.
+    For current `main` instead, clone without `--branch v0.2.0` and replace the install command with `pip install -e ".[dev]"`.
 
 === "Existing database"
 
-    **No clone required.** The [0.1.1 wheel](https://pypi.org/project/pgcompany/0.1.1/) contains the library and migrations, not PostgreSQL, Compose files or scripts.
+    **No clone required.** The [0.2.0 wheel](https://pypi.org/project/pgcompany/0.2.0/) contains the library and migrations, not PostgreSQL, Compose files or scripts.
 
-    1. Provision `pg_search`, `vector`, `btree_gist`, `intarray` and the `pgcompany_app` role with the [required grants](https://github.com/sunbohit/PostgreSQLCompany/blob/v0.1.1/infra/postgres/init.sql).
+    1. Provision `pg_search`, `vector`, `btree_gist`, `intarray` and the `pgcompany_app` role with the [required grants](https://github.com/sunbohit/PostgreSQLCompany/blob/v0.2.0/infra/postgres/init.sql).
     2. Set `PGCOMPANY_ALEMBIC_DSN` to the **direct admin** connection for this development database. For the example, also set `PGCOMPANY_POOLED_DSN` to an **application** connection to the same database.
     3. In a fresh Python environment, run:
 
     ```bash
-    pip install pgcompany==0.1.1
+    pip install pgcompany==0.2.0
     pgcompany-db-upgrade heads
     pgcompany-db-upgrade
     pgcompany-db-upgrade current
@@ -80,7 +80,7 @@ The script removes its demo company by default. Pass `--keep` to inspect it late
 
 ## Evaluate six tasks in Python {#python}
 
-This works with **0.1.1 or `main`**. Save it as `first_run.py`. Run `python first_run.py` in your activated environment, or `uv run python first_run.py` in the checkout. Unlike the demo, it **keeps** the generated company.
+This works with **0.2.0 or `main`**. Save it as `first_run.py`. Run `python first_run.py` in your activated environment, or `uv run python first_run.py` in the checkout. Unlike the demo, it **keeps** the generated company.
 
 ```python
 import os
@@ -112,7 +112,7 @@ Expected: **`6 6`** — six passes, six valid trials. `GoldenStubRunner` replays
 | Cannot connect | Run `docker compose ps` in the checkout. Defaults are `5432` for migrations and `6432` for the application pool. |
 | Missing extension or role | Check [database initialization](https://github.com/sunbohit/PostgreSQLCompany/blob/main/infra/postgres/init.sql). Migrations do not install server extensions or create login roles. |
 | Demo script not found | Run from the repository root, or use the Python example if you installed only the wheel. |
-| `pgcompany-create` not found | It requires [source `main`](../reference/cli-and-config.md#pgcompany-create). Adding an extra to 0.1.1 won’t install it. |
+| `pgcompany-create` not found | Upgrade to `pgcompany>=0.2.0` (`pip install -U pgcompany`). Earlier `0.1.x` wheels did not include this CLI. |
 
 Use `docker compose stop` when finished with a local setup you started yourself. This keeps the volume.
 

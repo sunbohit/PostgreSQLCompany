@@ -118,4 +118,4 @@ SQL 验证不需要模型裁判。真实模拟或推理仍可能产生费用。�
 
 ## 代码验证 {#test-inventory}
 
-在 [a36b090](https://github.com/sunbohit/PostgreSQLCompany/commit/a36b090) 上，**499 项测试通过**：[307 项离线单测](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/52949326056)，以及 [174 项 PostgreSQL 集成测试和 18 项验收测试](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/52949326000)。这是指定源码版本的结果，不是 PyPI 0.1.1 的测试总数。[在本地运行检查](reference/cli-and-config.md#local-ci)
+在 [01c0f51](https://github.com/sunbohit/PostgreSQLCompany/commit/01c0f51)（`v0.2.0` 基线）上，**543 项测试通过**：[338 项离线单测](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353940)，以及 [187 项 PostgreSQL 集成测试和 18 项验收测试](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353849)。[在本地运行检查](reference/cli-and-config.md#local-ci)。

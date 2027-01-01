@@ -5,7 +5,7 @@ description: 查找会话、分支、训练数据导出、模拟、成绩单与�
 
 # Python API
 
-以下签名来自 [`main` 源码](https://github.com/sunbohit/PostgreSQLCompany/tree/main/src/pgcompany)，包括 [0.1.1 安装包](cli-and-config.md#roadmap)尚未提供的参数。要看完整示例，可以从[评测六道任务](../getting-started/quickstart.md#python)或[运行独立分支](../guides/rlvr-and-overlay.md#branches)开始。
+以下签名对应 [0.2.0 发布版](cli-and-config.md#roadmap) 与 [`main` 源码](https://github.com/sunbohit/PostgreSQLCompany/tree/main/src/pgcompany)。要看完整示例，可以从[评测六道任务](../getting-started/quickstart.md#python)或[运行独立分支](../guides/rlvr-and-overlay.md#branches)开始。
 
 ## 会话与验证 {#sessions}
 

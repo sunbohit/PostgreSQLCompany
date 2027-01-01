@@ -7,7 +7,7 @@ description: Choose between importing documents and restoring a simulated compan
 
 A folder of documents tells you **what was written**. A company archive can also tell you **who could read it, which version was current and what work was pending**. Choose the input that supports the question you want to test.
 
-These Python APIs require the [source checkout on `main`](../getting-started/quickstart.md#setup) and a migrated development database. They are not commands in PyPI 0.1.1.
+These Python APIs are included in `pgcompany>=0.2.0` (and `main`) with a migrated development database. Install `pgcompany[env]` for Parquet archive export and restore.
 
 | Starting point | Use | Result |
 |---|---|---|

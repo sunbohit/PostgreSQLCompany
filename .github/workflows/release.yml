@@ -99,6 +99,7 @@ jobs:
             "$SMOKE_DIR/venv/bin/pgcompany-db-upgrade" heads
             "$SMOKE_DIR/venv/bin/pgcompany-config-migrate" --help >/dev/null
             "$SMOKE_DIR/venv/bin/pgcompany-llm-probe" --help >/dev/null
+            "$SMOKE_DIR/venv/bin/pgcompany-create" --help >/dev/null
             printf 'import pgcompany\nfrom pgcompany.evaluation import SQLTaskVerifier\n_v: str = pgcompany.__version__\n' > "$SMOKE_DIR/consumer.py"
             "$SMOKE_DIR/venv/bin/mypy" --strict "$SMOKE_DIR/consumer.py"
           )

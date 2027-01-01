@@ -41,7 +41,7 @@ Docker Compose can start ParadeDB locally.
 
 ## Run the demo without API keys
 
-After installation, run from the [v0.1.1 repository root](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.1.1) with Docker Compose v2:
+After installation, run from the [v0.2.0 repository root](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.2.0) with Docker Compose v2:
 
 ```bash
 docker compose up -d --wait
@@ -99,14 +99,15 @@ or send an unsolicited message. These are scripted checks, not model runs.
 
 ## Choose a version
 
-**[PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/)** includes the SQL verifier,
-procedural company generation, pooled rollouts and OpenEnv/MCP.
-The wheel bundles migrations, not PostgreSQL, Compose files or demo scripts.
+**[PyPI 0.2.0](https://pypi.org/project/pgcompany/0.2.0/)** includes the full library,
+`pgcompany-create` / `pgcompany-db-upgrade` / `pgcompany-llm-probe` / `pgcompany-config-migrate`
+CLIs, packaged PostgreSQL 17 migrations, pooled OpenEnv/MCP rollouts, in-session retrieval and
+exploration tools, four-path task authoring, reliability scorecards, five-dimensional company
+health reports, safe archive import/export and 429 AIMD resilience.
+The wheel bundles migrations and prompt assets, not PostgreSQL, Compose files or demo scripts.
 
-**[Source: `main`](https://github.com/sunbohit/PostgreSQLCompany)** adds `pgcompany-create`,
-in-session search and paging, four ways to generate evaluation tasks,
-reliability scorecards and company health reports.
-These features are not in the 0.1.1 wheel.
+**[Source: `main`](https://github.com/sunbohit/PostgreSQLCompany)** adds the Docker Compose files,
+demo scripts, acceptance suite, benchmark harnesses and upcoming changes beyond `0.2.0`.
 
 <details>
 <summary>Use your own PostgreSQL instance or install from source</summary>
@@ -133,7 +134,7 @@ for company creation, snapshot options and live-model budget controls.
 
 ## Evaluate a policy
 
-This example uses the local Compose database and the public API in 0.1.1.
+This example uses the local Compose database and the public API in `0.2.0`.
 It creates one synthetic company, generates six tasks and replays reference actions.
 Use a disposable database: the example keeps the company for inspection.
 
@@ -206,11 +207,12 @@ reject `eval_holdout`, including the company in the example above.
 Advance virtual time, let employees handle deadlines, and freeze the resulting state.
 Inspect the event history or replay what one employee could see at a particular time.
 
-### What the source checkout adds
+### Evaluation, exploration and diagnostics in 0.2.0
 
-- **Search inside an episode.** `LocalEnvSession` defaults to business tools only.
-  With `enable_retrieval_tools=True`, `search_records` and `read_record_page`
-  honor branch changes and track how much of a document the agent actually read.
+- **Explore inside an episode.** `LocalEnvSession` defaults to business tools only.
+  With `enable_retrieval_tools=True`, `search_records`, `read_record_page`,
+  `list_records`, `list_obligations` and `lookup_directory` honor branch changes,
+  enforce ACL disambiguation and track how much of a document the agent actually read.
 - **[Build an evaluation suite](https://sunbohit.github.io/PostgreSQLCompany/guides/task-authoring-and-facets/).**
   Start from goals, target distributions, constrained rewrites or evidence graphs.
   Keep the question writer’s view separate from the evidence used for grading.

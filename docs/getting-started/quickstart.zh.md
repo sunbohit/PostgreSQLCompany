@@ -31,26 +31,26 @@ description: 在 PostgreSQL 17 上运行一笔模拟审批，或用 PyPI 安装�
     要复现发布版的演示，请先激活新的 Python 环境，再使用**同一版本的仓库和安装包**。
 
     ```bash
-    git clone --branch v0.1.1 https://github.com/sunbohit/PostgreSQLCompany.git
+    git clone --branch v0.2.0 https://github.com/sunbohit/PostgreSQLCompany.git
     cd PostgreSQLCompany
-    pip install pgcompany==0.1.1
+    pip install pgcompany==0.2.0
     docker compose up -d --wait
     pgcompany-db-upgrade
     python examples/quickstart_2min.py
     ```
 
-    如需运行最新源码 `main`，克隆时去掉 `--branch v0.1.1`，安装命令改为 `pip install -e ".[dev]"`。
+    如需运行最新源码 `main`，克隆时去掉 `--branch v0.2.0`，安装命令改为 `pip install -e ".[dev]"`。
 
 === "已有开发库"
 
-    **无需克隆仓库。** [0.1.1 安装包](https://pypi.org/project/pgcompany/0.1.1/)包含 Python 库和迁移脚本，不包含数据库、Compose 文件和演示程序。
+    **无需克隆仓库。** [0.2.0 安装包](https://pypi.org/project/pgcompany/0.2.0/)包含 Python 库和迁移脚本，不包含数据库、Compose 文件和演示程序。
 
-    1. 准备 `pg_search`、`vector`、`btree_gist`、`intarray` 扩展和 `pgcompany_app` 角色，参照[初始化脚本](https://github.com/sunbohit/PostgreSQLCompany/blob/v0.1.1/infra/postgres/init.sql)授予必要权限。
+    1. 准备 `pg_search`、`vector`、`btree_gist`、`intarray` 扩展和 `pgcompany_app` 角色，参照[初始化脚本](https://github.com/sunbohit/PostgreSQLCompany/blob/v0.2.0/infra/postgres/init.sql)授予必要权限。
     2. 将 `PGCOMPANY_ALEMBIC_DSN` 设为这个开发库的**管理员直连地址**。另将 `PGCOMPANY_POOLED_DSN` 设为同一数据库的**应用角色连接地址**，供下方示例使用。
     3. 在新的 Python 环境里运行：
 
     ```bash
-    pip install pgcompany==0.1.1
+    pip install pgcompany==0.2.0
     pgcompany-db-upgrade heads
     pgcompany-db-upgrade
     pgcompany-db-upgrade current
@@ -80,7 +80,7 @@ Verifier Mutation Proof  : kill_rate=100% (all_discriminate=True)
 
 ## 用 Python 评测六道任务 {#python}
 
-**0.1.1 和 `main` 均可运行。** 将代码保存为 `first_run.py`。在已激活的 Python 环境中运行 `python first_run.py`，或在源码目录运行 `uv run python first_run.py`。与上面的演示不同，这段代码会**保留**生成的公司。
+**0.2.0 和 `main` 均可运行。** 将代码保存为 `first_run.py`。在已激活的 Python 环境中运行 `python first_run.py`，或在源码目录运行 `uv run python first_run.py`。与上面的演示不同，这段代码会**保留**生成的公司。
 
 ```python
 import os
@@ -112,7 +112,7 @@ with ConnectionPool(dsn) as pool:
 | 无法连接数据库 | 在源码目录运行 `docker compose ps`。迁移默认直连 `5432`，应用默认走连接池 `6432`。 |
 | 缺少扩展或角色 | 核对[数据库初始化脚本](https://github.com/sunbohit/PostgreSQLCompany/blob/main/infra/postgres/init.sql)。迁移命令不会安装服务端扩展或创建登录角色。 |
 | 找不到演示脚本 | 切到仓库根目录。只装了 wheel 时，请运行上面的 Python 示例。 |
-| 找不到 `pgcompany-create` | 该命令需要[源码版 `main`](../reference/cli-and-config.md#pgcompany-create)。给 0.1.1 加装可选依赖无效。 |
+| 找不到 `pgcompany-create` | 请升级至 `pgcompany>=0.2.0`（`pip install -U pgcompany`）。早期 `0.1.x` 安装包不包含该命令。 |
 
 用完自己启动的本地环境后，可运行 `docker compose stop` 停止服务，数据卷会保留。
 

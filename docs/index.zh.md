@@ -93,16 +93,16 @@ pip install pgcompany
 <div class="pgc-columns" markdown>
 <div markdown>
 
-### [PyPI · 0.1.1](https://pypi.org/project/pgcompany/0.1.1/)
+### [PyPI · 0.2.0](https://pypi.org/project/pgcompany/0.2.0/)
 
-适合生成公司、[评测六道任务](getting-started/quickstart.md#python)和运行隔离分支。安装包自带数据库迁移脚本、OpenEnv/MCP 和导出接口，不含 PostgreSQL 或演示脚本。
+包含完整 Python 库、`pgcompany-create` 命令行、随包迁移脚本、OpenEnv/MCP 分支回合、会话探索与分页、评测集生成、可靠性成绩单、五维公司体检及归档导入导出。安装包不含 PostgreSQL 或演示脚本。
 
 </div>
 <div markdown>
 
 ### [源码版 · main](reference/cli-and-config.md#roadmap)
 
-需要 `pgcompany-create`、会话检索与分页、评测集生成、可靠性成绩单、公司体检或数据导入，请用源码版。给 0.1.1 加装可选依赖不会得到这些功能。
+克隆仓库以运行 Docker Compose 数据库栈、快速演示、黄金验收用例、基准压测脚本以及 `0.2.0` 之后的最新改动。
 
 </div>
 </div>

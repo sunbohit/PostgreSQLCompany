@@ -118,4 +118,4 @@ The database runs used ParadeDB `0.28.4-pg17` and `pgvector` 0.8.7. Visible-set 
 
 ## Code verification {#test-inventory}
 
-At [a36b090](https://github.com/sunbohit/PostgreSQLCompany/commit/a36b090), **499 tests passed**: [307 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/52949326056) plus [174 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/52949326000). This is a source revision, not a test count for PyPI 0.1.1. [Run the local checks](reference/cli-and-config.md#local-ci).
+At [01c0f51](https://github.com/sunbohit/PostgreSQLCompany/commit/01c0f51) (`v0.2.0` baseline), **543 tests passed**: [338 offline unit tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353940) plus [187 PostgreSQL integration and 18 acceptance tests](https://github.com/sunbohit/PostgreSQLCompany/actions/runs/53073353849). [Run the local checks](reference/cli-and-config.md#local-ci).

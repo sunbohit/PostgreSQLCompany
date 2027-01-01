@@ -9,7 +9,7 @@ Start with a small company and two days of virtual time. Save the state, inspect
 
 ## Create a company {#create-company}
 
-Use the [source setup](../getting-started/quickstart.md#setup) with a local development database. **`pgcompany-create` requires `main`**. PyPI 0.1.1 has lower-level `bootstrap_company()` and `continue_company()` functions, not this CLI or the health report.
+Use [PyPI `0.2.0` or the source setup](../getting-started/quickstart.md#setup) with a local development database. `pgcompany-create` and the five-dimensional company health report are both included in `pgcompany>=0.2.0`.
 
 ```bash
 uv run pgcompany-create --mode simulate --actors 4 --days 2 --seed review --freeze-snapshot --json

@@ -4,6 +4,37 @@ All notable changes to **PostgreSQLCompany** (`pgcompany`) are documented in thi
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-01
+
+Major feature and resilience release delivering the complete **Evaluation, Reliability, Health & Enterprise Archive** platform alongside **End-to-End 429 AIMD Resilience**, **Dual-Side Structured Exploration Tools**, **Full Defensive Nullable Tool Schemas**, and **Deliverable Obligation Closures**.
+
+### Added
+- **Simulation Facade & `pgcompany-create` CLI**: Unified `create_company()`, `run_company_simulation()` / `arun_company_simulation()`, and pure-stdlib `pgcompany-create` CLI (`--mode light|bootstrap|simulate`, `--resume --company-id`, `--freeze-snapshot`, `--snapshot-kind`, `--mark-finished`, `--role-routing`, `--env-file`, `--json`) with fail-closed `eval_holdout` defaults and strict live-LLM confirmation & positive budget guards.
+- **Dual-Side Structured Read-Only Exploration & Branch-Aware Paging**:
+  - Added three ACL-, bitemporal `(S, T)`-, and `UNLOGGED` Overlay-aware read-only exploration tools: `list_records`, `list_obligations` (explicit `obligation_kind: "outcome" | "routine"`), and `lookup_directory` (strict ACL isolation, exact-namespace anti-hijacking, hidden `system` accounts, and mandatory `AMBIGUOUS_RECIPIENT` candidate lists on ambiguous non-exact queries).
+  - Exposed all five read-only retrieval & exploration tools (`search_records`, `read_record_page`, `list_records`, `list_obligations`, `lookup_directory`) consistently across `LocalEnvSession(enable_retrieval_tools=True)`, `DecisionBarrier` / `DiscreteEventScheduler` (`enable_barrier_retrieval_tools=True`), `OpenEnvServer` (HTTP + WebSocket, with per-episode side-channel read budget caps), `MCPToolGateway` (`env_list_records`, `env_list_obligations`, `env_lookup_directory`), and `ToolShellRandomizer`.
+  - Added `SQLTaskVerifier` directory anti-bypass guards preventing directory listing summaries or ID pastes from bypassing `valid_evidence_sets` content-reading checks.
+- **Four-Path Evaluation Task Authoring & Sharding**: `EvidenceAuthoringSession` with Dual-Lens `AskerLens` / `SolverLens` isolation, `BoundedUserSimulator`, constrained byte-level slot rewrites, marginal + pairwise joint Total Variation distribution controller, versioned four-dimension `QualityFacets`, cross-carrier graph mining, and multi-worker `FOR UPDATE SKIP LOCKED` suite sharding.
+- **Five-Field Reliability Scorecards & Calibrated Language Judges**: Unbiased `pass@k` / `pass^k` with dual-denominator conservation and survivor-bias warnings, order-independent `QualityFacets` slicing, A/B-swapped anti-bias pairwise LLM judges with deterministic proposition vetoes, gold-set calibration (`FNR` / Cohen's $\kappa$), and append-only multi-version judge history.
+- **Five-Dimensional Zero-Composite-Score Company Health & RLVR Readiness Report**: Single `READ ONLY` snapshot executing 20 SQL diagnostic cards across Structure, Process, Behavior, Material Usability, Task Supply, and RLVR Readiness (`R1`–`R5`), paired with boundary-safe Jeffreys stratified Korn–Graubard 95% CIs, exact $O(H \log N)$ log-concave stratified hypergeometric zero-hit upper bounds, Imbens–Manski joint bounds, and 7 pathological fingerprints.
+- **High-Throughput Bulk Import, Safe Enterprise Archive & Content-Bound Release Approval**:
+  - Native PostgreSQL `COPY BINARY` loader (`51k+ rows/s` with triggers active), `Plan 13` streaming Parquet + CAS Enterprise Archive exporter/importer (`17 + 2` tables, `--remap-company-id` reservation & payload remapping, isolated parser sandbox with RSS recycling, resumable external corpus importer).
+  - Two-pass conflict-free downstream adapter exporter (PostgreSQL window-function case & file-vs-directory prefix disambiguation, 1 MiB streaming CAS/ZIP, recursive `origin_kind` stripping, three-ledger loss report, strict `is_valid` readiness gate) physically isolated from `task_cases`.
+  - Content-bound 5-item `ReleaseApprovalRecord` bound to PostgreSQL `trg_task_cases_invalidate_approval` (0 new DDL), homogeneous `split_tag` evaluation package exporter, and line-by-line offline signature verification.
+- **End-to-End 429 AIMD Resilience & Multi-Role Routing**:
+  - Per-deployment `AIMDConcurrencyController` with dynamic `asyncio.Condition` limits, strict single-probe cooldown recovery with lost-wakeup relay, `SystemRandom` jitter isolated from enterprise `NamedRNGRegistry`, and `wait_for_cooldown` decoupling across async/sync chat and embedding/rerank paths.
+  - KV-cache-discounted token budgeting (`BudgetConfig.cached_token_weight=0.1` with `strict_raw_tokens` opt-in), `rate_limit_policy="retry_then_halt"` isolating HTTP 429 and non-retryable fatal errors from `timeout_policy="skip_with_disclosure"`, bounded retryable-only barrier retries with delta-context rollback, `RoleRoutingRule`, `resume=True` auto-epoch recovery, and built-in sync wire drivers across OpenAI Chat, OpenAI Responses, and Anthropic Messages.
+- **Defensive Nullable Tool Schemas & Deliverable Obligation Closures**:
+  - All 30 DomainPack canonical tools, 5 session retrieval/exploration tools, and 11 MCP tools declare defensive nullable optional JSON Schemas (zero `minLength` on `["string", "null"]`, `None` in optional enums).
+  - Optional identifier fields normalize `""` to `None` while rejecting literal `"none"` / `"null"` / `"n/a"` / `"nil"` with actionable `ERR_INVALID_ARGUMENTS` guidance.
+  - Unified optional nullable `close_obligation_id` closure across all 14 deliverable write tools across `knowledge_collab`, `software_eng`, and `supply_chain` (including bootstrap `doc:org_charter` outcome closure on `approve_purchase_order`), plus `create_obligation` control on `create_issue`.
+
+### Fixed
+- **Verifier & Extractor Measurement Hygiene**: Expanded Unicode-normalized natural workplace refusal equivalence with mutation-calibrated `forbidden_substitution_values` anti-hallucination checks; fixed `_FACT_TOKEN_RE` trailing-comma capture with semantic category-aligned prompts; aligned `contains_entity_id()` trailing-colon boundaries, `search_records` evidence credit, and untruncated inline `observe()` credit; normalized strict-schema `read_record_page` `(0, 0)` and `(0, None, search_term)` sentinels.
+
+### Packaging & Quality Bar
+- Zero new database migrations (stable at `0001`–`0011`), zero `# type: ignore` across source, scripts, and tests (`R13-NO-TYPE-IGNORE`), `R1`–`R13` architecture checks passing with `0 errors, 0 warnings`, and `543` automated tests (`338` offline unit + `187` live PostgreSQL 17 integration + `18` acceptance).
+
 ## [0.1.1] - 2026-12-31
 
 PyPI packaging & domain hardening patch release following `v0.1.0`.
@@ -50,5 +81,6 @@ First public beta release of **PostgreSQLCompany** (`pgcompany[core]`, `pgcompan
 - Strict dependency isolation verified in CI across `pgcompany[core]`, `pgcompany[env]`, and `pgcompany[llm]`; `pgcompany.env_adapters` imports cleanly without optional `pyarrow`.
 - `416` automated tests (`243` offline unit + `155` live PostgreSQL 17 integration + `18` acceptance), `mypy --strict` with `0 # type: ignore` across production/scripts/examples/benchmarks, `ruff` (including `S` security rules), `check_architecture.py` (`0 errors, 0 warnings`), and pinned `gitleaks` scanning.
 
+[0.2.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.2.0
 [0.1.1]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.1
 [0.1.0]: https://github.com/sunbohit/PostgreSQLCompany/releases/tag/v0.1.0

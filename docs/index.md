@@ -93,16 +93,16 @@ The demo needs a database, not a model key. [Choose a setup](getting-started/qui
 <div class="pgc-columns" markdown>
 <div markdown>
 
-### [PyPI · 0.1.1](https://pypi.org/project/pgcompany/0.1.1/)
+### [PyPI · 0.2.0](https://pypi.org/project/pgcompany/0.2.0/)
 
-Start here to generate companies, [evaluate six tasks](getting-started/quickstart.md#python) and run isolated branches. The wheel includes migrations, OpenEnv/MCP and export APIs, not PostgreSQL or the demo scripts.
+Start here for the full library, `pgcompany-create` CLI, migrations, OpenEnv/MCP rollouts, in-session exploration and paging, task authoring, reliability scorecards, company health reports and archive import/export. The wheel does not bundle PostgreSQL or demo scripts.
 
 </div>
 <div markdown>
 
 ### [Source · main](reference/cli-and-config.md#roadmap)
 
-Use the checkout for `pgcompany-create`, in-session search and paging, task authoring, scorecards, company health and imports. Installing an extra on 0.1.1 won’t add these features.
+Clone the repository to run the Docker Compose stack, quickstart demo, golden acceptance cases, benchmark harnesses and changes after `0.2.0`.
 
 </div>
 </div>

@@ -5,7 +5,7 @@ description: Write questions without giving away the answer, check the mix of ta
 
 # Build an evaluation suite
 
-Start with a question an employee could actually ask. Change one condition, such as access, and check whether the **expected action** changes too. This guide covers `main`. For the smaller suite included in 0.1.1, [start with six tasks](../getting-started/quickstart.md#python).
+Start with a question an employee could actually ask. Change one condition, such as access, and check whether the **expected action** changes too. This guide works with `pgcompany>=0.2.0` and `main`. For a minimal six-task walkthrough first, [start here](../getting-started/quickstart.md#python).
 
 ## Keep the answer out of the question {#lenses}
 

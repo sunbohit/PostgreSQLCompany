@@ -11,7 +11,7 @@ This is Track A: reinforcement learning with verifiable rewards (RLVR). PostgreS
 
 ## Run a reference attempt {#branches}
 
-Use a [development database](../getting-started/quickstart.md#setup) with 0.1.1 or `main`. This creates a **new training company**. Do not relabel the quickstart’s `eval_holdout` company. Training endpoints and exports check the split in both the application and the database.
+Use a [development database](../getting-started/quickstart.md#setup) with `0.2.0` or `main`. This creates a **new training company**. Do not relabel the quickstart’s `eval_holdout` company. Training endpoints and exports check the split in both the application and the database.
 
 <div class="pgc-flow" markdown>
 
@@ -93,7 +93,7 @@ The reference action should earn **`1.0`**. `golden_actions` are for testing the
 
 ## Search and read a page {#session-retrieval}
 
-**Source `main` only.** The 0.1.1 library has a retriever and a base record reader. The opt-in session tools and branch-aware paging came later. By default `LocalEnvSession` still exposes only business tools.
+**Included in `0.2.0` and `main`.** By default `LocalEnvSession` still exposes only business tools. Passing `enable_retrieval_tools=True` enables branch-aware `search_records`, `read_record_page`, `list_records`, `list_obligations` and `lookup_directory`.
 
 Append this to the first script. It opens a separate read-only walkthrough on the same base snapshot so the extra calls don’t change the reference trace. Set `enable_retrieval_tools=True` on the **session constructor**. To read a branch instead, pass it to **`reset()`** while that branch is active.
 
@@ -140,7 +140,7 @@ Use `next_char_start` for the next page. A last page does not fill an earlier ga
 
 ## Connect a client {#clients}
 
-OpenEnv and MCP are in 0.1.1. The **page** operations in the last row require `main`. With an OpenEnv server running, use `GET /schema` to inspect its actual contract.
+All OpenEnv and MCP operations below are included in `0.2.0` and `main`. With an OpenEnv server running, use `GET /schema` to inspect its actual contract.
 
 | Operation | OpenEnv HTTP | MCP tool |
 |---|---|---|

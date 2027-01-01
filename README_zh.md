@@ -41,7 +41,7 @@ pip install pgcompany
 
 ## 运行演示，无需 API Key
 
-装好 Python 包后，在 [v0.1.1 仓库根目录](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.1.1)用 Docker Compose v2 运行：
+装好 Python 包后，在 [v0.2.0 仓库根目录](https://github.com/sunbohit/PostgreSQLCompany/tree/v0.2.0)用 Docker Compose v2 运行：
 
 ```bash
 docker compose up -d --wait
@@ -99,14 +99,14 @@ uv run --extra dev pytest -q tests/acceptance/test_golden_tasks.py
 
 ## 选择版本
 
-**[PyPI 0.1.1](https://pypi.org/project/pgcompany/0.1.1/)** 包含 SQL 验证器、
-程序化公司生成、池化并发分支和 OpenEnv/MCP。
-wheel 自带迁移脚本，不包含 PostgreSQL、Compose 文件或演示脚本。
+**[PyPI 0.2.0](https://pypi.org/project/pgcompany/0.2.0/)** 包含完整 Python 库、
+`pgcompany-create` / `pgcompany-db-upgrade` / `pgcompany-llm-probe` / `pgcompany-config-migrate`
+命令行工具、随包 PostgreSQL 17 迁移脚本、池化 OpenEnv/MCP 分支回合、会话内检索与探索工具、
+四种评测任务生成路径、可靠性成绩单、五维公司体检、安全归档导入导出及 429 AIMD 韧性。
+wheel 自带迁移脚本与 Prompt 资产，不包含 PostgreSQL、Compose 文件或演示脚本。
 
-**[源码版 `main`](https://github.com/sunbohit/PostgreSQLCompany)** 另含 `pgcompany-create`、
-会话检索与分页、四种评测任务生成方式、
-可靠性成绩单和公司体检报告。
-这些功能不在 0.1.1 的 wheel 中。
+**[源码版 `main`](https://github.com/sunbohit/PostgreSQLCompany)** 另含 Docker Compose 配置、
+演示脚本、验收套件、基准压测脚本以及 `0.2.0` 之后的最新进展。
 
 <details>
 <summary>使用已有 PostgreSQL 实例，或从源码安装</summary>
@@ -133,7 +133,7 @@ uv run pgcompany-db-upgrade
 
 ## 评测一套策略
 
-下面的示例使用本地 Compose 数据库和 0.1.1 公开接口。
+下面的示例使用本地 Compose 数据库和 `0.2.0` 公开接口。
 它合成一家公司，生成六道题，再回放参考动作。
 请使用可丢弃的开发库：示例会保留这家公司，方便后续检查。
 
@@ -206,11 +206,12 @@ python benchmarks/cross_domain_model_diag.py --mode stub-suite
 推进虚拟时间，让员工在截止日期前处理任务，再冻结当前状态。
 既可以查看事件历史，也可以还原一位员工在指定时刻能看到的内容。
 
-### 源码版新增能力
+### 0.2.0 评测、探索与诊断能力
 
-- **在会话中检索。** `LocalEnvSession` 默认只提供业务工具。
-  开启 `enable_retrieval_tools=True` 后，`search_records` 和 `read_record_page`
-  能读取分支内的变化，并记录智能体实际读过的文档范围。
+- **在会话中检索与探索。** `LocalEnvSession` 默认只提供业务工具。
+  开启 `enable_retrieval_tools=True` 后，`search_records`、`read_record_page`、
+  `list_records`、`list_obligations` 与 `lookup_directory`
+  能读取分支内的变化、拒绝同名歧义并记录智能体实际读过的文档范围。
 - **[构建评测集](https://sunbohit.github.io/PostgreSQLCompany/zh/guides/task-authoring-and-facets/)。**
   按目标、分布、受限改写或证据图生成任务。
   提问者可见的信息与评分依据分开，避免题目泄露答案。

@@ -11,7 +11,7 @@ description: 在隔离分支中回放参考动作，读懂 SQL 奖励，逐页�
 
 ## 回放一次参考动作 {#branches}
 
-准备好[开发数据库](../getting-started/quickstart.md#setup)，使用 0.1.1 或 `main`。本例会**另建训练公司**。不要把上手示例中的 `eval_holdout` 公司改成训练数据。训练端点与导出流程会在应用和数据库两处核对分组。
+准备好[开发数据库](../getting-started/quickstart.md#setup)，使用 `0.2.0` 或 `main`。本例会**另建训练公司**。不要把上手示例中的 `eval_holdout` 公司改成训练数据。训练端点与导出流程会在应用和数据库两处核对分组。
 
 <div class="pgc-flow" markdown>
 
@@ -93,7 +93,7 @@ with ConnectionPool(dsn) as pool:
 
 ## 在会话内搜索和分页 {#session-retrieval}
 
-**仅限源码版 `main`。** 0.1.1 已有检索器和基础记录读取接口。会话工具和支持分支的分页是之后加入的。`LocalEnvSession` 默认仍然只暴露行业业务工具。
+**`0.2.0` 与 `main` 均已内置。** `LocalEnvSession` 默认仍然只暴露行业业务工具；开启 `enable_retrieval_tools=True` 后可启用支持分支视图的 `search_records`、`read_record_page`、`list_records`、`list_obligations` 与 `lookup_directory`。
 
 把下面代码接到本页第一段脚本后。它在同一基础快照上另开会话，只做读取，不让额外调用改变参考轨迹。在**构造会话**时传入 `enable_retrieval_tools=True`。如果要读取分支的改动，趁分支还未释放，在 **`reset()`** 时传入该分支。
 
@@ -140,7 +140,7 @@ asyncio.run(preview())
 
 ## 接入客户端 {#clients}
 
-0.1.1 提供 OpenEnv 和 MCP，表格最后一行的**分页**操作需要 `main`。启动 OpenEnv 服务后，用 `GET /schema` 查看实际支持的接口。
+下表全部 OpenEnv 和 MCP 接口均包含在 `0.2.0` 和 `main` 中。启动 OpenEnv 服务后，用 `GET /schema` 查看实际支持的接口。
 
 | 操作 | OpenEnv HTTP | MCP 工具 |
 |---|---|---|
