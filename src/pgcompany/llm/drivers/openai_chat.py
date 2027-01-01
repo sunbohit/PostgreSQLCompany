@@ -34,18 +34,21 @@ _DEFAULT_PATHS: dict[str, str] = {
     "azure_v1": "/openai/v1/chat/completions",
     "azure_deployment": "/openai/deployments/{deployment}/chat/completions",
 }
-_NON_STRICT_SCALAR_UNION_TYPES: frozenset[str] = frozenset({"integer", "number", "boolean"})
+_NON_STRICT_SCALAR_UNION_TYPES: frozenset[str] = frozenset(
+    {"integer", "number", "boolean", "array", "object"}
+)
 
 
 def _project_non_strict_tool_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
-    """Project optional numeric/boolean nullable unions to plain scalar types for non-strict APIs.
+    """Project optional non-string nullable unions to plain types for non-strict APIs.
 
     Some OpenAI-compatible backends (notably DashScope / Qwen XML tool-call parsers when
     ``supports_strict_tool_schema=False``) degrade JSON Schema union arrays such as
-    ``["integer", "null"]`` or ``["boolean", "null"]`` into raw string parameters. Projecting
-    optional numeric/boolean unions to non-union ``{"type": "integer"|"number"|"boolean"}``
-    (while keeping them out of ``required``) restores native typed argument generation without
-    affecting OpenAI/Azure strict-schema paths.
+    ``["integer", "null"]``, ``["boolean", "null"]``, ``["array", "null"]``, or
+    ``["object", "null"]`` into raw string parameters. Projecting optional non-string unions
+    to non-union ``{"type": "integer"|"number"|"boolean"|"array"|"object"}`` (while keeping
+    them out of ``required``) restores native typed argument generation without affecting
+    OpenAI/Azure strict-schema paths.
     """
     out: dict[str, Any] = copy.deepcopy(dict(schema))
     props = out.get("properties")
