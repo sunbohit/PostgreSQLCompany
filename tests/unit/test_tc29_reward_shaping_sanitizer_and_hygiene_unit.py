@@ -1299,3 +1299,83 @@ def test_r6_package_decoupling_env_adapters_zero_path_b_imports() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_read_record_max_chars_truncation_and_session_limit_validation_unit() -> None:
+    """Lock optional LocalEnvSession / EpisodeManagerConfig read_record_max_chars truncation."""
+    from pgcompany.agents._session_helpers import (
+        apply_read_record_truncation,
+        validate_session_limits,
+    )
+    from pgcompany.contracts.evidence import ReadCoverage
+    from pgcompany.env_adapters._gym_serializers import EpisodeManagerConfig
+
+    validate_session_limits(max_steps=16, wrap_up_hint_threshold=2, read_record_max_chars=None)
+    validate_session_limits(max_steps=16, wrap_up_hint_threshold=2, read_record_max_chars=2500)
+    for bad_cap in (0, -10, True, False):
+        with pytest.raises(ValueError, match="read_record_max_chars"):
+            validate_session_limits(
+                max_steps=16,
+                wrap_up_hint_threshold=None,
+                read_record_max_chars=cast(Any, bad_cap),
+            )
+        with pytest.raises(ValueError, match="read_record_max_chars"):
+            EpisodeManagerConfig(read_record_max_chars=cast(Any, bad_cap))
+    assert EpisodeManagerConfig(read_record_max_chars=2500).read_record_max_chars == 2500
+
+    cid = uuid.uuid4()
+    long_body = ("Section 1 preliminary. " * 120) + "SECTION_6_BINDING=$65,000"
+    rec_long = _make_receipt(
+        cid,
+        cmd_id="c-long",
+        canonical="read_record",
+        result={
+            "entity_id": "doc:policy_01",
+            "version": 1,
+            "body_text": long_body,
+            "summary_snippet": long_body[:240],
+        },
+    )
+    # Default None and short bodies return receipt untouched
+    assert apply_read_record_truncation(rec_long, max_chars=None) is rec_long
+    assert apply_read_record_truncation(rec_long, max_chars=len(long_body)) is rec_long
+
+    # Non-read_record or rejected receipts return untouched
+    rec_rej = _make_receipt(
+        cid,
+        cmd_id="c-rej",
+        canonical="read_record",
+        status="rejected",
+        result={"entity_id": "doc:policy_01", "body_text": long_body},
+    )
+    assert apply_read_record_truncation(rec_rej, max_chars=100) is rec_rej
+
+    # Truncated read_record clips body + summary_snippet, tracks coverage, respects shell alias
+    cov: dict[tuple[str, int], ReadCoverage] = {}
+    shell = ToolShellProfile(
+        profile_id="renamed",
+        overrides={
+            "read_record_page": ToolShellSpec(
+                canonical_name="read_record_page",
+                exposed_name="page_document_slice",
+                description="Page",
+                parameters_schema={"type": "object", "properties": {}},
+            )
+        },
+    )
+    clipped = apply_read_record_truncation(
+        rec_long, max_chars=120, shell_profile=shell, coverage_tracker=cov
+    )
+    assert clipped.result["truncated"] is True
+    assert len(clipped.result["body_text"]) == 120
+    assert len(clipped.result["summary_snippet"]) == 120
+    assert "SECTION_6_BINDING" not in clipped.result["body_text"]
+    assert clipped.result["total_chars"] == len(long_body)
+    assert clipped.result["returned_chars"] == 120
+    assert clipped.result["next_char_start"] == 120
+    assert clipped.result["page_read_scope"] == f"partial(0..120/{len(long_body)})"
+    assert clipped.result["read_scope"] == f"partial(0..120/{len(long_body)})"
+    assert "page_document_slice" in clipped.result["truncation_hint"]
+    assert "page_document_slice" in clipped.message
+    assert ("doc:policy_01", 1) in cov
+    assert cov[("doc:policy_01", 1)].read_scope == f"partial(0..120/{len(long_body)})"

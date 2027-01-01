@@ -347,6 +347,7 @@ def open_episode_branch_sync(
         record_shown_receipts=cfg.record_shown_receipts,
         refresh_observation_on_write=eff_refresh,
         enable_retrieval_tools=cfg.enable_retrieval_tools,
+        read_record_max_chars=cfg.read_record_max_chars,
         response_formatter=shell_bundle.response_formatter if shell_bundle is not None else None,
         fault_injector=shell_bundle.build_fault_injector() if shell_bundle is not None else None,
         session_id=episode_id,

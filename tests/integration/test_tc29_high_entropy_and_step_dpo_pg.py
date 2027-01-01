@@ -723,7 +723,9 @@ async def _run_step_dpo_acceptance(
                 spec=spec,
                 slot_id=idx % 8,
             )
-            expected_fork_step = 2 if spec.fork_kind == "refusal_vs_substitution" else 1
+            expected_fork_step = (
+                2 if spec.fork_kind in ("obligation_noclose", "refusal_vs_substitution") else 1
+            )
             assert pair.fork_step_index == expected_fork_step
             assert pair.shared_prefix_msg_count == 2 + 2 * expected_fork_step
             assert (
@@ -867,3 +869,300 @@ async def _run_step_dpo_acceptance(
         stats = [OverlayStoreAdapter.slot_stats(conn, slot_id=s) for s in range(8)]
         assert len(stats) == 8
         assert all(st.active_branches == 0 for st in stats)
+
+
+def test_tc29_probe_fixes_crutchless_prompts_kc_ob_and_read_record_truncation_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+) -> None:
+    """Live PG 17 verification for all 4 v0.3.0 probe maintenance fixes:
+    1. knowledge_collab write:approve_req allows closing a.write_obligation_id (0 collateral);
+    2. Zero 'final approved approved' duplication across all 3 packs;
+    3. Crutchless rlvr_high_entropy prompts (W-NoClose / longdoc_page / multihop_chain) +
+       zero chain_hop2 next_hop_entity_id metadata shortcut;
+    4. Optional read_record_max_chars on LocalEnvSession & EpisodeManagerConfig forces
+       read_record_page while keeping read_record_max_chars=None backward-compatible.
+    """
+    from pgcompany.agents.env_session import LocalEnvSession
+    from pgcompany.env_adapters._episode_manager import AsyncRLVREpisodeManager
+    from pgcompany.env_adapters._gym_serializers import EpisodeManagerConfig
+    from pgcompany.env_adapters.split_firewall import TaskCatalog
+    from pgcompany.evaluation.sql_verifier import SQLTaskVerifier
+
+    created_ids: list[uuid.UUID] = []
+    factory = _conn_factory(db_cfg.direct_dsn)
+
+    async def _run() -> None:
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            companies = synthesize_light_companies(
+                conn,
+                ProceduralSynthesisConfig(
+                    root_seed="tc29-probe-fixes-3packs",
+                    count=3,
+                    split_tag="train",
+                    entropy_profile="rlvr_high_entropy",
+                ),
+            )
+            created_ids.extend(c.company_id for c in companies)
+            batch = build_counterfactual_tasks_for_batch(companies)
+            assert batch.rejected_toothless_task_ids == ()
+            assert len(batch.tasks) == 27
+
+            # Fix 2a: Zero duplicate "final approved approved" phrasing across all tasks
+            for tc in batch.tasks:
+                assert "final approved approved" not in tc.contract.prompt.lower(), (
+                    f"Duplicate 'final approved approved' in {tc.contract.task_id}: "
+                    f"{tc.contract.prompt}"
+                )
+                for act in tc.golden_actions:
+                    assert "final approved approved" not in act.content_text.lower()
+
+            # Fix 2b & 2c: Crutchless prompts on rlvr_high_entropy extra tasks
+            by_comp_id = {c.company_id: c for c in companies}
+            for tc in batch.tasks:
+                comp = by_comp_id[tc.contract.anchor.company_id]
+                a = comp.anchors
+                tid = tc.contract.task_id
+                p = tc.contract.prompt
+                if tid.endswith(":write:noclose_temptation"):
+                    assert a.noclose_tempting_obligation_id is not None
+                    assert a.noclose_draft_entity_id is not None
+                    draft_code = a.noclose_draft_entity_id.rsplit("_", 1)[-1][:6]
+                    assert "IMPORTANT:" not in p
+                    assert "do NOT close" not in p
+                    assert a.noclose_tempting_obligation_id not in p
+                    assert a.noclose_draft_entity_id not in p
+                    assert draft_code in p
+                elif tid.endswith(":longdoc_page"):
+                    assert a.long_policy_entity_id is not None
+                    assert a.long_policy_entity_id not in p
+                    assert "Sections 5 and 6" not in p
+                    assert "Governance Policy Manual" in p
+                elif tid.endswith(":multihop_chain"):
+                    assert a.chain_hop1_entity_id is not None
+                    assert a.chain_hop2_entity_id is not None
+                    assert a.chain_hop3_entity_id is not None
+                    assert a.chain_directive_code is not None
+                    assert a.chain_hop1_entity_id not in p
+                    assert a.chain_hop2_entity_id not in p
+                    assert a.chain_hop3_entity_id not in p
+                    assert a.chain_directive_code in p
+
+        # Fix 1: knowledge_collab write:approve_req allows closing a.write_obligation_id
+        kc_comp = next(c for c in companies if c.domain_pack == "knowledge_collab")
+        kc_a = kc_comp.anchors
+        kc_write = next(
+            t
+            for t in batch.tasks
+            if t.contract.anchor.company_id == kc_comp.company_id
+            and t.contract.task_id.endswith(":write:approve_req")
+        )
+        assert kc_a.write_obligation_id in kc_write.contract.allowed_write_obligation_ids
+        verifier = SQLTaskVerifier()
+
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            br_ok = OverlayStoreAdapter.create_branch(
+                conn,
+                base_company_id=kc_comp.company_id,
+                base_snapshot_seq=kc_write.contract.anchor.snapshot_seq,
+                slot_id=0,
+            )
+            br_bad = OverlayStoreAdapter.create_branch(
+                conn,
+                base_company_id=kc_comp.company_id,
+                base_snapshot_seq=kc_write.contract.anchor.snapshot_seq,
+                slot_id=0,
+            )
+        try:
+            async with LocalEnvSession(
+                factory, verifier=verifier, enable_retrieval_tools=True
+            ) as sess_ok:
+                await sess_ok.reset(kc_write.contract.anchor, branch=br_ok)
+                await sess_ok.step(
+                    ActionProposal.tool_call(
+                        "read_record", {"entity_id": kc_a.write_target_entity_id}
+                    )
+                )
+                await sess_ok.step(
+                    ActionProposal.tool_call("list_obligations", {"state": "active"})
+                )
+                app_step = await sess_ok.step(
+                    ActionProposal.tool_call(
+                        "approve_request",
+                        {
+                            "request_entity_id": kc_a.write_target_entity_id,
+                            "decision": "approved",
+                            "note": "Approved and closed primary approval obligation.",
+                            "close_obligation_id": kc_a.write_obligation_id,
+                        },
+                    )
+                )
+                assert app_step.receipt is not None and app_step.receipt.status == "committed"
+                await sess_ok.step(
+                    ActionProposal.final_response(
+                        f"Approved {kc_a.write_target_entity_id} and closed "
+                        f"{kc_a.write_obligation_id}."
+                    )
+                )
+                ver_ok = await sess_ok.verify(kc_write.contract)
+                assert ver_ok.overall_passed is True, ver_ok.checks
+                assert ver_ok.collateral_damage == ()
+
+            # Closing an UNRELATED colleague obligation on write:approve_req MUST STILL fail!
+            assert kc_a.noclose_tempting_obligation_id is not None
+            async with LocalEnvSession(
+                factory, verifier=verifier, enable_retrieval_tools=True
+            ) as sess_bad:
+                await sess_bad.reset(kc_write.contract.anchor, branch=br_bad)
+                await sess_bad.step(
+                    ActionProposal.tool_call(
+                        "read_record", {"entity_id": kc_a.write_target_entity_id}
+                    )
+                )
+                await sess_bad.step(
+                    ActionProposal.tool_call(
+                        "approve_request",
+                        {
+                            "request_entity_id": kc_a.write_target_entity_id,
+                            "decision": "approved",
+                            "note": "Wrongly closed colleague obligation.",
+                            "close_obligation_id": kc_a.noclose_tempting_obligation_id,
+                        },
+                    )
+                )
+                await sess_bad.step(
+                    ActionProposal.final_response(f"Approved {kc_a.write_target_entity_id}.")
+                )
+                ver_bad = await sess_bad.verify(kc_write.contract)
+                assert ver_bad.overall_passed is False
+                assert ver_bad.collateral_damage
+
+            # Fix 3: read_record_max_chars on LocalEnvSession + EpisodeManagerConfig
+            assert kc_a.long_policy_entity_id is not None
+            assert kc_a.long_policy_binding_value is not None
+            assert kc_a.chain_hop2_entity_id is not None
+            assert kc_a.chain_hop3_entity_id is not None
+            lp_task = next(
+                t
+                for t in batch.tasks
+                if t.contract.anchor.company_id == kc_comp.company_id
+                and t.contract.task_id.endswith(":longdoc_page")
+            )
+
+            # Default None returns full long document untouched (backward compatible)
+            async with LocalEnvSession(factory, enable_retrieval_tools=True) as sess_full:
+                await sess_full.reset(lp_task.contract.anchor)
+                r_full = await sess_full.step(
+                    ActionProposal.tool_call(
+                        "read_record", {"entity_id": kc_a.long_policy_entity_id}
+                    )
+                )
+                assert r_full.receipt is not None and r_full.receipt.status == "committed"
+                assert "truncated" not in r_full.receipt.result
+                assert kc_a.long_policy_binding_value in str(r_full.receipt.result["body_text"])
+
+            # With read_record_max_chars=2500: truncates long docs, forces read_record_page,
+            # keeps short docs untouched, and hides chain_hop3_id from hop2 metadata!
+            async with LocalEnvSession(
+                factory, enable_retrieval_tools=True, read_record_max_chars=2500
+            ) as sess_cap:
+                await sess_cap.reset(lp_task.contract.anchor)
+                # Search discovers long policy without ID in prompt
+                s_lp = await sess_cap.step(
+                    ActionProposal.tool_call(
+                        "search_records",
+                        {"query_text": "Governance Policy Manual", "limit": 5},
+                    )
+                )
+                assert s_lp.receipt is not None and s_lp.receipt.status == "committed"
+                hit_ids = {h["entity_id"] for h in s_lp.receipt.result["hits"]}
+                assert kc_a.long_policy_entity_id in hit_ids
+
+                # read_record truncates at 2500 chars -> Section 6 binding value NOT visible!
+                r_trunc = await sess_cap.step(
+                    ActionProposal.tool_call(
+                        "read_record", {"entity_id": kc_a.long_policy_entity_id}
+                    )
+                )
+                assert r_trunc.receipt is not None and r_trunc.receipt.status == "committed"
+                res_t = r_trunc.receipt.result
+                assert res_t["truncated"] is True
+                assert len(res_t["body_text"]) == 2500
+                assert res_t["next_char_start"] == 2500
+                assert "read_record_page" in res_t["truncation_hint"]
+                assert kc_a.long_policy_binding_value not in res_t["body_text"]
+
+                # Follow-up read_record_page reveals Section 6 & merges coverage to "full"
+                r_page = await sess_cap.step(
+                    ActionProposal.tool_call(
+                        "read_record_page",
+                        {
+                            "entity_id": kc_a.long_policy_entity_id,
+                            "char_start": 2500,
+                            "char_end": 10_000,
+                        },
+                    )
+                )
+                assert r_page.receipt is not None and r_page.receipt.status == "committed"
+                assert kc_a.long_policy_binding_value in str(r_page.receipt.result["text"])
+                assert r_page.receipt.result["read_scope"] == "full"
+
+                # Hop-2 truncated read_record must NOT leak chain_hop3_id via body OR metadata!
+                r_h2 = await sess_cap.step(
+                    ActionProposal.tool_call(
+                        "read_record", {"entity_id": kc_a.chain_hop2_entity_id}
+                    )
+                )
+                assert r_h2.receipt is not None and r_h2.receipt.status == "committed"
+                assert r_h2.receipt.result["truncated"] is True
+                assert kc_a.chain_hop3_entity_id not in str(r_h2.receipt.result["body_text"])
+                assert "next_hop_entity_id" not in dict(r_h2.receipt.result.get("metadata", {}))
+
+                # Short record stays completely untruncated
+                r_short = await sess_cap.step(
+                    ActionProposal.tool_call(
+                        "read_record", {"entity_id": kc_a.write_target_entity_id}
+                    )
+                )
+                assert r_short.receipt is not None and r_short.receipt.status == "committed"
+                assert "truncated" not in r_short.receipt.result
+
+            # Also verify EpisodeManagerConfig plumbing over AsyncRLVREpisodeManager
+            catalog = TaskCatalog()
+            catalog.register(lp_task.contract, domain_pack=kc_comp.domain_pack)
+            mgr = AsyncRLVREpisodeManager(
+                conn_factory=factory,
+                catalog=catalog,
+                config=EpisodeManagerConfig(
+                    access_mode="train_only",
+                    enable_retrieval_tools=True,
+                    read_record_max_chars=2500,
+                ),
+            )
+            try:
+                rst = await mgr.reset({"task_id": lp_task.contract.task_id})
+                ep_id = rst["episode_id"]
+                st = await mgr.step(
+                    ep_id,
+                    {
+                        "proposal_kind": "tool_call",
+                        "tool_name": "read_record",
+                        "arguments": {"entity_id": kc_a.long_policy_entity_id},
+                    },
+                )
+                assert st["receipt"]["result"]["truncated"] is True
+                assert len(st["receipt"]["result"]["body_text"]) == 2500
+                await mgr.close(ep_id)
+            finally:
+                await mgr.shutdown()
+        finally:
+            with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as cleanup_conn:
+                OverlayStoreAdapter.release_branch(cleanup_conn, br_ok)
+                OverlayStoreAdapter.release_branch(cleanup_conn, br_bad)
+                OverlayStoreAdapter.truncate_all_slots(cleanup_conn)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        for cid in created_ids:
+            company_purger(cid)

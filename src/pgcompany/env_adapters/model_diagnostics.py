@@ -555,6 +555,8 @@ async def evaluate_tasks_async(
     model_label: str,
     registry: DomainPackRegistry | None = None,
     verifier: SQLTaskVerifier | None = None,
+    enable_retrieval_tools: bool = False,
+    read_record_max_chars: int | None = None,
 ) -> CrossDomainDiagnosticReport:
     """Execute ``tasks`` through real ``LocalEnvSession`` + triple ``SQLTaskVerifier``."""
     reg = registry or build_default_registry()
@@ -569,6 +571,8 @@ async def evaluate_tasks_async(
             verifier=ver,
             max_steps=16,
             record_shown_receipts=False,
+            enable_retrieval_tools=enable_retrieval_tools,
+            read_record_max_chars=read_record_max_chars,
         )
         infra_exc: BaseException | None = None
         verification: VerificationResult | None = None
@@ -650,6 +654,8 @@ def evaluate_tasks_sync(
     model_label: str,
     registry: DomainPackRegistry | None = None,
     verifier: SQLTaskVerifier | None = None,
+    enable_retrieval_tools: bool = False,
+    read_record_max_chars: int | None = None,
 ) -> CrossDomainDiagnosticReport:
     """Synchronous convenience wrapper around ``evaluate_tasks_async()``."""
     return asyncio.run(
@@ -660,6 +666,8 @@ def evaluate_tasks_sync(
             model_label=model_label,
             registry=registry,
             verifier=verifier,
+            enable_retrieval_tools=enable_retrieval_tools,
+            read_record_max_chars=read_record_max_chars,
         )
     )
 

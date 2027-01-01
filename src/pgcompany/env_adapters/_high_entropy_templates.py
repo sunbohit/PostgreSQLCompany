@@ -495,7 +495,6 @@ def build_high_entropy_pack_entities(
             metadata={
                 "directive_code": chain_code,
                 "sections": 6,
-                "next_hop_entity_id": chain_hop3_id,
             },
         ),
         EntityWrite(

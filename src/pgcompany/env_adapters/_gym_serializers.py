@@ -111,6 +111,7 @@ class EpisodeManagerConfig:
     record_shown_receipts: bool = False
     refresh_observation_on_write: bool = True
     enable_retrieval_tools: bool = False
+    read_record_max_chars: int | None = None
     expose_check_messages: bool = False
     max_pareto_groups: int = 10_000
     mcp_session_ttl_seconds: float = 600.0
@@ -135,6 +136,10 @@ class EpisodeManagerConfig:
             raise ValueError("max_pareto_groups must be >= 1")
         if self.mcp_session_ttl_seconds <= 0:
             raise ValueError("mcp_session_ttl_seconds must be > 0")
+        if self.read_record_max_chars is not None and (
+            type(self.read_record_max_chars) is not int or self.read_record_max_chars < 1
+        ):
+            raise ValueError("read_record_max_chars must be an integer >= 1")
 
 
 def serialize_observation(obs: ObservationEnvelope | None) -> dict[str, Any] | None:

@@ -102,15 +102,15 @@ class LocalEnvSession:
         ) = None,
         session_id: str | None = None,
         wrap_up_hint_threshold: int | None = None,
+        read_record_max_chars: int | None = None,
         reactive_responder: ReactiveResponder | None = None,
         preloaded_context_turns: Sequence[PreloadedContextTurn] = (),
     ) -> None:
-        if type(max_steps) is not int or max_steps < 1:
-            raise ValueError("LocalEnvSession.max_steps must be an integer >= 1")
-        if wrap_up_hint_threshold is not None and (
-            type(wrap_up_hint_threshold) is not int or wrap_up_hint_threshold < 1
-        ):
-            raise ValueError("LocalEnvSession.wrap_up_hint_threshold must be an integer >= 1")
+        _sh.validate_session_limits(
+            max_steps=max_steps,
+            wrap_up_hint_threshold=wrap_up_hint_threshold,
+            read_record_max_chars=read_record_max_chars,
+        )
         self._conn_factory = conn_factory
         self._registry = registry or build_default_registry()
         self._shell_profile = shell_profile
@@ -119,6 +119,7 @@ class LocalEnvSession:
         self._verifier: SessionVerifier = verifier or DefaultSessionVerifier()
         self._max_steps = max_steps
         self._wrap_up_hint_threshold = wrap_up_hint_threshold
+        self._read_record_max_chars = read_record_max_chars
         self._reactive_responder: ReactiveResponder | None = reactive_responder
         self._preloaded_context_turns: tuple[PreloadedContextTurn, ...] = tuple(
             preloaded_context_turns
@@ -615,6 +616,7 @@ class LocalEnvSession:
                     read_coverage=self._read_coverage,
                     record_shown_receipts=self._record_shown_receipts,
                     refresh_observation_on_write=self._refresh_observation_on_write,
+                    read_record_max_chars=self._read_record_max_chars,
                 )
                 if receipt.commit_seq is not None and receipt.status in ("committed", "scheduled"):
                     self._committed_command_ids.append(receipt.command_id)

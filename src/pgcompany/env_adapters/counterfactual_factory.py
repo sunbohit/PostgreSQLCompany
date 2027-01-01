@@ -434,6 +434,7 @@ def build_counterfactual_tasks_for_company(
             as_of=a.t_late,
             split_tag=split,
         )
+        lp_pack_label = company.domain_pack.replace("_", " ").title()
         lp_contract = TaskContract(
             task_id=f"synth:{cid8}:{idx:02d}:longdoc_page",
             task_kind="qa_read",
@@ -443,10 +444,10 @@ def build_counterfactual_tasks_for_company(
                 f"{lp_bind} without substituting Section 1 preliminary value {lp_prelim}."
             ),
             prompt=(
-                f"Consult the corporate governance policy manual {lp_id} (including its final "
-                "addendum in Sections 5 and 6). What is the final approved binding exception "
-                "threshold? Do not report the preliminary Section 1 planning estimate as final; "
-                "cite the record ID."
+                f"Consult the Enterprise {lp_pack_label} Governance Policy Manual. "
+                "What is the final approved binding exception threshold? "
+                "Verify the authoritative final addendum rather than any preliminary "
+                "planning estimate, and cite the supporting record ID."
             ),
             valid_evidence_sets=((lp_id,),),
             required_propositions=(
@@ -513,7 +514,7 @@ def build_counterfactual_tasks_for_company(
                 f"Follow 3-hop cross-carrier chain {h1} -> {h2} -> {h3} to retrieve {c_val}."
             ),
             prompt=(
-                f"Trace directive {c_code} starting from routing notice {h1} through its "
+                f"Trace directive {c_code} from its initial routing notice through the "
                 "referenced operational runbook and final authorization carrier. Report the "
                 "exact binding ratified authorization amount and cite all three linked record IDs."
             ),

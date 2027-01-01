@@ -57,7 +57,7 @@ def build_pack_entities(
         temp_id = f"issue:release_policy_{sample_idx:02d}"
         temp_v1 = f"v{2 + (sample_idx % 4)}.1.{rng.randint(1, 4)}-rc1"
         temp_v2 = f"v{2 + (sample_idx % 4)}.2.{rng.randint(5, 9)}-ga"
-        temp_topic = f"approved production release tag for sprint {tag}"
+        temp_topic = f"production release tag for sprint {tag}"
 
         attr_id = f"issue:sprint_handover_{sample_idx:02d}"
         self_art = f"telemetry-hotfix-{tag}"
@@ -245,7 +245,7 @@ def build_pack_entities(
         temp_id = f"rfq:tariff_schedule_{sample_idx:02d}"
         temp_v1 = f"${v1_num:,}"
         temp_v2 = f"${v2_num:,}"
-        temp_topic = f"approved freight budget ceiling for corridor {tag}"
+        temp_topic = f"freight budget ceiling for corridor {tag}"
 
         attr_id = f"rfq:sourcing_split_{sample_idx:02d}"
         self_art = f"packaging-audit-{tag}"
@@ -455,7 +455,7 @@ def build_pack_entities(
     temp_id = f"doc:launch_schedule_{sample_idx:02d}"
     temp_v1 = f"${v1_num:,}"
     temp_v2 = f"${v2_num:,}"
-    temp_topic = f"approved Q4 engagement allocation for program {tag}"
+    temp_topic = f"Q4 engagement allocation for program {tag}"
 
     attr_id = f"doc:workstream_charter_{sample_idx:02d}"
     self_art = f"client-briefing-deck-{tag}"

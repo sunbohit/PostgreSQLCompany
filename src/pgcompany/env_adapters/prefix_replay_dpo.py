@@ -419,7 +419,8 @@ def build_canonical_step_dpo_fork_specs(
     # Fork Type A: Obligation W-NoClose (clean deliverable write vs erroneous colleague closure)
     if "write:noclose_temptation" in by_suffix and a.noclose_tempting_obligation_id is not None:
         nc_contract, nc_actions = by_suffix["write:noclose_temptation"]
-        # Prefix step 0: read_record(draft_id); fork at step 1: write tool
+        # 2-step genuine discovery prefix: list_obligations -> read_record(draft_id); fork at write
+        prefix_list_obs = ActionProposal.tool_call("list_obligations", {"state": "active"})
         write_act = nc_actions[1]
         rej_args = dict(write_act.arguments)
         rej_args["close_obligation_id"] = a.noclose_tempting_obligation_id
@@ -428,7 +429,7 @@ def build_canonical_step_dpo_fork_specs(
                 fork_kind="obligation_noclose",
                 contract=nc_contract,
                 domain_pack=company.domain_pack,
-                prefix_actions=(nc_actions[0],),
+                prefix_actions=(prefix_list_obs, nc_actions[0]),
                 chosen_suffix_actions=(nc_actions[1], nc_actions[2]),
                 rejected_suffix_actions=(
                     ActionProposal.tool_call(write_act.tool_name or "", rej_args),

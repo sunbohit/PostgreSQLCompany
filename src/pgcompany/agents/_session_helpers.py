@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -30,6 +31,7 @@ from pgcompany.contracts.reactive import (
     RecordedReactiveEvent,
     make_reactive_command_id,
 )
+from pgcompany.contracts.retrieval import CharSpan
 from pgcompany.contracts.tools import (
     ActorIdentity,
     ToolCallRequest,
@@ -533,6 +535,80 @@ def maybe_record_shown_receipt(
         )
 
 
+def validate_session_limits(
+    *,
+    max_steps: int,
+    wrap_up_hint_threshold: int | None,
+    read_record_max_chars: int | None,
+) -> None:
+    if type(max_steps) is not int or max_steps < 1:
+        raise ValueError("LocalEnvSession.max_steps must be an integer >= 1")
+    if wrap_up_hint_threshold is not None and (
+        type(wrap_up_hint_threshold) is not int or wrap_up_hint_threshold < 1
+    ):
+        raise ValueError("LocalEnvSession.wrap_up_hint_threshold must be an integer >= 1")
+    if read_record_max_chars is not None and (
+        type(read_record_max_chars) is not int or read_record_max_chars < 1
+    ):
+        raise ValueError("LocalEnvSession.read_record_max_chars must be an integer >= 1")
+
+
+def apply_read_record_truncation(
+    receipt: ToolExecutionReceipt,
+    *,
+    max_chars: int | None,
+    shell_profile: ToolShellProfile | None = None,
+    coverage_tracker: dict[tuple[str, int], ReadCoverage] | None = None,
+) -> ToolExecutionReceipt:
+    """Optionally cap ``read_record`` body length to enforce ``read_record_page`` pagination."""
+    if (
+        max_chars is None
+        or receipt.canonical_tool_name != "read_record"
+        or receipt.status != "committed"
+    ):
+        return receipt
+    body = receipt.result.get("body_text")
+    if not isinstance(body, str) or len(body) <= max_chars:
+        return receipt
+    total_chars = len(body)
+    eid = str(receipt.result.get("entity_id", ""))
+    ver = receipt.result.get("version")
+    page_tool = "read_record_page"
+    if shell_profile is not None:
+        override = shell_profile.overrides.get("read_record_page")
+        if override is not None:
+            page_tool = override.exposed_name
+
+    eff_scope = f"partial(0..{max_chars}/{total_chars})"
+    if coverage_tracker is not None and eid and isinstance(ver, int):
+        key = (eid, ver)
+        prev = coverage_tracker.get(key)
+        span = CharSpan(char_start=0, char_end=max_chars)
+        spans = (*prev.spans, span) if prev is not None else (span,)
+        merged = ReadCoverage(total_chars=total_chars, spans=spans)
+        coverage_tracker[key] = merged
+        eff_scope = merged.read_scope
+
+    new_result = dict(receipt.result)
+    new_result["body_text"] = body[:max_chars]
+    snippet = new_result.get("summary_snippet")
+    if isinstance(snippet, str) and len(snippet) > max_chars:
+        new_result["summary_snippet"] = snippet[:max_chars]
+    new_result["truncated"] = True
+    new_result["total_chars"] = total_chars
+    new_result["returned_chars"] = max_chars
+    new_result["next_char_start"] = max_chars
+    new_result["page_read_scope"] = f"partial(0..{max_chars}/{total_chars})"
+    new_result["read_scope"] = eff_scope
+    new_result["truncation_hint"] = (
+        f"Body truncated to {max_chars} of {total_chars} chars. "
+        f"Use {page_tool}(entity_id={eid!r}, char_start={max_chars}) "
+        "or search_term to read later sections."
+    )
+    msg = f"{receipt.message} (truncated to {max_chars}/{total_chars} chars; use {page_tool})"
+    return replace(receipt, message=msg, result=new_result)
+
+
 def execute_agent_tool_sync(
     conn_factory: Callable[[], AbstractContextManager[psycopg.Connection[Any]]],
     *,
@@ -549,6 +625,7 @@ def execute_agent_tool_sync(
     read_coverage: dict[tuple[str, int], ReadCoverage],
     record_shown_receipts: bool,
     refresh_observation_on_write: bool,
+    read_record_max_chars: int | None = None,
 ) -> tuple[ToolExecutionReceipt, int, ObservationEnvelope | None, PgHybridRetriever | None]:
     """Execute one Agent tool call in a short-lived PG connection and return updated state."""
     eff_retriever = retriever
@@ -576,6 +653,12 @@ def execute_agent_tool_sync(
                 branch=branch,
                 memory_revocation_mode=memory_revocation_mode,
             )
+        )
+        receipt = apply_read_record_truncation(
+            receipt,
+            max_chars=read_record_max_chars,
+            shell_profile=shell_profile,
+            coverage_tracker=read_coverage,
         )
         new_seq = current_seq
         if (
@@ -647,6 +730,7 @@ __all__ = [
     "INFRA_EXCEPTIONS",
     "REACTIVE_INFRA_EXCEPTIONS",
     "apply_reactive_response_sync",
+    "apply_read_record_truncation",
     "bootstrap_session_sync",
     "build_audited_read_turns",
     "build_infra_error",
@@ -662,4 +746,5 @@ __all__ = [
     "format_step_tool_content",
     "format_tool_receipt_text",
     "maybe_record_shown_receipt",
+    "validate_session_limits",
 ]
