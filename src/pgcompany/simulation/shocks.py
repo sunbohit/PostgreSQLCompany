@@ -9,7 +9,7 @@ slices NEVER leak future shocks!).
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 from uuid import UUID
 
@@ -26,7 +26,6 @@ from pgcompany.contracts.kernel import (
 from pgcompany.contracts.observation import MemoryRevocationMode
 from pgcompany.contracts.shocks import BusinessShockSchedule
 from pgcompany.contracts.simulation import PHASE_DELIVERY, SimEvent
-from pgcompany.kernel.acl import ensure_acl_token
 from pgcompany.kernel.commit import commit_command
 from pgcompany.kernel.reservations import cancel_future_reservations
 from pgcompany.simulation._shock_content_handlers import (
@@ -48,6 +47,55 @@ ShockPhaseHandler = Callable[
     [ConnFactory, SimEvent, int],
     int | None | Awaitable[int | None],
 ]
+
+
+def _find_reporting_cycle_in_map(rep_map: Mapping[str, str]) -> list[str] | None:
+    """Detect any cycle in a candidate ``actor_id -> manager_id`` map BEFORE writing to PG."""
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    for start in sorted(rep_map):
+        if state.get(start, 0) != 0:
+            continue
+        path: list[str] = []
+        path_idx: dict[str, int] = {}
+        cur: str | None = start
+        while cur is not None:
+            st = state.get(cur, 0)
+            if st == 1:
+                return [*path[path_idx[cur] :], cur]
+            if st == 2:
+                break
+            state[cur] = 1
+            path_idx[cur] = len(path)
+            path.append(cur)
+            cur = rep_map.get(cur)
+        for node in path:
+            state[node] = 2
+    return None
+
+
+def _validate_active_internal_target(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    actor_id: str,
+    dep_actor_id: str,
+    field_name: str,
+) -> None:
+    if actor_id == dep_actor_id:
+        raise ValueError(f"{field_name} cannot equal departing actor {dep_actor_id!r}")
+    cur.execute(
+        "SELECT actor_kind, is_active FROM actors WHERE company_id = %s AND actor_id = %s",
+        (company_id, actor_id),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise ValueError(f"{field_name}={actor_id!r} does not exist in company {company_id}")
+    akind, active = str(row[0]), bool(row[1])
+    if akind != "internal" or not active:
+        raise ValueError(
+            f"{field_name}={actor_id!r} must be an active internal actor "
+            f"(got actor_kind={akind!r}, is_active={active})"
+        )
 
 
 def schedule_business_shocks(
@@ -237,7 +285,28 @@ def _handle_actor_departure(
                 if ob.owner_id == dep_actor_id and ob.obligation_kind != "routine"
             ]
 
-            sub_target = str(sub_target_req) if isinstance(sub_target_req, str) else old_mgr
+            # P1-1: Fail-closed validation of explicit reassignment targets BEFORE any DB write!
+            if isinstance(sub_target_req, str) and sub_target_req.strip():
+                _validate_active_internal_target(
+                    cur,
+                    company_id=ev.company_id,
+                    actor_id=sub_target_req.strip(),
+                    dep_actor_id=dep_actor_id,
+                    field_name="reassign_subordinates_to",
+                )
+                sub_target: str | None = sub_target_req.strip()
+            else:
+                sub_target = None
+                if old_mgr is not None and old_mgr != dep_actor_id:
+                    cur.execute(
+                        "SELECT actor_kind, is_active FROM actors "
+                        "WHERE company_id = %s AND actor_id = %s",
+                        (ev.company_id, old_mgr),
+                    )
+                    mrow = cur.fetchone()
+                    if mrow is not None and str(mrow[0]) == "internal" and bool(mrow[1]):
+                        sub_target = old_mgr
+
             if subordinates and sub_target is None:
                 cur.execute(
                     """
@@ -253,10 +322,21 @@ def _handle_actor_departure(
             if subordinates and (sub_target is None or sub_target == dep_actor_id):
                 raise RuntimeError(
                     f"Cannot depart {dep_actor_id!r} with active subordinates {subordinates} "
-                    "without an active replacement manager"
+                    "without an active internal replacement manager"
                 )
 
-            ob_target = str(ob_target_req) if isinstance(ob_target_req, str) else sub_target
+            if isinstance(ob_target_req, str) and ob_target_req.strip():
+                _validate_active_internal_target(
+                    cur,
+                    company_id=ev.company_id,
+                    actor_id=ob_target_req.strip(),
+                    dep_actor_id=dep_actor_id,
+                    field_name="reassign_open_obligations_to",
+                )
+                ob_target: str | None = ob_target_req.strip()
+            else:
+                ob_target = sub_target
+
             if open_obs and (ob_target is None or ob_target == dep_actor_id):
                 cur.execute(
                     """
@@ -269,6 +349,32 @@ def _handle_actor_departure(
                 )
                 fb_ob = cur.fetchone()
                 ob_target = str(fb_ob[0]) if fb_ob is not None else None
+            if open_obs and ob_target is None:
+                raise RuntimeError(
+                    f"Cannot depart {dep_actor_id!r} with open obligations without "
+                    "an active internal successor"
+                )
+
+            # P0-2: Simulate post-departure reporting tree & check for cycles BEFORE commit_command!
+            projected_rep = dict(rep_map)
+            projected_rep.pop(dep_actor_id, None)
+            if sub_target is not None:
+                for sub_id in subordinates:
+                    if sub_id == sub_target:
+                        # Direct subordinate promoted to lead: re-parent to old_mgr (or root)
+                        if old_mgr is not None and old_mgr != sub_target:
+                            projected_rep[sub_id] = old_mgr
+                        else:
+                            projected_rep.pop(sub_id, None)
+                    else:
+                        projected_rep[sub_id] = sub_target
+            pre_cycle = _find_reporting_cycle_in_map(projected_rep)
+            if pre_cycle is not None:
+                raise ValueError(
+                    f"Actor departure shock {shock_id!r} rejected pre-commit: reassigning "
+                    f"subordinates to {sub_target!r} would create reporting cycle: "
+                    f"{' -> '.join(pre_cycle)}"
+                )
 
             cur.execute(
                 """
@@ -307,7 +413,30 @@ def _handle_actor_departure(
             )
         if sub_target is not None:
             for sub_id in subordinates:
-                if sub_id != sub_target:
+                if sub_id == sub_target:
+                    if old_mgr is not None and old_mgr != sub_target:
+                        edge_writes.append(
+                            EdgeWrite(
+                                src_entity_id=sub_id,
+                                edge_kind="reports_to",
+                                dst_entity_id=old_mgr,
+                                available_at=ev.scheduled_time,
+                                is_active=True,
+                                supersede_by_src_kind=True,
+                            )
+                        )
+                    else:
+                        edge_writes.append(
+                            EdgeWrite(
+                                src_entity_id=sub_id,
+                                edge_kind="reports_to",
+                                dst_entity_id=dep_actor_id,
+                                available_at=ev.scheduled_time,
+                                is_active=False,
+                                supersede_by_src_kind=True,
+                            )
+                        )
+                else:
                     edge_writes.append(
                         EdgeWrite(
                             src_entity_id=sub_id,
@@ -394,12 +523,15 @@ def _handle_actor_departure(
             )
 
         with conn.transaction(), conn.cursor() as cur:
-            # Suppress future pending events for the departed actor so phase=1 never fails
+            # P2-2: Mark departed actor's cancelled future routine/pending events as 'done' with
+            # suppressed_by_departure=true so they NEVER pollute true 'missed' failure panels!
             cur.execute(
                 """
                 UPDATE sim_event_queue
-                   SET status = 'missed',
-                       completed_commit_seq = COALESCE(completed_commit_seq, %s)
+                   SET status = 'done',
+                       completed_commit_seq = COALESCE(completed_commit_seq, %s),
+                       payload_json = COALESCE(payload_json, '{}'::jsonb)
+                           || '{"suppressed_by_departure": true}'::jsonb
                  WHERE company_id = %s
                    AND actor_id = %s
                    AND status = 'pending'
@@ -453,10 +585,37 @@ def _handle_group_revocation(
             )
             grow = cur.fetchone()
             tighten_tok = int(grow[0]) if grow is not None and grow[0] is not None else None
+            if tighten_eids and tighten_tok is None:
+                raise ValueError(
+                    f"Group revocation shock {shock_id!r} cannot tighten entities: "
+                    f"group {tighten_group!r} does not exist or has no acl_token_id"
+                )
+
+            # Identify a remaining active actor in tighten_group (excluding remove_ids) for
+            # non-system document provenance when tightening live business documents.
+            remove_set = set(remove_ids)
+            remaining_group_actors: list[tuple[str, str]] = []
+            if tighten_eids and tighten_tok is not None:
+                cur.execute(
+                    """
+                    SELECT a.actor_id, a.actor_kind
+                      FROM actors a
+                      JOIN principal_token_sets pts
+                        ON pts.company_id = a.company_id AND pts.principal_id = a.actor_id
+                     WHERE a.company_id = %s
+                       AND a.is_active = TRUE
+                       AND %s = ANY(pts.token_ids)
+                     ORDER BY (a.actor_kind = 'internal') DESC, a.actor_id ASC
+                    """,
+                    (ev.company_id, tighten_tok),
+                )
+                remaining_group_actors = [
+                    (str(r[0]), str(r[1])) for r in cur.fetchall() if str(r[0]) not in remove_set
+                ]
 
             entity_writes: list[EntityWrite] = []
             expected_vers: dict[str, int] = {}
-            tighten_actor_id: str | None = None
+            fallback_author_id: str | None = None
             for eid in tighten_eids:
                 snap = fetch_latest_entity_snapshot(cur, company_id=ev.company_id, entity_id=eid)
                 if snap is None or tighten_tok is None:
@@ -470,18 +629,15 @@ def _handle_group_revocation(
                 brow = cur.fetchone()
                 if brow is None:
                     continue
-                if tighten_actor_id is None and author_id != "system":
-                    tighten_actor_id = author_id
-                author_tok = ensure_acl_token(
-                    cur,
-                    company_id=ev.company_id,
-                    token_kind="principal",  # noqa: S106
-                    token_key=author_id,
-                )
+                if fallback_author_id is None and author_id != "system":
+                    fallback_author_id = author_id
                 new_meta = dict(meta)
                 new_meta["classification"] = "restricted"
                 new_meta["tightened_by_shock"] = shock_id
                 expected_vers[eid] = ver
+                # P1-2: Strictly tighten acl_tokens to (tighten_tok,) — NEVER unconditionally
+                # re-add author_tok, so a revoked author immediately loses access & triggers
+                # strict_revoke memory invalidation while remaining group members keep access!
                 entity_writes.append(
                     EntityWrite(
                         entity_id=eid,
@@ -490,11 +646,36 @@ def _handle_group_revocation(
                         parent_title=ptitle,
                         title=str(brow[1]),
                         body_text=str(brow[0]),
-                        acl_tokens=tuple(sorted({author_tok, tighten_tok})),
+                        acl_tokens=(tighten_tok,),
                         available_at=ev.scheduled_time,
                         metadata=new_meta,
                     )
                 )
+
+            cmd_actor = "system"
+            cmd_actor_kind: Literal["internal", "external", "system"] = "system"
+            cmd_origin: Literal["actor", "system"] = "system"
+            if entity_writes:
+                if remaining_group_actors:
+                    cmd_actor, raw_kind = remaining_group_actors[0]
+                    cmd_actor_kind = (
+                        "internal"
+                        if raw_kind == "internal"
+                        else "external"
+                        if raw_kind == "external"
+                        else "system"
+                    )
+                    cmd_origin = "actor" if cmd_actor_kind != "system" else "system"
+                elif fallback_author_id is not None:
+                    cur.execute(
+                        "SELECT actor_kind FROM actors WHERE company_id = %s AND actor_id = %s",
+                        (ev.company_id, fallback_author_id),
+                    )
+                    arow = cur.fetchone()
+                    if arow is not None and str(arow[0]) in ("internal", "external"):
+                        cmd_actor = fallback_author_id
+                        cmd_actor_kind = "internal" if str(arow[0]) == "internal" else "external"
+                        cmd_origin = "actor"
 
         gm_writes = [
             GroupMembershipWrite(
@@ -506,13 +687,6 @@ def _handle_group_revocation(
             )
             for aid in remove_ids
         ]
-        # When tightening live business documents, preserve non-system actor provenance
-        # (is_measurable_act=False) so TC-24 R1/M1/M2 continue counting the document head.
-        cmd_actor = tighten_actor_id if (entity_writes and tighten_actor_id) else "system"
-        cmd_actor_kind: Literal["internal", "system"] = (
-            "internal" if cmd_actor != "system" else "system"
-        )
-        cmd_origin: Literal["actor", "system"] = "actor" if cmd_actor != "system" else "system"
         receipt = commit_command(
             conn,
             KernelCommand(

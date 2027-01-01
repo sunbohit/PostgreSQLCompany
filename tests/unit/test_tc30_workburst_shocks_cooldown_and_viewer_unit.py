@@ -39,16 +39,19 @@ from pgcompany.contracts.simulation import (
 from pgcompany.contracts.tools import ActorIdentity, ToolExecutionReceipt, ToolShellSpec
 from pgcompany.contracts.trajectory import ActionProposal
 from pgcompany.simulation._barrier_deciders import (
+    _CREATION_TOOLS_FOR_COOLDOWN,
     LLMBarrierDecider,
     build_adjacent_action_cooldown_hint,
     parse_structured_wait_marker,
 )
 from pgcompany.simulation._rich_artifacts import render_rich_artifact_body
 from pgcompany.simulation._work_burst import (
+    compute_barrier_workload_delta_minutes,
     compute_workload_delta_minutes,
     count_proposal_words,
 )
 from pgcompany.simulation.rng import NamedRNGRegistry
+from pgcompany.simulation.shocks import _find_reporting_cycle_in_map
 
 _T0 = datetime(2026, 10, 12, 10, 0, tzinfo=UTC)
 
@@ -594,3 +597,96 @@ def test_tc30_story_viewer_helpers_and_validation_branches(tmp_path: Path) -> No
         export_company_story_html(cast(Any, None), company_id=uuid.uuid4(), max_events=0)
     with pytest.raises(ValueError, match="max_entities"):
         export_company_story_html(cast(Any, None), company_id=uuid.uuid4(), max_entities=0)
+
+
+def test_harden_tc30_p2_1_workload_keys_multiwrite_cooldown_and_cycle_check_unit() -> None:
+    """Lock P2-1 real text arg keys, multi-write sum, clean cooldown set & P0-2 cycle detector."""
+    cfg = WorkBurstConfig(jitter_max_minutes=0.0)
+    six_hundred = " ".join(["deliverable"] * 600)
+    for tname, key in (
+        ("complete_meeting", "minutes_body"),
+        ("submit_vendor_quote", "notes"),
+        ("create_release", "notes"),
+        ("merge_pull_request", "merge_note"),
+        ("publish_meeting_transcript", "transcript_body"),
+    ):
+        assert count_proposal_words({key: six_hundred}) == 600, f"Missed key {key!r} for {tname}"
+        delta = compute_workload_delta_minutes(tname, {key: six_hundred}, config=cfg)
+        assert delta >= 25, f"Expected >=25m for 600 words in {tname}.{key}, got {delta}"
+
+    # Multi-write workload sums across ALL committed writes in a barrier (not just [0])
+    d_one = compute_barrier_workload_delta_minutes(
+        [("send_message", {"body": " ".join(["word"] * 150)})], config=cfg
+    )
+    d_two = compute_barrier_workload_delta_minutes(
+        [
+            ("send_message", {"body": " ".join(["word"] * 150)}),
+            ("publish_document", {"body": " ".join(["word"] * 300)}),
+        ],
+        config=cfg,
+    )
+    assert d_two > d_one
+
+    # Real 3-pack creation tool names (zero phantom create_approval_request)
+    assert "create_approval_request" not in _CREATION_TOOLS_FOR_COOLDOWN
+    for real_tool in ("open_pull_request", "create_release", "allocate_inventory_lot"):
+        assert real_tool in _CREATION_TOOLS_FOR_COOLDOWN
+
+    # Phase-3 read tool receipt MUST NOT reset consecutive creation tool tracking
+    cid = uuid.uuid4()
+    open_ob = ObservedObligation(
+        obligation_id="ob:wait_1",
+        owner_id="actor:emp_01",
+        requester_id="actor:emp_00",
+        source_entity_id="doc:1",
+        obligation_kind="task",
+        state="open",
+        due_at=_T0,
+        required_artifact="Handle doc:1",
+        witness_commit_seq=None,
+    )
+    provider = _ScriptedLLMProvider(
+        [
+            _mk_resp("c1", (LLMToolCall("a1", "create_issue", {"title": "A", "body": "a"}, "{}"),)),
+            _mk_resp("rd", (LLMToolCall("a2", "read_record", {"entity_id": "doc:1"}, "{}"),)),
+            _mk_resp("c2", (LLMToolCall("a3", "create_issue", {"title": "B", "body": "b"}, "{}"),)),
+            _mk_resp("WAIT:no_actionable_work — done"),
+        ]
+    )
+    decider = LLMBarrierDecider(provider, max_read_rounds=0)
+
+    async def _run_read_skip() -> None:
+        for idx, (tool_n, eid) in enumerate(
+            [("create_issue", "issue:1"), ("read_record", "doc:1"), ("create_issue", "issue:2")],
+            start=1,
+        ):
+            ctx = _make_ctx(cid, dedup=f"rs-{idx}", obligations=(open_ob,))
+            await decider.propose(ctx)
+            decider.on_barrier_committed(
+                event=ctx.event,
+                records=(),
+                receipts=(
+                    ToolExecutionReceipt(
+                        company_id=cid,
+                        command_id=f"c-{idx}",
+                        canonical_tool_name=tool_n,
+                        exposed_tool_name=tool_n,
+                        status="committed",
+                        commit_seq=idx,
+                        error_code=None,
+                        message="ok",
+                        result={"entity_id": eid},
+                    ),
+                ),
+            )
+        ctx_final = _make_ctx(cid, dedup="rs-4", obligations=(open_ob,))
+        await decider.propose(ctx_final)
+        last_user = "\n".join(m.content for m in provider.requests[-1].messages if m.role == "user")
+        assert "[COOLDOWN NOTE]" in last_user
+
+    asyncio.run(_run_read_skip())
+
+    # Pre-commit reporting cycle detector
+    assert _find_reporting_cycle_in_map({"a": "b", "b": "c"}) is None
+    cyc = _find_reporting_cycle_in_map({"emp_02": "emp_03", "emp_03": "emp_02", "emp_00": "root"})
+    assert cyc is not None and "emp_02" in cyc and "emp_03" in cyc

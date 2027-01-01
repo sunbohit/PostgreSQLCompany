@@ -17,7 +17,13 @@ import pytest
 
 from pgcompany.agents.env_session import LocalEnvSession
 from pgcompany.contracts.config import DatabaseConfig
-from pgcompany.contracts.kernel import EventSpec, GroupMembershipWrite, KernelCommand
+from pgcompany.contracts.kernel import (
+    EdgeWrite,
+    EventSpec,
+    GroupMembershipWrite,
+    KernelCommand,
+    ObligationWrite,
+)
 from pgcompany.contracts.shocks import (
     ActorDepartureShockSpec,
     BusinessShockSchedule,
@@ -36,12 +42,14 @@ from pgcompany.contracts.verification import TaskAnchor
 from pgcompany.domains import build_default_registry
 from pgcompany.evaluation.health_report import generate_company_health_report
 from pgcompany.kernel.commit import commit_command
+from pgcompany.kernel.memories import record_actor_memory
 from pgcompany.kernel.tool_compile import execute_tool
 from pgcompany.operations.story_viewer import export_company_story_html
 from pgcompany.simulation._barrier_deciders import StubBarrierDecider
 from pgcompany.simulation.facade import arun_company_simulation, create_company
 from pgcompany.simulation.observe import observe
-from pgcompany.store import sim_queue_repo
+from pgcompany.simulation.scheduler import DiscreteEventScheduler
+from pgcompany.store import bootstrap_repo, sim_queue_repo
 from pgcompany.store.snapshot_fork import fork_company
 
 pytestmark = pytest.mark.pg_integration
@@ -844,6 +852,55 @@ async def _run_tc30_e2e_acceptance(
             )
             assert rej_rcpt.status == "rejected"
 
+            # Trigger one authentic missed arrival obligation (distinct from departure cleanup)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*)::int FROM sim_event_queue "
+                    "WHERE company_id = %s AND actor_id = %s "
+                    "AND status = 'done' "
+                    "AND COALESCE((payload_json->>'suppressed_by_departure')::boolean, FALSE)",
+                    (cid, departing_actor),
+                )
+                suppressed_cnt = int((cur.fetchone() or (0,))[0])
+                cur.execute(
+                    "SELECT COUNT(*)::int FROM sim_event_queue "
+                    "WHERE company_id = %s AND actor_id = %s AND status = 'missed'",
+                    (cid, departing_actor),
+                )
+                dep_missed_cnt = int((cur.fetchone() or (0,))[0])
+            assert suppressed_cnt >= 1 and dep_missed_cnt == 0
+            conn.rollback()
+            commit_command(
+                conn,
+                KernelCommand(
+                    company_id=cid,
+                    command_id="tc30:authentic:missed_ob",
+                    worker_epoch=1,
+                    actor_id="system",
+                    actor_kind="system",
+                    origin_kind="system",
+                    observed_seq=xss_rcpt.commit_seq,
+                    occurred_at=day5_10 + timedelta(minutes=2),
+                    tool_name="expire_arrival_obligation",
+                    expected_versions={},
+                    obligation_writes=(
+                        ObligationWrite(
+                            obligation_id="ob:missed_sla_probe",
+                            owner_id=successor_actor,
+                            requester_id=ext_vendor,
+                            source_entity_id="doc:client_scope_change",
+                            obligation_kind="task",
+                            state="missed",
+                            due_at=day5_10,
+                            required_artifact="Missed SLA response on client scope change",
+                            close_with_witness=True,
+                        ),
+                    ),
+                    events=(EventSpec(event_type="arrival_obligation_missed", payload={}),),
+                    is_measurable_act=False,
+                ),
+            )
+
             rollouts_file = tmp_path / "rollouts.jsonl"
             rollouts_file.write_text(
                 "\n".join(
@@ -924,6 +981,558 @@ async def _run_tc30_e2e_acceptance(
             assert "&lt;script&gt;evil()&lt;/script&gt;" in html_out
             assert "&lt;script&gt;bad()&lt;/script&gt;" in html_out
             assert re.search(r"<(?:link|script)[^>]+https?://", html_out, flags=re.I) is None
+    finally:
+        for created_cid in created_ids:
+            company_purger(created_cid)
+
+
+def test_harden_tc30_p0_1_to_p2_2_adversarial_probes_live_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+    tmp_path: Path,
+) -> None:
+    """Live PG 17 regression suite locking ALL harden(tc-30) findings:
+    P0-1 (resume/restart Work-Burst & External Callback DB counter),
+    P0-2 (pre-commit departure cycle rejection with ZERO dirty DB state),
+    P1-1 (reject external/inactive reassignment targets),
+    P1-2 (revoked author loses access to tightened doc + missing group fails closed),
+    P1-3 (send_message display-name recipient triggers Promises Callback),
+    P1-4 (full-set dual-actor diff immune to max_entities truncation),
+    P1-5 (Story Viewer surfaces Layer 1-3 PATHO-06),
+    P2-2 (departed queue cleanup never pollutes missed_item_count).
+    """
+    asyncio.run(_run_harden_tc30_live_pg(db_cfg, company_purger, tmp_path))
+
+
+async def _run_harden_tc30_live_pg(
+    db_cfg: DatabaseConfig,
+    company_purger: Callable[[uuid.UUID], None],
+    tmp_path: Path,
+) -> None:
+    created_ids: list[uuid.UUID] = []
+    reg = build_default_registry()
+    factory = _conn_factory(db_cfg.direct_dsn)
+    t_start = datetime(2026, 10, 5, 9, 0, tzinfo=UTC)
+
+    try:
+        # ------------------------------------------------------------------
+        # Company A: P0-1 (resume restart), P1-3 (display-name callback),
+        #            P0-2 (pre-commit cycle), P1-1 (external target),
+        #            P1-2 (revoked author loses access), P2-2 (clean missed)
+        # ------------------------------------------------------------------
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            boot_a = create_company(
+                conn,
+                domain_pack="knowledge_collab",
+                actors=4,
+                external_actors=1,
+                days=3,
+                seed="tc30-harden-comp-a",
+                visibility_posture="need_to_know",
+                split_tag="train",
+                start_time=t_start,
+                registry=reg,
+            )
+            cid_a = boot_a.company_id
+            created_ids.append(cid_a)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT actor_id, actor_kind, display_name FROM actors "
+                    "WHERE company_id = %s ORDER BY actor_kind ASC, actor_id ASC",
+                    (cid_a,),
+                )
+                rows = [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid_a,)
+                )
+                seq_a = int((cur.fetchone() or (0,))[0])
+
+            ext_id, _, ext_display = next(r for r in rows if r[1] == "external")
+            ints_a = [r[0] for r in rows if r[1] == "internal"]
+            emp0, emp1, emp2, emp3 = ints_a[0], ints_a[1], ints_a[2], ints_a[3]
+
+            # Build explicit chain emp3 -> emp2 -> emp1 -> emp0 & open obligation for emp0
+            # + add emp1 to space:restricted_exec
+            r_setup = commit_command(
+                conn,
+                KernelCommand(
+                    company_id=cid_a,
+                    command_id="tc30h:setup_a",
+                    worker_epoch=1,
+                    actor_id="system",
+                    actor_kind="system",
+                    origin_kind="seed",
+                    observed_seq=seq_a,
+                    occurred_at=t_start + timedelta(minutes=1),
+                    tool_name="tc30h_setup",
+                    expected_versions={},
+                    edge_writes=(
+                        EdgeWrite(emp1, "reports_to", emp0, t_start + timedelta(minutes=1), True),
+                        EdgeWrite(emp2, "reports_to", emp1, t_start + timedelta(minutes=1), True),
+                        EdgeWrite(emp3, "reports_to", emp2, t_start + timedelta(minutes=1), True),
+                    ),
+                    group_membership_writes=(
+                        GroupMembershipWrite(
+                            "space:restricted_exec",
+                            emp1,
+                            "actor",
+                            True,
+                            t_start + timedelta(minutes=1),
+                        ),
+                    ),
+                    obligation_writes=(
+                        ObligationWrite(
+                            obligation_id="ob:burst_keep_open",
+                            owner_id=emp0,
+                            requester_id=emp1,
+                            source_entity_id="doc:org_charter",
+                            obligation_kind="task",
+                            state="open",
+                            due_at=t_start + timedelta(days=2),
+                            required_artifact="Keep open for Work-Burst test",
+                        ),
+                    ),
+                    events=(EventSpec(event_type="tc30h_setup", payload={}),),
+                    is_measurable_act=False,
+                ),
+            )
+            assert r_setup.commit_seq is not None
+
+            # Enqueue 2 morning events for emp0 on the SAME day (09:10 and 09:50)
+            with conn.transaction(), conn.cursor() as cur:
+                sim_queue_repo.enqueue_sim_event(
+                    cur,
+                    company_id=cid_a,
+                    worker_epoch=1,
+                    scheduled_time=t_start + timedelta(minutes=10),
+                    phase=PHASE_DECISION,
+                    event_kind="morning_1",
+                    actor_id=emp0,
+                    dedup_token="tc30h:m1",
+                    payload={"summary": "Send message to external partner by display name"},
+                )
+                sim_queue_repo.enqueue_sim_event(
+                    cur,
+                    company_id=cid_a,
+                    worker_epoch=1,
+                    scheduled_time=t_start + timedelta(minutes=50),
+                    phase=PHASE_DECISION,
+                    event_kind="morning_2",
+                    actor_id=emp0,
+                    dedup_token="tc30h:m2",
+                    payload={"summary": "Second write after restart/resume"},
+                )
+
+        # P0-1 & P1-3: Run timestamp 1 (sending to external by DISPLAY NAME!), then rebuild a
+        # fresh DiscreteEventScheduler (simulating resume=True) and run timestamp 2 same day!
+        msg_counter = 0
+
+        def _burst_cb_stub(ctx: BarrierDecisionContext) -> list[ActionProposal]:
+            nonlocal msg_counter
+            if ctx.actor_id == ext_id:
+                return [ActionProposal.wait("no_actionable_work", content_text="Ack")]
+            msg_counter += 1
+            return [
+                ActionProposal.tool_call(
+                    "send_message",
+                    {
+                        # P1-3: Use external DISPLAY NAME instead of raw actor_id!
+                        "recipients": [ext_display],
+                        "subject": f"Display-name inquiry #{msg_counter}",
+                        "body": f"Checking vendor status via display name on turn {msg_counter}.",
+                        "message_kind": "email",
+                    },
+                )
+            ]
+
+        sched_run1 = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(_burst_cb_stub),
+            work_burst_config=WorkBurstConfig(enabled=True, max_bursts_per_actor_per_day=2),
+            external_callback_config=ExternalCallbackConfig(
+                enabled=True,
+                min_delay_minutes=120,
+                max_delay_minutes=120,
+                max_callbacks_per_actor_per_day=2,
+            ),
+            root_seed="tc30h-resume",
+        )
+        res_run1 = await sched_run1.run_until(
+            until=t_start + timedelta(minutes=11), max_timestamps=5
+        )
+        assert res_run1.work_bursts_enqueued == 1
+        assert res_run1.external_callbacks_enqueued == 1  # P1-3 passed via display name!
+
+        # Brand-new scheduler on SAME simulated day -> MUST NOT raise SimEventConflictError!
+        sched_run2 = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(_burst_cb_stub),
+            work_burst_config=WorkBurstConfig(enabled=True, max_bursts_per_actor_per_day=2),
+            external_callback_config=ExternalCallbackConfig(
+                enabled=True,
+                min_delay_minutes=120,
+                max_delay_minutes=120,
+                max_callbacks_per_actor_per_day=2,
+            ),
+            root_seed="tc30h-resume",
+        )
+        res_run2 = await sched_run2.run_until(until=t_start + timedelta(hours=2), max_timestamps=10)
+        # Daily cap=2 across restarts: run1 created #1, run2 creates #2 and stops at cap!
+        assert res_run2.work_bursts_enqueued == 1
+        assert res_run2.external_callbacks_enqueued == 1
+
+        # P0-2: Departure shock targeting transitive subordinate emp3 MUST fail pre-commit (0 DB!)
+        sched_cyc = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(lambda _ctx: [ActionProposal.wait("no_actionable_work")]),
+            shock_schedule=BusinessShockSchedule(
+                departures=(
+                    ActorDepartureShockSpec(
+                        shock_id="bad_cycle_dep",
+                        scheduled_time=t_start + timedelta(hours=4),
+                        actor_id=emp1,
+                        reassign_subordinates_to=emp3,
+                    ),
+                )
+            ),
+        )
+        with pytest.raises(ValueError, match="reporting cycle"):
+            await sched_cyc.run_until(
+                until=t_start + timedelta(hours=4, minutes=1), max_timestamps=5
+            )
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT is_active FROM actors WHERE company_id = %s AND actor_id = %s",
+                    (cid_a, emp1),
+                )
+                assert bool((cur.fetchone() or (False,))[0]) is True  # ZERO dirty write!
+                assert bootstrap_repo.detect_reporting_cycle_sql(cur, company_id=cid_a) is None
+                # Remove failed shock row so we can test P1-1 cleanly on the same company
+                cur.execute(
+                    "DELETE FROM sim_event_queue WHERE company_id = %s "
+                    "AND dedup_token = 'shock:depart:bad_cycle_dep'",
+                    (cid_a,),
+                )
+            conn.commit()
+
+        # P1-1: Departure shock reassigning subordinates/obligations to EXTERNAL actor MUST reject!
+        sched_ext_tgt = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(lambda _ctx: [ActionProposal.wait("no_actionable_work")]),
+            shock_schedule=BusinessShockSchedule(
+                departures=(
+                    ActorDepartureShockSpec(
+                        shock_id="bad_ext_tgt",
+                        scheduled_time=t_start + timedelta(hours=4, minutes=5),
+                        actor_id=emp1,
+                        reassign_subordinates_to=ext_id,
+                        reassign_open_obligations_to=ext_id,
+                    ),
+                )
+            ),
+        )
+        with pytest.raises(ValueError, match="active internal actor"):
+            await sched_ext_tgt.run_until(
+                until=t_start + timedelta(hours=4, minutes=6), max_timestamps=5
+            )
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT is_active FROM actors WHERE company_id = %s AND actor_id = %s",
+                    (cid_a, emp1),
+                )
+                assert bool((cur.fetchone() or (False,))[0]) is True
+                cur.execute(
+                    "DELETE FROM sim_event_queue WHERE company_id = %s "
+                    "AND dedup_token = 'shock:depart:bad_ext_tgt'",
+                    (cid_a,),
+                )
+            conn.commit()
+
+        # P1-2: emp1 publishes doc:authored_by_revoked & distills memory -> group revocation shock
+        # tightens doc to space:restricted_exec & removes emp1 -> emp1 MUST NOT see it anymore!
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid_a,)
+                )
+                cur_seq = int((cur.fetchone() or (0,))[0])
+            conn.rollback()
+            pub = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=cid_a,
+                    command_id="tc30h:pub_by_revoked",
+                    worker_epoch=1,
+                    actor_id=emp1,
+                    observed_seq=cur_seq,
+                    as_of=t_start + timedelta(hours=4, minutes=10),
+                    tool_name="publish_document",
+                    arguments={
+                        "entity_id": "doc:authored_by_revoked",
+                        "title": "Sensitive Draft Authored by emp1",
+                        "body": "Confidential executive reserve figures drafted before revocation.",
+                        "visibility": "internal",
+                    },
+                ),
+                registry=reg,
+            )
+            assert pub.status == "committed" and pub.commit_seq is not None
+            record_actor_memory(
+                conn,
+                company_id=cid_a,
+                actor_id=emp1,
+                memory_kind="episodic",
+                content_text="Drafted doc:authored_by_revoked.",
+                observed_seq=pub.commit_seq,
+                observed_at=t_start + timedelta(hours=4, minutes=10),
+                source_entity_refs=("doc:authored_by_revoked",),
+            )
+
+        sched_rev = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(lambda _ctx: [ActionProposal.wait("no_actionable_work")]),
+            shock_schedule=BusinessShockSchedule(
+                group_revocations=(
+                    GroupRevocationShockSpec(
+                        shock_id="p1_2_revoke_author",
+                        scheduled_time=t_start + timedelta(hours=4, minutes=15),
+                        group_id="space:restricted_exec",
+                        remove_actor_ids=(emp1,),
+                        tighten_entity_ids=("doc:authored_by_revoked",),
+                    ),
+                )
+            ),
+        )
+        await sched_rev.run_until(until=t_start + timedelta(hours=4, minutes=16), max_timestamps=5)
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid_a,)
+                )
+                post_rev_seq = int((cur.fetchone() or (0,))[0])
+                cur.execute(
+                    "SELECT COUNT(*)::int FROM actor_memories "
+                    "WHERE company_id = %s AND actor_id = %s AND invalidated_at_seq IS NOT NULL",
+                    (cid_a, emp1),
+                )
+                inv_cnt = int((cur.fetchone() or (0,))[0])
+            conn.rollback()
+            obs_emp1 = observe(
+                conn,
+                company_id=cid_a,
+                principal_id=emp1,
+                snapshot_seq=post_rev_seq,
+                as_of=t_start + timedelta(hours=4, minutes=16),
+            )
+            obs_emp0 = observe(
+                conn,
+                company_id=cid_a,
+                principal_id=emp0,
+                snapshot_seq=post_rev_seq,
+                as_of=t_start + timedelta(hours=4, minutes=16),
+            )
+            assert not any(r.entity_id == "doc:authored_by_revoked" for r in obs_emp1.records)
+            assert any(r.entity_id == "doc:authored_by_revoked" for r in obs_emp0.records)
+            assert inv_cnt >= 1
+
+        # --- P2-2: Valid departure marks future pending queue rows done+suppressed_by_departure
+        #           and NEVER pollutes Story Viewer missed_item_count! ---
+        sched_p2_2 = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(lambda _ctx: [ActionProposal.wait("no_actionable_work")]),
+            shock_schedule=BusinessShockSchedule(
+                departures=(
+                    ActorDepartureShockSpec(
+                        shock_id="p2_2_clean_depart",
+                        scheduled_time=t_start + timedelta(hours=4, minutes=18),
+                        actor_id=emp3,
+                        reassign_open_obligations_to=emp0,
+                    ),
+                )
+            ),
+        )
+        await sched_p2_2.run_until(until=t_start + timedelta(hours=4, minutes=19), max_timestamps=5)
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*)::int FROM sim_event_queue "
+                    "WHERE company_id = %s AND actor_id = %s AND status = 'done' "
+                    "AND COALESCE((payload_json->>'suppressed_by_departure')::boolean, FALSE)",
+                    (cid_a, emp3),
+                )
+                p2_2_sup = int((cur.fetchone() or (0,))[0])
+                cur.execute(
+                    "SELECT COUNT(*)::int FROM sim_event_queue "
+                    "WHERE company_id = %s AND actor_id = %s AND status = 'missed'",
+                    (cid_a, emp3),
+                )
+                p2_2_mis = int((cur.fetchone() or (0,))[0])
+            conn.rollback()
+            assert p2_2_sup >= 1 and p2_2_mis == 0
+            art_a = export_company_story_html(conn, company_id=cid_a, max_entities=20)
+            assert art_a.missed_item_count == 0
+
+        # P1-2 missing tighten_to_group_id MUST raise ValueError instead of silently skipping
+        sched_missing_grp = DiscreteEventScheduler(
+            conn_factory=factory,
+            company_id=cid_a,
+            worker_epoch=1,
+            registry=reg,
+            decider=StubBarrierDecider(lambda _ctx: [ActionProposal.wait("no_actionable_work")]),
+            shock_schedule=BusinessShockSchedule(
+                group_revocations=(
+                    GroupRevocationShockSpec(
+                        shock_id="p1_2_missing_grp",
+                        scheduled_time=t_start + timedelta(hours=4, minutes=20),
+                        group_id="space:does_not_exist",
+                        remove_actor_ids=(),
+                        tighten_entity_ids=("doc:authored_by_revoked",),
+                    ),
+                )
+            ),
+        )
+        with pytest.raises(ValueError, match="does not exist or has no acl_token_id"):
+            await sched_missing_grp.run_until(
+                until=t_start + timedelta(hours=4, minutes=21), max_timestamps=5
+            )
+
+        # ------------------------------------------------------------------
+        # Company B: P1-4 (truncation-free dual-actor diff) & P1-5 (PATHO-06)
+        # ------------------------------------------------------------------
+        with psycopg.connect(db_cfg.direct_dsn, connect_timeout=10) as conn:
+            boot_b = create_company(
+                conn,
+                domain_pack="software_eng",
+                actors=6,
+                external_actors=0,
+                days=2,
+                seed="tc30-harden-comp-b",
+                visibility_posture="need_to_know",
+                split_tag="train",
+                start_time=t_start,
+                registry=reg,
+            )
+            cid_b = boot_b.company_id
+            created_ids.append(cid_b)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT actor_id FROM actors WHERE company_id = %s "
+                    "AND actor_kind = 'internal' ORDER BY actor_id ASC",
+                    (cid_b,),
+                )
+                ints_b = [str(r[0]) for r in cur.fetchall()]
+                cur.execute(
+                    "SELECT current_commit_seq FROM companies WHERE company_id = %s", (cid_b,)
+                )
+                seq_b = int((cur.fetchone() or (0,))[0])
+            conn.rollback()
+
+            b0, b1 = ints_b[0], ints_b[1]
+            # b0 creates 1 private issue FIRST + 9 internal issues (5/6 employees silent!)
+            r_priv = execute_tool(
+                conn,
+                ToolCallRequest(
+                    company_id=cid_b,
+                    command_id="tc30h:b:priv",
+                    worker_epoch=1,
+                    actor_id=b0,
+                    observed_seq=seq_b,
+                    as_of=t_start,
+                    tool_name="create_issue",
+                    arguments={
+                        "title": "Private Security Advisory",
+                        "body": "Restricted strictly to b0.",
+                        "is_security": True,
+                        "visibility": "private",
+                    },
+                ),
+                registry=reg,
+            )
+            assert r_priv.status == "committed" and r_priv.commit_seq is not None
+            cur_b_seq = r_priv.commit_seq
+            for i in range(9):
+                r_pub = execute_tool(
+                    conn,
+                    ToolCallRequest(
+                        company_id=cid_b,
+                        command_id=f"tc30h:b:pub:{i}",
+                        worker_epoch=1,
+                        actor_id=b0,
+                        observed_seq=cur_b_seq,
+                        as_of=t_start,
+                        tool_name="create_issue",
+                        arguments={
+                            "title": f"Shared Ticket #{i}",
+                            "body": f"Public internal ticket #{i} visible to everyone.",
+                        },
+                    ),
+                    registry=reg,
+                )
+                assert r_pub.status == "committed" and r_pub.commit_seq is not None
+                cur_b_seq = r_pub.commit_seq
+
+            # P1-4: With max_entities=5 (<10 total), b1 has ZERO exclusive records -> only_B=0,
+            # and shared/only_A counts match full observe(limit=500) sets 100% identically!
+            # P1-5: 5/6 silent internal actors -> Story Viewer MUST surface PATHO-06 like TC-24!
+            health_b = generate_company_health_report(conn, company_id=cid_b)
+            assert any(f.flag_id == "PATHO-06" for f in health_b.pathological_flags)
+
+            full_a = {
+                r.entity_id
+                for r in observe(
+                    conn,
+                    company_id=cid_b,
+                    principal_id=b0,
+                    snapshot_seq=cur_b_seq,
+                    as_of=t_start,
+                    limit=500,
+                ).records
+            }
+            full_b = {
+                r.entity_id
+                for r in observe(
+                    conn,
+                    company_id=cid_b,
+                    principal_id=b1,
+                    snapshot_seq=cur_b_seq,
+                    as_of=t_start,
+                    limit=500,
+                ).records
+            }
+            exp_shared = len(full_a & full_b)
+            exp_only_a = len(full_a - full_b)
+            exp_only_b = len(full_b - full_a)
+            assert exp_only_a >= 1 and exp_only_b == 0 and exp_shared >= 10
+
+            res_b = export_company_story_html(
+                conn,
+                company_id=cid_b,
+                output_path=tmp_path / "story_b.html",
+                compare_actors=(b0, b1),
+                max_entities=5,
+            )
+            assert f"shared={exp_shared}, only_A={exp_only_a}, only_B=0." in res_b.html_text
+            assert "PATHO-06" in res_b.html_text
     finally:
         for created_cid in created_ids:
             company_purger(created_cid)

@@ -457,7 +457,10 @@ def compile_send_message(
         ),
         sim_cost_minutes=2.0,
     )
-    extra_msg: dict[str, Any] = {"entity_id": msg_id}
+    extra_msg: dict[str, Any] = {
+        "entity_id": msg_id,
+        "recipients": list(sorted_recipients),
+    }
     if close_ob_write is not None:
         extra_msg["closed_obligation_id"] = close_ob_write.obligation_id
     return CompiledToolAction.commit(cmd, extra_result=extra_msg)

@@ -53,12 +53,31 @@ _MAX_RECEIPT_CONTENT_CHARS: int = 4_000
 
 _CREATION_TOOLS_FOR_COOLDOWN: frozenset[str] = frozenset(
     {
-        "create_issue",
         "publish_document",
-        "issue_rfq",
         "send_message",
         "schedule_meeting",
-        "create_approval_request",
+        "comment_on_document",
+        "record_venue_action",
+        "create_issue",
+        "open_pull_request",
+        "create_release",
+        "schedule_oncall_shift",
+        "issue_rfq",
+        "submit_vendor_quote",
+        "allocate_inventory_lot",
+        "reserve_warehouse_dock",
+    }
+)
+_COOLDOWN_IGNORED_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_record",
+        "read_record_page",
+        "search_records",
+        "list_records",
+        "list_obligations",
+        "lookup_directory",
+        "noop",
+        "wait",
     }
 )
 
@@ -394,12 +413,15 @@ class LLMBarrierDecider:
 
         self._histories[pending.actor_key] = new_history
         self._turn_counts[pending.actor_key] = self._turn_counts.get(pending.actor_key, 0) + 1
-        committed_names = [
-            r.canonical_tool_name for r in receipts if r.status in ("committed", "scheduled")
+        committed_write_names = [
+            r.canonical_tool_name
+            for r in receipts
+            if r.status in ("committed", "scheduled")
+            and r.canonical_tool_name not in _COOLDOWN_IGNORED_READ_TOOLS
         ]
-        if committed_names:
+        if committed_write_names:
             trail = self._recent_committed_tools.setdefault(pending.actor_key, [])
-            trail.append(committed_names[0])
+            trail.append(committed_write_names[0])
             if len(trail) > 4:
                 del trail[:-4]
 

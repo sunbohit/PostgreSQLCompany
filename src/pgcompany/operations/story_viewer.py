@@ -22,7 +22,6 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -30,7 +29,6 @@ from uuid import UUID
 import psycopg
 
 from pgcompany.simulation._blockage_diag import diagnose_company_blockages_on_cursor
-from pgcompany.simulation.observe import observe
 from pgcompany.store import _story_queries
 
 _CSS = (
@@ -87,50 +85,6 @@ def _select_compare_pair(
     if active_int and active_ext:
         return (str(active_int[0]), str(active_ext[0]))
     return None
-
-
-def _compute_dual_actor_diff(
-    conn: psycopg.Connection[Any],
-    *,
-    company_id: UUID,
-    pair: tuple[str, str],
-    snapshot_seq: int,
-    as_of: datetime,
-    max_entities: int,
-) -> dict[str, Any]:
-    actor_a, actor_b = pair
-    obs_a = observe(
-        conn,
-        company_id=company_id,
-        principal_id=actor_a,
-        snapshot_seq=snapshot_seq,
-        as_of=as_of,
-        limit=max_entities,
-    )
-    obs_b = observe(
-        conn,
-        company_id=company_id,
-        principal_id=actor_b,
-        snapshot_seq=snapshot_seq,
-        as_of=as_of,
-        limit=max_entities,
-    )
-    map_a = {r.entity_id: f"v{r.version} ({r.title})" for r in obs_a.records}
-    map_b = {r.entity_id: f"v{r.version} ({r.title})" for r in obs_b.records}
-    only_a = sorted(set(map_a) - set(map_b))
-    only_b = sorted(set(map_b) - set(map_a))
-    shared = sorted(set(map_a) & set(map_b))
-    return {
-        "actor_a": actor_a,
-        "actor_b": actor_b,
-        "count_a": len(map_a),
-        "count_b": len(map_b),
-        "shared_count": len(shared),
-        "only_a": [(eid, map_a[eid]) for eid in only_a[:40]],
-        "only_b": [(eid, map_b[eid]) for eid in only_b[:40]],
-        "only_a_total": len(only_a),
-        "only_b_total": len(only_b),
-    }
 
 
 def _load_rollout_failures(path: Path | None, *, max_items: int) -> list[dict[str, Any]]:
@@ -401,6 +355,20 @@ def export_company_story_html(
             snapshot_seq=snap.current_commit_seq,
             as_of=snap.sim_clock,
         )
+        chosen_pair = _select_compare_pair(snap.actors, compare_actors)
+        dual_diff = (
+            _story_queries.fetch_dual_actor_visibility_diff_cur(
+                cur,
+                company_id=company_id,
+                actor_a=chosen_pair[0],
+                actor_b=chosen_pair[1],
+                snapshot_seq=snap.current_commit_seq,
+                as_of=snap.sim_clock,
+                display_limit=min(40, max_entities),
+            )
+            if chosen_pair is not None
+            else None
+        )
 
     non_routine = [d for d in blockage.obligation_diagnoses if d.obligation_kind != "routine"]
     blocked_cats = {
@@ -440,19 +408,6 @@ def export_company_story_html(
                 )
             )
 
-    chosen_pair = _select_compare_pair(snap.actors, compare_actors)
-    dual_diff = (
-        _compute_dual_actor_diff(
-            conn,
-            company_id=company_id,
-            pair=chosen_pair,
-            snapshot_seq=snap.current_commit_seq,
-            as_of=snap.sim_clock,
-            max_entities=max_entities,
-        )
-        if chosen_pair is not None
-        else None
-    )
     rollout_failures = _load_rollout_failures(
         Path(rollouts_jsonl) if rollouts_jsonl is not None else None, max_items=max_events
     )

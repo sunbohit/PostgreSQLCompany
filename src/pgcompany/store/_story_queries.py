@@ -7,7 +7,8 @@ ZERO queries against hidden ``task_cases``) and ``R12-STORE-BOTTOM-LAYER``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -15,7 +16,7 @@ from uuid import UUID
 
 import psycopg
 
-from pgcompany.store import _health_material_queries, health_queries
+from pgcompany.store import _health_material_queries, health_queries, readonly
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,34 @@ class StorySnapshot:
     raw_flags: tuple[StoryPathologyReading, ...]
 
 
+def _mean_pairwise_jsd_base2(distributions: Sequence[Mapping[str, int]]) -> float | None:
+    normed: list[dict[str, float]] = []
+    for dist in distributions:
+        tot = sum(v for v in dist.values() if v > 0)
+        if tot > 0:
+            normed.append({k: v / tot for k, v in dist.items() if v > 0})
+    m = len(normed)
+    if m < 2:
+        return None
+    pair_sum = 0.0
+    pair_cnt = 0
+    for i in range(m):
+        for j in range(i + 1, m):
+            p, q = normed[i], normed[j]
+            jsd = 0.0
+            for k in set(p) | set(q):
+                pk = p.get(k, 0.0)
+                qk = q.get(k, 0.0)
+                mk = 0.5 * (pk + qk)
+                if pk > 0.0:
+                    jsd += 0.5 * pk * math.log2(pk / mk)
+                if qk > 0.0:
+                    jsd += 0.5 * qk * math.log2(qk / mk)
+            pair_sum += jsd
+            pair_cnt += 1
+    return pair_sum / pair_cnt
+
+
 def _compute_layer13_pathological_flags(
     cur: psycopg.Cursor[Any],
     *,
@@ -66,9 +95,12 @@ def _compute_layer13_pathological_flags(
     s4 = health_queries.fetch_s4_cas_and_obligation_integrity(cur, company_id=company_id)
     s5 = health_queries.fetch_s5_index_watermark_lag(cur, company_id=company_id)
     b1b = health_queries.fetch_b1b_people_measurable_action_mix(cur, company_id=company_id)
+    b2_matrix = health_queries.fetch_b2_actor_action_tool_matrix(cur, company_id=company_id)
     b3 = health_queries.fetch_b3_no_progress_spin_rate(cur, company_id=company_id)
     p3 = health_queries.fetch_p3_response_latency(cur, company_id=company_id)
+    m1 = _health_material_queries.fetch_m1_substantive_body_rate(cur, company_id=company_id)
     m2 = _health_material_queries.fetch_m2_multi_version_evolution(cur, company_id=company_id)
+    m3 = _health_material_queries.fetch_m3_binary_and_shown_coverage(cur, company_id=company_id)
     rv = _health_material_queries.fetch_r1_r5_rlvr_readiness(cur, company_id=company_id)
     sys_cnt, all_cnt = _health_material_queries.fetch_system_seed_entity_share(
         cur, company_id=company_id
@@ -131,6 +163,36 @@ def _compute_layer13_pathological_flags(
                 "warning",
                 "zero_friction_instant_reply_vacuum",
                 f"zero_delay_ratio={p3_zero:.2f}, multiversion_entities=0",
+            )
+        )
+    # P1-5: Pure Layer 1-3 PATHO-06 (homogenized template mill OR majority-silent zombie roster)
+    per_actor_acts = [sum(d.values()) for d in b2_matrix.values()]
+    b2_part = (
+        (sum(1 for x in per_actor_acts if x > 0) / len(per_actor_acts)) if per_actor_acts else None
+    )
+    b2_jsd = _mean_pairwise_jsd_base2(list(b2_matrix.values()))
+    m1_rate = (m1[0] / m1[1]) if m1[1] > 0 else None
+    m3_shown = (m3[1] / m3[2]) if m3[2] > 0 else None
+    low_div_mill = (
+        rv.active_internal_actors >= 4
+        and b2_jsd is not None
+        and b2_jsd < 0.08
+        and ((m1_rate is not None and m1_rate < 0.65) or (m3_shown is not None and m3_shown < 0.20))
+    )
+    majority_silent = (
+        rv.active_internal_actors >= 4
+        and b1b_tot >= rv.active_internal_actors
+        and b2_part is not None
+        and b2_part < 0.50
+    )
+    if low_div_mill or majority_silent:
+        flags.append(
+            StoryPathologyReading(
+                "PATHO-06",
+                "warning",
+                "homogenized_template_mill",
+                f"mean_pairwise_jsd={b2_jsd}, active_participation_ratio={b2_part}, "
+                f"substantive_rate={m1_rate}, shown_receipt_rate={m3_shown}",
             )
         )
     is_frozen = lifecycle_state in ("finished", "stopped", "archived")
@@ -244,13 +306,14 @@ def fetch_story_snapshot_cur(
         for r in cur.fetchall()
     )
 
-    # 2. Missed queue events + missed arrival obligations
+    # 2. Missed queue events (excluding departed-actor suppressions) + missed obligations
     cur.execute(
         """
         SELECT scheduled_time, phase, event_kind, actor_id, dedup_token, payload_json
           FROM sim_event_queue
          WHERE company_id = %s
            AND status = 'missed'
+           AND NOT COALESCE((payload_json->>'suppressed_by_departure')::boolean, FALSE)
            AND (%s::text[] = '{}'::text[] OR actor_id = ANY(%s::text[]))
          ORDER BY scheduled_time DESC, reserved_seq DESC
          LIMIT %s
@@ -417,8 +480,116 @@ def fetch_story_snapshot_cur(
     )
 
 
+def fetch_dual_actor_visibility_diff_cur(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    actor_a: str,
+    actor_b: str,
+    snapshot_seq: int,
+    as_of: datetime,
+    display_limit: int = 40,
+) -> dict[str, Any]:
+    """Compute exact full-set dual-actor visibility diff isomorphic to ``observe()`` (P1-4).
+
+    Never applies ``LIMIT max_entities`` before set subtraction (eliminates truncation-induced
+    false exclusive records) and skips ``body_text`` so large companies stay lightweight.
+    """
+    frontier = readonly.fetch_company_frontier_state(cur, company_id=company_id, as_of=as_of)
+    is_live = frontier is not None and snapshot_seq >= frontier[0] and not frontier[1]
+    if is_live:
+        toks_a = set(
+            readonly.fetch_live_principal_tokens(cur, company_id=company_id, principal_id=actor_a)
+        )
+        toks_b = set(
+            readonly.fetch_live_principal_tokens(cur, company_id=company_id, principal_id=actor_b)
+        )
+    else:
+        toks_a = set(
+            readonly.fetch_historical_principal_tokens(
+                cur,
+                company_id=company_id,
+                principal_id=actor_a,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+            )
+        )
+        toks_b = set(
+            readonly.fetch_historical_principal_tokens(
+                cur,
+                company_id=company_id,
+                principal_id=actor_b,
+                snapshot_seq=snapshot_seq,
+                as_of=as_of,
+            )
+        )
+
+    union_toks = sorted(toks_a | toks_b)
+    map_a: dict[str, str] = {}
+    map_b: dict[str, str] = {}
+    if union_toks:
+        if is_live:
+            cur.execute(
+                """
+                SELECT ev.entity_id, ev.version, ev.title, ev.acl_tokens
+                  FROM entity_versions ev
+                 WHERE ev.company_id = %s
+                   AND ev.superseded_seq IS NULL
+                   AND ev.is_deleted = FALSE
+                   AND ev.available_at <= %s
+                   AND ev.acl_tokens && %s::int4[]
+                 ORDER BY ev.entity_id ASC
+                """,
+                (company_id, as_of, union_toks),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT ev.entity_id, ev.version, ev.title, ev.acl_tokens
+                  FROM entity_versions ev
+                 WHERE ev.company_id = %s
+                   AND ev.commit_seq <= %s
+                   AND ev.available_at <= %s
+                   AND (
+                       ev.superseded_seq IS NULL
+                       OR ev.superseded_seq > %s
+                       OR ev.superseded_available_at > %s
+                   )
+                   AND ev.is_deleted = FALSE
+                   AND ev.acl_tokens && %s::int4[]
+                 ORDER BY ev.entity_id ASC
+                """,
+                (company_id, snapshot_seq, as_of, snapshot_seq, as_of, union_toks),
+            )
+        for eid_raw, ver_raw, title_raw, acl_raw in cur.fetchall():
+            eid = str(eid_raw)
+            lbl = f"v{int(ver_raw)} ({title_raw})"
+            ent_toks = {int(t) for t in (acl_raw or ())}
+            if ent_toks & toks_a:
+                map_a[eid] = lbl
+            if ent_toks & toks_b:
+                map_b[eid] = lbl
+
+    only_a = sorted(set(map_a) - set(map_b))
+    only_b = sorted(set(map_b) - set(map_a))
+    shared_count = len(set(map_a) & set(map_b))
+    cap = max(1, display_limit)
+    return {
+        "actor_a": actor_a,
+        "actor_b": actor_b,
+        "count_a": len(map_a),
+        "count_b": len(map_b),
+        "shared_count": shared_count,
+        "only_a": [(eid, map_a[eid]) for eid in only_a[:cap]],
+        "only_b": [(eid, map_b[eid]) for eid in only_b[:cap]],
+        "only_a_total": len(only_a),
+        "only_b_total": len(only_b),
+    }
+
+
 __all__ = [
     "StoryPathologyReading",
     "StorySnapshot",
+    "fetch_dual_actor_visibility_diff_cur",
     "fetch_story_snapshot_cur",
 ]

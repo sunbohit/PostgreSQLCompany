@@ -61,25 +61,35 @@ _TEXT_WORD_ARG_KEYS: tuple[str, ...] = (
     "body_text",
     "content",
     "content_text",
-    "note",
+    "minutes_body",
+    "minutes_title",
     "minutes_text",
+    "transcript_body",
+    "transcript_title",
     "transcript_text",
+    "note",
+    "notes",
+    "merge_note",
     "title",
     "subject",
     "summary",
     "rationale",
     "comment",
+    "reason",
 )
 _TOOL_BASE_OVERHEAD: dict[str, float] = {
     "publish_document": 10.0,
+    "open_pull_request": 10.0,
     "submit_code_review": 8.0,
     "merge_pull_request": 6.0,
     "create_release": 10.0,
+    "create_issue": 6.0,
     "approve_request": 5.0,
     "approve_purchase_order": 7.0,
     "submit_vendor_quote": 9.0,
     "issue_rfq": 9.0,
     "complete_meeting": 12.0,
+    "publish_meeting_transcript": 8.0,
     "send_message": 5.0,
 }
 
@@ -104,9 +114,28 @@ def compute_workload_delta_minutes(
     rng_stream: NamedRNGStream | None = None,
 ) -> int:
     """Deterministic workload-minute pricing: ``clamp(min, max, base + words / wpm + jitter)``."""
-    word_count = count_proposal_words(arguments)
-    base = max(config.base_overhead_minutes, _TOOL_BASE_OVERHEAD.get(tool_name, 0.0))
-    raw_minutes = base + (word_count / config.words_per_minute)
+    return compute_barrier_workload_delta_minutes(
+        [(tool_name, arguments)],
+        config=config,
+        rng_stream=rng_stream,
+    )
+
+
+def compute_barrier_workload_delta_minutes(
+    committed_writes: Sequence[tuple[str, Mapping[str, Any] | None]],
+    *,
+    config: WorkBurstConfig,
+    rng_stream: NamedRNGStream | None = None,
+) -> int:
+    """Price total simulated work minutes across ALL committed writes in one barrier."""
+    if not committed_writes:
+        return config.min_delta_minutes
+    total_words = sum(count_proposal_words(args) for _tname, args in committed_writes)
+    total_base = sum(
+        max(config.base_overhead_minutes, _TOOL_BASE_OVERHEAD.get(tname, 0.0))
+        for tname, _args in committed_writes
+    )
+    raw_minutes = total_base + (total_words / config.words_per_minute)
     jitter = (
         rng_stream.uniform(0.0, config.jitter_max_minutes)
         if rng_stream is not None and config.jitter_max_minutes > 0.0
@@ -114,6 +143,39 @@ def compute_workload_delta_minutes(
     )
     rounded = int(round(raw_minutes + jitter))
     return max(config.min_delta_minutes, min(config.max_delta_minutes, rounded))
+
+
+def _query_daily_prefix_usage(
+    cur: psycopg.Cursor[Any],
+    *,
+    company_id: UUID,
+    actor_id: str,
+    event_kind: str,
+    token_prefix: str,
+) -> tuple[int, int]:
+    """Return ``(existing_count, max_numeric_suffix)`` from PG ``sim_event_queue``.
+
+    Uses exact ``left(dedup_token, length(prefix)) = prefix`` (zero ``LIKE`` wildcard bugs
+    on actor IDs containing ``_``) so process restarts / ``resume=True`` never collide.
+    """
+    cur.execute(
+        """
+        SELECT dedup_token
+          FROM sim_event_queue
+         WHERE company_id = %s
+           AND actor_id = %s
+           AND event_kind = %s
+           AND left(dedup_token, length(%s)) = %s
+        """,
+        (company_id, actor_id, event_kind, token_prefix, token_prefix),
+    )
+    rows = cur.fetchall()
+    max_suffix = 0
+    for (tok,) in rows:
+        tail = str(tok).rsplit(":", 1)[-1]
+        if tail.isdigit():
+            max_suffix = max(max_suffix, int(tail))
+    return len(rows), max_suffix
 
 
 @dataclass(frozen=True)
@@ -307,8 +369,19 @@ class PostBarrierEvolutionController:
             return
 
         day_key = (actor_id, local_day)
-        used = self._bursts_per_actor_day.get(day_key, 0)
+        token_prefix = f"work_burst:{actor_id}:{local_day}:"
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            db_count, db_max_idx = _query_daily_prefix_usage(
+                cur,
+                company_id=self._company_id,
+                actor_id=actor_id,
+                event_kind="work_burst",
+                token_prefix=token_prefix,
+            )
+        used = max(self._bursts_per_actor_day.get(day_key, 0), db_count)
         if used >= cfg.max_bursts_per_actor_per_day:
+            self._bursts_per_actor_day[day_key] = used
             return
 
         # Require >= 1 actionable open/waiting obligation owned by this actor
@@ -324,11 +397,11 @@ class PostBarrierEvolutionController:
         if not actionable:
             return
 
-        next_idx = used + 1
-        primary_tool, primary_args = committed_writes[0]
+        next_idx = max(used, db_max_idx) + 1
+        primary_tool = committed_writes[0][0]
         stream = self._rng.stream("work_burst", f"{actor_id}:{local_day}:{next_idx}")
-        delta_min = compute_workload_delta_minutes(
-            primary_tool, primary_args, config=cfg, rng_stream=stream
+        delta_min = compute_barrier_workload_delta_minutes(
+            committed_writes, config=cfg, rng_stream=stream
         )
         next_time = barrier_time + timedelta(minutes=delta_min)
         if next_time >= horizon_end or not clk.is_working_time(next_time):
@@ -351,11 +424,12 @@ class PostBarrierEvolutionController:
                 phase=PHASE_DECISION,
                 event_kind="work_burst",
                 actor_id=actor_id,
-                dedup_token=f"work_burst:{actor_id}:{local_day}:{next_idx:02d}",
+                dedup_token=f"{token_prefix}{next_idx:02d}",
                 payload={
                     "burst_index": next_idx,
                     "delta_minutes": delta_min,
                     "prev_tool": primary_tool,
+                    "prev_tools": [t for t, _ in committed_writes],
                     "open_obligation_ids": [ob.obligation_id for ob in actionable[:5]],
                     "summary": (
                         f"Work-burst #{next_idx} (+{delta_min}m after {primary_tool}); "
@@ -366,7 +440,7 @@ class PostBarrierEvolutionController:
                 allowed_states=self._allowed_states,
             )
         if not ev.replayed:
-            self._bursts_per_actor_day[day_key] = next_idx
+            self._bursts_per_actor_day[day_key] = used + 1
             self.work_bursts_enqueued += 1
 
     def _maybe_enqueue_external_callbacks(
@@ -406,6 +480,25 @@ class PostBarrierEvolutionController:
 
             if sender_kind == "internal":
                 raw_recips = rcpt.result.get("recipients")
+                if (
+                    not isinstance(raw_recips, Sequence) or isinstance(raw_recips, (str, bytes))
+                ) and msg_eid:
+                    with conn.transaction(), conn.cursor() as cur:
+                        cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                        cur.execute(
+                            """
+                            SELECT metadata_json->'recipients'
+                              FROM entity_versions
+                             WHERE company_id = %s
+                               AND entity_id = %s
+                             ORDER BY version DESC
+                             LIMIT 1
+                            """,
+                            (self._company_id, msg_eid),
+                        )
+                        mrow = cur.fetchone()
+                        if mrow is not None and isinstance(mrow[0], list):
+                            raw_recips = mrow[0]
                 if not isinstance(raw_recips, Sequence) or isinstance(raw_recips, (str, bytes)):
                     raw_recips = prop_args.get("recipients") or ()
                 recip_ids = [str(r).strip() for r in raw_recips if isinstance(r, str) and r.strip()]
@@ -431,10 +524,21 @@ class PostBarrierEvolutionController:
         for ext_aid, msg_eid, explicit_delay in targets:
             day_str = barrier_time.date().isoformat()
             cb_key = (ext_aid, day_str)
-            used = self._callbacks_per_actor_day.get(cb_key, 0)
+            cb_prefix = f"ext_cb:{ext_aid}:{day_str}:"
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                db_cb_count, db_cb_max_idx = _query_daily_prefix_usage(
+                    cur,
+                    company_id=self._company_id,
+                    actor_id=ext_aid,
+                    event_kind="external_promise_callback",
+                    token_prefix=cb_prefix,
+                )
+            used = max(self._callbacks_per_actor_day.get(cb_key, 0), db_cb_count)
             if used >= cfg.max_callbacks_per_actor_per_day:
+                self._callbacks_per_actor_day[cb_key] = used
                 continue
-            next_idx = used + 1
+            next_idx = max(used, db_cb_max_idx) + 1
             if explicit_delay is not None:
                 delay_min = explicit_delay
             else:
@@ -452,8 +556,9 @@ class PostBarrierEvolutionController:
                     phase=PHASE_DECISION,
                     event_kind="external_promise_callback",
                     actor_id=ext_aid,
-                    dedup_token=f"ext_cb:{ext_aid}:{msg_eid or day_str}:{next_idx:02d}",
+                    dedup_token=f"{cb_prefix}{next_idx:02d}",
                     payload={
+                        "callback_day": day_str,
                         "in_reply_to_entity_id": msg_eid,
                         "internal_actor_id": sender_id if sender_kind == "internal" else None,
                         "delay_minutes": delay_min,
@@ -466,7 +571,7 @@ class PostBarrierEvolutionController:
                     allowed_states=self._allowed_states,
                 )
             if not ev.replayed:
-                self._callbacks_per_actor_day[cb_key] = next_idx
+                self._callbacks_per_actor_day[cb_key] = used + 1
                 self.external_callbacks_enqueued += 1
 
     def on_barrier_completed(
@@ -550,6 +655,7 @@ __all__ = [
     "BarrierPostActionBundle",
     "PostBarrierEvolutionController",
     "WindowExhaustedRecord",
+    "compute_barrier_workload_delta_minutes",
     "compute_workload_delta_minutes",
     "count_proposal_words",
 ]
